@@ -74,6 +74,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`--efa` installs EFA installer 1.52.0 instead of 1.51.0** (#1505). Its tarball's signature verified against AWS's EFA installer key (`4E9091BCBB97A96B26B15E59A05480B1DD2D3CCC`) before its sha256 was pinned: `e44af72a7916c0f2820393985d45ce9f791598a37c3b19d0dcdea7a22981b569`. This changes only the MPI user data, not the published bootstrap body. Check AWS's EFA release notes (https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/efa-changelog.html) for distributions it drops. Opened by the weekly EFA installer pin workflow.
+
 - Bumped `github.com/spore-host/libs` to v0.55.0 (the root module, the
   `ttl-reaper` and `sweep-orchestrator` Lambdas) for `lastmile` (libs#78).
   v0.54.0 is identical to v0.53.0.

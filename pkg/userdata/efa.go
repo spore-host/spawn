@@ -27,8 +27,8 @@ import (
 // cannot install there, and the user data refuses --efa on AL2 with a message
 // rather than pinning a second, older installer (1.49.0) for one distribution.
 const (
-	efaInstallerVersion = "1.51.0"
-	efaInstallerSHA256  = "83993044fa4df3dc2f8b5c2f7051d61b9689441be023a2c92ea51d3f53f2465c"
+	efaInstallerVersion = "1.52.0"
+	efaInstallerSHA256  = "e44af72a7916c0f2820393985d45ce9f791598a37c3b19d0dcdea7a22981b569"
 )
 
 // efaPinnedSHA256 is the sha256 the user data checks: efaInstallerSHA256. A
