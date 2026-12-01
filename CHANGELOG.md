@@ -81,9 +81,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lease mark writes, now name the policy `spore-host/spawn-user-lifecycle` and
   its ARN, which an administrator attaches, instead of saying spore.host does
   not provision the permissions (#1666).
-  baseline cannot re-create it. The boundary is permanent account setup; it
-  is listed as kept, and only `spawn setup-account --remove` (#1656) removes
-  it. A spored managed
+
+### Fixed
+
+- **`spawn doctor`'s "idle teardown" check passes only when every mark a
+  launch makes would be written, and the idle teardown could then judge the
+  account** (#1672). Before, it could pass while every mark was refused.
+  - It tries the write a mark makes. It tried an `UpdateItem` on its own, so
+    an identity granted `dynamodb:UpdateItem` but not
+    `dynamodb:ConditionCheckItem` passed. A mark is one transaction of a
+    condition check and an update, and DynamoDB authorizes each. The check
+    is now that transaction, with conditions that can never hold, so it
+    still writes nothing.
+  - It checks the `us-east-1` table as well as the launch region's. Every
+    launch also marks the global scope, whose table is there, so an identity
+    refused there (an SCP that allows only the launch region, say) leaves
+    the account never idle-torn-down.
+  - A table that does not exist yet is "not checked", never a pass, even
+    when the mark's writes are allowed on `us-east-1`. Its first mark needs
+    `dynamodb:CreateTable` and `dynamodb:TagResource`, which nothing can
+    check without creating the table. With no `us-east-1` table it points at
+    `spawn setup-account`, which creates it.
+  - Outside the aws partition (GovCloud, China and the rest) it warns that
+    idle teardown is unavailable there, and probes nothing. The global scope
+    can never be marked from there, and the idle teardown cannot judge an
+    account without it.
+  - Only a refusal (AccessDenied and the credential errors) is reported as
+    one, naming the principal and the policy
+    `spore-host/spawn-user-lifecycle`. A throttle, a timeout, a 5xx or a
+    table being created or deleted is "not checked", and so is running with
+    no region configured.
+- **A lease mark refused in one region no longer stops the marks in other
+  regions** (#1672). A refusal stopped every later mark in the process. A
+  launch marks the global scope (in `us-east-1`) first, so an SCP denying
+  `us-east-1` left its own region unmarked. A refused table is now not asked
+  again, and the others are still marked.
+- **Outside the aws partition spawn no longer marks the global lease scope**
+  (#1672). Its table is in `us-east-1`, which GovCloud or China credentials
+  cannot reach. The partition is read from the configured region, else from
+  the regions the same mark names, else from the caller's ARN, so a GovCloud
+  user with no default region is covered too.
+
+### Security
+
+- Bumped `go.opentelemetry.io/otel`, `otel/sdk` and `otel/trace` to v1.47.0
+  (the root module and the `dashboard-api`, `dns-updater`,
+  `sweep-orchestrator` and `ttl-reaper` Lambdas) for GO-2026-6974 (the span
+  attribute length limit is bypassed by U+FFFD runes) and GO-2026-6975
+  (memory amplification parsing W3C baggage), both published 2026-11-23. The
+  OTLP and stdout trace exporters move to v1.47.0 with them (the root module,
+  `dashboard-api`, and `dns-updater`, which was on v1.44.0).
 
 ## [0.168.0] - 2026-11-20
 
