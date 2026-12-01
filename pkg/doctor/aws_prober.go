@@ -271,6 +271,11 @@ func (p *awsProber) SSMAvailable(ctx context.Context) (string, error) {
 }
 
 func (p *awsProber) IdleTeardownLease(ctx context.Context) (string, error) {
+	// Before anything that needs a region: without one, every probe below
+	// fails, and that would read as a refusal (spawn#1672).
+	if p.cfg.Region == "" {
+		return "", leaseNotChecked("no region configured (pass --region or set AWS_REGION, then run `spawn doctor` again)")
+	}
 	acct, principal, err := p.client.GetCallerIdentityInfo(ctx)
 	if err != nil {
 		return "", fmt.Errorf("could not resolve this identity to check the %s lease table: %v", lifecycle.TableName, err)
@@ -286,65 +291,72 @@ func (p *awsProber) IdleTeardownLease(ctx context.Context) (string, error) {
 }
 
 // probeLease is the idle-teardown check for acct's identity principal in
-// region, through api's per-region DynamoDB clients. It says only what it
-// checked, and it agrees with what Mark (pkg/lifecyclemark) does:
+// region, through api's per-region DynamoDB clients. It passes only when every
+// mark a launch here makes would be written, and the idle teardown can then
+// judge the account (spawn#1672):
 //
-//   - The region's table is probed with the mark's own transaction
-//     (lifecyclemark.Probe).
-//   - In a region with no table yet, the first mark creates it, which needs
-//     dynamodb:CreateTable and dynamodb:TagResource. Neither can be checked
-//     without creating the table: DynamoDB has no dry run, and a CreateTable
-//     that IAM allows creates it. So the check never says the first mark will
-//     succeed (spawn#1672). In the aws partition it probes the mark's writes
-//     on ControlRegion's table instead, which holds ScopeGlobal and which
-//     `spawn setup-account` creates. That a table is absent proves nothing:
-//     DynamoDB tells anyone holding DescribeTable, which any read-only
-//     identity does.
-//   - Outside the aws partition Mark never marks ScopeGlobal
-//     (lifecyclemark.GlobalReachable), so the check does not probe its table
-//     either, and says so; and the policy `spawn setup-account` provisions
-//     names aws-partition ARNs, so a refusal there does not point at it.
+//   - Outside the aws partition it does not pass. Mark never marks ScopeGlobal
+//     there (its table is in ControlRegion, which those credentials cannot
+//     reach: lifecyclemark.GlobalReachable), and the reaper's verdict needs
+//     every scope (pkg/reaperdeploy LeaseIdleness), so the account is never
+//     idle-torn-down.
+//   - The region's table and, for any other region, ControlRegion's are both
+//     probed with the mark's own transaction (lifecyclemark.Probe): a launch
+//     marks the global scope too, and an identity refused there (an SCP that
+//     allows only the launch region, say) leaves the account unjudgeable.
+//   - A table that does not exist yet passes nothing: its first mark creates
+//     it, which needs dynamodb:CreateTable and dynamodb:TagResource, and
+//     neither can be checked without creating the table (DynamoDB has no dry
+//     run; a CreateTable that IAM allows creates it). That a table is absent
+//     proves nothing either: DynamoDB tells anyone holding DescribeTable,
+//     which any read-only identity does.
+//   - A probe that proved nothing (lifecyclemark.ErrInconclusive) is "not
+//     checked", never a refusal that sends an administrator to a policy.
 func probeLease(ctx context.Context, acct, principal, region string, api func(region string) lifecycle.API) (string, error) {
-	inAWS := lifecyclemark.GlobalReachable(region)
-	refused := func(where string, err error) error {
-		if where != "" {
-			err = fmt.Errorf("in %s: %w", where, err)
-		}
-		if !inAWS {
-			return leaseUnavailableOutsideAWS(principal, region, err)
-		}
-		return leaseUnavailable(acct, principal, err)
+	if !lifecyclemark.GlobalReachable(region) {
+		return "", fmt.Errorf("idle teardown unavailable outside the aws partition: spawn's global lease scope is in %s, "+
+			"which credentials for %s cannot reach, so it is never marked, and the idle teardown cannot judge an account "+
+			"without it; launches are unaffected", lifecyclemark.ControlRegion, region)
 	}
-	err := lifecyclemark.Probe(ctx, api(region))
-	switch {
-	case err == nil && !inAWS:
-		return fmt.Sprintf("%s is writable in %s; spawn's global scope (its table is in %s) is not marked outside the aws partition",
-			lifecycle.TableName, region, lifecyclemark.ControlRegion), nil
+	unchecked := func(r string) string {
+		return fmt.Sprintf("there is no %s table in %s yet, and the dynamodb:CreateTable and dynamodb:TagResource its "+
+			"first mark needs cannot be checked without creating it", lifecycle.TableName, r)
+	}
+	setup := fmt.Sprintf("run `spawn setup-account`, which creates the %s table, then `spawn doctor` again", lifecyclemark.ControlRegion)
+
+	var notes []string // what this region's probe left unchecked
+	switch err := lifecyclemark.Probe(ctx, api(region)); {
 	case err == nil:
-		return fmt.Sprintf("%s is writable in %s", lifecycle.TableName, region), nil
+	case errors.Is(err, lifecyclemark.ErrNoTable):
+		notes = append(notes, unchecked(region))
 	case errors.Is(err, lifecyclemark.ErrInconclusive):
 		return "", leaseNotChecked(fmt.Sprintf("in %s, %v", region, err))
-	case !errors.Is(err, lifecyclemark.ErrNoTable):
-		return "", refused("", err)
+	default:
+		return "", leaseUnavailable(acct, principal, fmt.Errorf("in %s: %w", region, err))
 	}
-	firstMark := fmt.Sprintf("no %s table in %s yet, and the dynamodb:CreateTable and dynamodb:TagResource its first mark "+
-		"needs cannot be checked without creating it", lifecycle.TableName, region)
-	setup := fmt.Sprintf("run `spawn setup-account`, which creates the %s table, then `spawn doctor` again", lifecyclemark.ControlRegion)
-	switch {
-	case !inAWS:
-		return "", leaseNotChecked(fmt.Sprintf("%s; the %s table is not checked outside the aws partition", firstMark, lifecyclemark.ControlRegion))
-	case region == lifecyclemark.ControlRegion:
-		return "", leaseNotChecked(firstMark + "; " + setup)
+	if region == lifecyclemark.ControlRegion {
+		if len(notes) > 0 {
+			return "", leaseNotChecked(notes[0] + "; " + setup)
+		}
+		return fmt.Sprintf("%s is writable in %s, which also holds the global scope", lifecycle.TableName, region), nil
 	}
+
+	where := fmt.Sprintf("in %s, the global scope's table, which every launch marks", lifecyclemark.ControlRegion)
 	switch err := lifecyclemark.Probe(ctx, api(lifecyclemark.ControlRegion)); {
 	case err == nil:
-		return fmt.Sprintf("the mark's writes are allowed (checked on the %s table); %s", lifecyclemark.ControlRegion, firstMark), nil
+		if len(notes) > 0 {
+			return "", leaseNotChecked(fmt.Sprintf("%s; the mark's writes are allowed on the %s table",
+				notes[0], lifecyclemark.ControlRegion))
+		}
+		return fmt.Sprintf("%s is writable in %s and in %s (the global scope's)", lifecycle.TableName, region,
+			lifecyclemark.ControlRegion), nil
 	case errors.Is(err, lifecyclemark.ErrNoTable):
-		return "", leaseNotChecked(fmt.Sprintf("%s, and there is none in %s either; %s", firstMark, lifecyclemark.ControlRegion, setup))
+		return "", leaseNotChecked(strings.Join(append(notes, unchecked(lifecyclemark.ControlRegion+" (the global scope's)")), "; ") +
+			"; " + setup)
 	case errors.Is(err, lifecyclemark.ErrInconclusive):
-		return "", leaseNotChecked(fmt.Sprintf("%s; in %s, %v", firstMark, lifecyclemark.ControlRegion, err))
+		return "", leaseNotChecked(strings.Join(append(notes, fmt.Sprintf("%s, %v", where, err)), "; "))
 	default:
-		return "", refused(lifecyclemark.ControlRegion, err)
+		return "", leaseUnavailable(acct, principal, fmt.Errorf("%s: %w", where, err))
 	}
 }
 
@@ -352,16 +364,6 @@ func probeLease(ctx context.Context, acct, principal, region string, api func(re
 // whether the lease is writable. It claims neither a pass nor a refusal.
 func leaseNotChecked(why string) error {
 	return fmt.Errorf("idle teardown not checked: %s", why)
-}
-
-// leaseUnavailableOutsideAWS is leaseUnavailable outside the aws partition,
-// where the policy `spawn setup-account` provisions does not apply: it names
-// aws-partition ARNs (pkg/aws spawnUserLifecycleDocument).
-func leaseUnavailableOutsideAWS(principal, region string, err error) error {
-	return fmt.Errorf("idle teardown unavailable: the %s lease table in %s isn't writable by %s (%v). Launches are unaffected. "+
-		"The policy `spawn setup-account` provisions (%s) names aws-partition ARNs, so it does not grant this here; "+
-		"spawn's marks here need %s on the %s table", lifecycle.TableName, region, principal, err, lifecyclemark.UserPolicy,
-		strings.Join(lifecyclemark.RequiredActions, ", "), lifecycle.TableName)
 }
 
 // leaseUnavailable is the idle-teardown check's Warn: the lease table is not

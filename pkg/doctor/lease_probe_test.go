@@ -16,23 +16,23 @@ import (
 	"github.com/spore-host/spawn/pkg/lifecyclemark"
 )
 
-// spawn#1672: the idle-teardown check says an identity cannot write the lease
-// whenever a mark it made would be refused, including in a region that has
-// no table yet, where DescribeTable alone proves nothing. It never says the
-// first mark in such a region succeeds (its CreateTable and TagResource
-// cannot be checked without creating the table), never calls a probe that
-// proves nothing a pass or a refusal, and outside the aws partition neither
-// probes the us-east-1 table Mark never marks from there nor points at the
-// aws-only policy.
+// spawn#1672: the idle-teardown check passes only when every mark a launch
+// makes would be written and the idle teardown could then judge the account.
+// It never passes when a table does not exist yet (its CreateTable and
+// TagResource cannot be checked without creating it), when the global
+// scope's table (us-east-1, which every launch marks) is refused or
+// unchecked, or outside the aws partition, where the global scope is never
+// marked. A probe that proves nothing is "not checked", not a refusal.
 func TestProbeLease(t *testing.T) {
 	const acct, who = "123456789012", "arn:aws:sts::123456789012:assumed-role/launcher/s"
+	const east = lifecyclemark.ControlRegion
 	ctx := context.Background()
 
 	marked := func(t *testing.T) *lifecycletest.Fake {
 		t.Helper()
 		f := lifecycletest.New()
-		c, err := lifecycle.New(lifecycle.Options{DynamoDB: func(string) (lifecycle.API, error) { return f, nil }, ControlRegion: lifecyclemark.ControlRegion,
-			Sleep: func(context.Context, time.Duration) error { return nil }})
+		c, err := lifecycle.New(lifecycle.Options{DynamoDB: func(string) (lifecycle.API, error) { return f, nil },
+			ControlRegion: east, Sleep: func(context.Context, time.Duration) error { return nil }})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -45,7 +45,6 @@ func TestProbeLease(t *testing.T) {
 		f.Err = refuseLeaseAction(action)
 		return f
 	}
-
 	throttled := func(f *lifecycletest.Fake) *lifecycletest.Fake {
 		f.Err = func(op string, _ any) error {
 			if op != "TransactWriteItems" {
@@ -56,62 +55,64 @@ func TestProbeLease(t *testing.T) {
 		}
 		return f
 	}
-	// What the first mark in a table-less region needs and nothing checks.
 	unchecked := []string{"dynamodb:CreateTable", "dynamodb:TagResource", "cannot be checked without creating it"}
 	policy := "arn:aws:iam::" + acct + ":policy/" + lifecyclemark.UserPolicy
+	notChecked, unavailable := "idle teardown not checked", "idle teardown unavailable"
+	type fakes = map[string]*lifecycletest.Fake // nil entry: no table there
 
 	cases := []struct {
 		name    string
 		region  string
-		tables  map[string]*lifecycletest.Fake // nil entry: no table there
-		warn    bool
+		tables  fakes
+		pass    bool
 		contain []string
 		absent  []string
 	}{
-		{name: "writable here", region: "us-west-2",
-			tables:  map[string]*lifecycletest.Fake{"us-west-2": marked(t)},
-			contain: []string{"is writable in us-west-2"}},
-		{name: "refused here", region: "us-west-2",
-			tables: map[string]*lifecycletest.Fake{"us-west-2": denied(marked(t), "dynamodb:ConditionCheckItem")},
-			warn:   true, contain: []string{who, "not authorized to perform: dynamodb:ConditionCheckItem", policy}},
-		{name: "inconclusive here", region: "us-west-2",
-			tables: map[string]*lifecycletest.Fake{"us-west-2": throttled(marked(t))},
-			warn:   true, contain: []string{"not checked", "ThrottlingError"}, absent: []string{policy, "isn't writable"}},
-		{name: "no table here, the control region's writable", region: "us-west-2",
-			tables:  map[string]*lifecycletest.Fake{"us-west-2": nil, lifecyclemark.ControlRegion: marked(t)},
-			contain: append([]string{"no spore-host-lifecycle table in us-west-2 yet", "allowed (checked on the us-east-1 table)"}, unchecked...),
-			absent:  []string{"the first launch creates it"}},
-		{name: "no table here, refused in the control region", region: "us-west-2",
-			tables: map[string]*lifecycletest.Fake{"us-west-2": nil, lifecyclemark.ControlRegion: denied(marked(t), "dynamodb:UpdateItem")},
-			warn:   true, contain: []string{who, "in us-east-1", "not authorized to perform: dynamodb:UpdateItem", policy}},
-		{name: "no table here, inconclusive in the control region", region: "us-west-2",
-			tables: map[string]*lifecycletest.Fake{"us-west-2": nil, lifecyclemark.ControlRegion: throttled(marked(t))},
-			warn:   true, contain: append([]string{"not checked", "ThrottlingError"}, unchecked...), absent: []string{policy}},
-		{name: "no table anywhere", region: "us-west-2",
-			tables:  map[string]*lifecycletest.Fake{"us-west-2": nil, lifecyclemark.ControlRegion: nil},
-			warn:    true,
-			contain: append([]string{"not checked", "none in us-east-1 either", "spawn setup-account"}, unchecked...),
-			absent:  []string{policy, "the first launch creates it"}},
-		{name: "no table in the control region itself", region: lifecyclemark.ControlRegion,
-			tables:  map[string]*lifecycletest.Fake{lifecyclemark.ControlRegion: nil},
-			warn:    true,
-			contain: append([]string{"not checked", "spawn setup-account"}, unchecked...), absent: []string{policy}},
-		// Outside the aws partition Mark never marks the global scope, whose
-		// table is in us-east-1, so the check never probes it (a probe of
-		// a region missing from the fakes fails the case).
-		{name: "GovCloud, writable here", region: "us-gov-west-1",
-			tables:  map[string]*lifecycletest.Fake{"us-gov-west-1": marked(t)},
-			contain: []string{"is writable in us-gov-west-1", "global scope", "not marked outside the aws partition"}},
-		{name: "GovCloud, no table here", region: "us-gov-west-1",
-			tables:  map[string]*lifecycletest.Fake{"us-gov-west-1": nil},
-			warn:    true,
-			contain: append([]string{"not checked", "not checked outside the aws partition"}, unchecked...),
-			absent:  []string{"spawn setup-account`, which creates", policy}},
-		{name: "China, refused here", region: "cn-north-1",
-			tables:  map[string]*lifecycletest.Fake{"cn-north-1": denied(marked(t), "dynamodb:UpdateItem")},
-			warn:    true,
-			contain: []string{who, "in cn-north-1", "not authorized to perform: dynamodb:UpdateItem", "aws-partition ARNs"},
-			absent:  []string{"arn:aws:iam::"}},
+		{name: "writable here and in us-east-1", region: "eu-west-1",
+			tables: fakes{"eu-west-1": marked(t), east: marked(t)}, pass: true,
+			contain: []string{"writable in eu-west-1 and in us-east-1"}},
+		{name: "writable here, us-east-1 refused (an SCP allowing only eu-west-1)", region: "eu-west-1",
+			tables:  fakes{"eu-west-1": marked(t), east: denied(marked(t), "dynamodb:UpdateItem")},
+			contain: []string{unavailable, who, "in us-east-1, the global scope's table", "not authorized to perform: dynamodb:UpdateItem", policy}},
+		{name: "writable here, no table in us-east-1", region: "eu-west-1",
+			tables:  fakes{"eu-west-1": marked(t), east: nil},
+			contain: append([]string{notChecked, "in us-east-1 (the global scope's) yet", "spawn setup-account"}, unchecked...), absent: []string{policy}},
+		{name: "writable here, us-east-1 inconclusive", region: "eu-west-1",
+			tables:  fakes{"eu-west-1": marked(t), east: throttled(marked(t))},
+			contain: []string{notChecked, "ThrottlingError"}, absent: []string{policy}},
+		{name: "refused here", region: "eu-west-1",
+			tables:  fakes{"eu-west-1": denied(marked(t), "dynamodb:ConditionCheckItem")},
+			contain: []string{unavailable, who, "in eu-west-1", "not authorized to perform: dynamodb:ConditionCheckItem", policy}},
+		{name: "inconclusive here", region: "eu-west-1",
+			tables:  fakes{"eu-west-1": throttled(marked(t))},
+			contain: []string{notChecked, "ThrottlingError"}, absent: []string{policy, "isn't writable"}},
+		{name: "no table here, us-east-1 writable", region: "eu-west-1",
+			tables:  fakes{"eu-west-1": nil, east: marked(t)},
+			contain: append([]string{notChecked, "in eu-west-1 yet", "allowed on the us-east-1 table"}, unchecked...),
+			absent:  []string{policy}},
+		{name: "no table here, us-east-1 refused", region: "eu-west-1",
+			tables:  fakes{"eu-west-1": nil, east: denied(marked(t), "dynamodb:UpdateItem")},
+			contain: []string{unavailable, who, "in us-east-1", policy}},
+		{name: "no table here, us-east-1 inconclusive", region: "eu-west-1",
+			tables:  fakes{"eu-west-1": nil, east: throttled(marked(t))},
+			contain: append([]string{notChecked, "ThrottlingError"}, unchecked...), absent: []string{policy}},
+		{name: "no table anywhere", region: "eu-west-1",
+			tables:  fakes{"eu-west-1": nil, east: nil},
+			contain: append([]string{notChecked, "in eu-west-1 yet", "in us-east-1 (the global scope's) yet", "spawn setup-account"}, unchecked...),
+			absent:  []string{policy}},
+		{name: "us-east-1 itself, writable", region: east,
+			tables: fakes{east: marked(t)}, pass: true,
+			contain: []string{"writable in us-east-1, which also holds the global scope"}},
+		{name: "us-east-1 itself, no table", region: east,
+			tables:  fakes{east: nil},
+			contain: append([]string{notChecked, "spawn setup-account"}, unchecked...), absent: []string{policy}},
+		// Outside the aws partition nothing is probed (a probe of any region
+		// fails the case): the global scope is never marked there, so the
+		// account can never be judged idle.
+		{name: "GovCloud", region: "us-gov-west-1", tables: fakes{},
+			contain: []string{"idle teardown unavailable outside the aws partition", "us-east-1"}, absent: []string{policy}},
+		{name: "China", region: "cn-north-1", tables: fakes{},
+			contain: []string{"idle teardown unavailable outside the aws partition"}, absent: []string{policy}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -137,8 +138,8 @@ func TestProbeLease(t *testing.T) {
 			if err != nil {
 				got = err.Error()
 			}
-			if (err != nil) != tc.warn {
-				t.Fatalf("warn = %v (%q), want %v", err != nil, got, tc.warn)
+			if (err == nil) != tc.pass {
+				t.Fatalf("pass = %v (%q), want %v", err == nil, got, tc.pass)
 			}
 			for _, want := range tc.contain {
 				if !strings.Contains(got, want) {
@@ -156,6 +157,16 @@ func TestProbeLease(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// With no region configured every probe would fail, and that failure would
+// read as a refusal; the check says it did not run, before any AWS call (the
+// prober has no client here, so a call would panic).
+func TestIdleTeardownLeaseWithoutARegion(t *testing.T) {
+	detail, err := (&awsProber{}).IdleTeardownLease(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "idle teardown not checked: no region configured") {
+		t.Fatalf("(%q, %v), want a not-checked warning about the region", detail, err)
 	}
 }
 

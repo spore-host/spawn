@@ -84,33 +84,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`spawn doctor`'s "idle teardown" check now tries the write a lease mark
-  makes** (#1672). It tried an `UpdateItem` on its own, so an identity granted
-  `dynamodb:UpdateItem` but not `dynamodb:ConditionCheckItem` passed, while
-  every mark it made was refused: a mark is one transaction of a condition
-  check and an update, and DynamoDB authorizes each. The check is now that
-  transaction, with conditions that can never hold, so it still writes
-  nothing. A refusal of either action is the warning that names the principal
-  and the policy `spore-host/spawn-user-lifecycle`; a probe cancelled for any
-  other reason (a throttle, say) is reported as not checked, not as a pass.
-  - In a region with no lease table yet, the check no longer says "the first
-    launch creates it". That first mark needs `dynamodb:CreateTable` and
-    `dynamodb:TagResource`, which nothing can check without creating the
-    table, and the check now says so. It also tries the mark's writes on the
-    `us-east-1` table (the global scope's, which `spawn setup-account`
-    creates), rather than passing on `DescribeTable` alone, which any
-    read-only identity holds. With no table there either, it reports the
-    check as not run and points at `spawn setup-account`.
-  - Outside the aws partition (GovCloud, China and the rest) it no longer
-    tries the `us-east-1` table, which those credentials cannot reach, and no
-    longer points a refusal at `spore-host/spawn-user-lifecycle`, whose ARNs
-    are aws-partition ones.
-- **Outside the aws partition, a lease mark no longer stops the marks after
-  it** (#1672). spawn's global lease scope lives in `us-east-1`. A mark of it
-  from GovCloud or China credentials was refused, and a refusal stops every
-  later mark in the process, so a launch whose IAM setup marked first never
-  marked its own region. spawn no longer marks the global scope outside the
-  aws partition; regional marks go on as before.
+- **`spawn doctor`'s "idle teardown" check passes only when every mark a
+  launch makes would be written, and the idle teardown could then judge the
+  account** (#1672). Before, it could pass while every mark was refused.
+  - It tries the write a mark makes. It tried an `UpdateItem` on its own, so
+    an identity granted `dynamodb:UpdateItem` but not
+    `dynamodb:ConditionCheckItem` passed. A mark is one transaction of a
+    condition check and an update, and DynamoDB authorizes each. The check
+    is now that transaction, with conditions that can never hold, so it
+    still writes nothing.
+  - It checks the `us-east-1` table as well as the launch region's. Every
+    launch also marks the global scope, whose table is there, so an identity
+    refused there (an SCP that allows only the launch region, say) leaves
+    the account never idle-torn-down.
+  - A table that does not exist yet is "not checked", never a pass, even
+    when the mark's writes are allowed on `us-east-1`. Its first mark needs
+    `dynamodb:CreateTable` and `dynamodb:TagResource`, which nothing can
+    check without creating the table. With no `us-east-1` table it points at
+    `spawn setup-account`, which creates it.
+  - Outside the aws partition (GovCloud, China and the rest) it warns that
+    idle teardown is unavailable there, and probes nothing. The global scope
+    can never be marked from there, and the idle teardown cannot judge an
+    account without it.
+  - Only a refusal (AccessDenied and the credential errors) is reported as
+    one, naming the principal and the policy
+    `spore-host/spawn-user-lifecycle`. A throttle, a timeout, a 5xx or a
+    table being created or deleted is "not checked", and so is running with
+    no region configured.
+- **A lease mark refused in one region no longer stops the marks in other
+  regions** (#1672). A refusal stopped every later mark in the process. A
+  launch marks the global scope (in `us-east-1`) first, so an SCP denying
+  `us-east-1` left its own region unmarked. A refused table is now not asked
+  again, and the others are still marked.
+- **Outside the aws partition spawn no longer marks the global lease scope**
+  (#1672). Its table is in `us-east-1`, which GovCloud or China credentials
+  cannot reach. The partition is read from the configured region, else from
+  the regions the same mark names, else from the caller's ARN, so a GovCloud
+  user with no default region is covered too.
 
 ### Security
 

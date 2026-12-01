@@ -22,9 +22,11 @@
 // goes on. A user whose IAM lacks the lease actions is the normal case today,
 // and every CLI invocation is a new process, so even a once-per-process
 // warning would be a warning on every launch. `spawn doctor` reports it
-// instead ("idle teardown", Probe). An identity that is refused is not asked
-// again in the same process, so a pool of a hundred workers waits for the
-// lease at most once. The one thing a user does see is a long wait: when a
+// instead ("idle teardown", Probe). An identity refused one region's table is
+// not asked about that table again in the same process, so a pool of a
+// hundred workers waits for the lease at most once; a refusal of one table (an
+// SCP that denies us-east-1, say) does not stop the marks in another
+// (spawn#1672). The one thing a user does see is a long wait: when a
 // teardown really holds the lease, a mark waits (up to lifecycle's 10
 // minutes), and after waitNotice it says why on stderr.
 //
@@ -46,7 +48,10 @@
 //
 // Outside the aws partition (GovCloud, China, the ISO partitions) ScopeGlobal
 // is not marked: its table is in ControlRegion, which those credentials
-// cannot reach (GlobalReachable). Regional scopes are marked as anywhere else.
+// cannot reach (GlobalReachable). The partition is read from the config's
+// region, else from the regional scopes of the same mark, else from the
+// caller's ARN; only when none of them says is the global scope tried.
+// Regional scopes are marked as anywhere else.
 package lifecyclemark
 
 import (
@@ -64,6 +69,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
@@ -93,12 +99,38 @@ var awsPartitionRegion = regexp.MustCompile(`^(us|eu|ap|sa|ca|me|af|il|mx)-\w+-\
 // GlobalReachable reports whether credentials used in region can reach
 // ControlRegion's table, which holds ScopeGlobal: whether region is in the aws
 // partition. An empty region says nothing about the partition and counts as
-// reachable, as Mark has always treated it. Outside the aws partition Mark
-// does not mark ScopeGlobal (spawn#1672): the call could only fail, and a
-// failure there is a refusal that would stop the process's regional marks
-// too.
+// reachable; Mark looks further (globalReachable). Outside the aws partition
+// Mark does not mark ScopeGlobal (spawn#1672): the call could only be refused.
 func GlobalReachable(region string) bool {
 	return region == "" || awsPartitionRegion.MatchString(region)
+}
+
+// globalReachable decides, for one mark, whether ScopeGlobal's table can be
+// reached: from cfgRegion when it is set, else from the mark's regional
+// scopes (a GovCloud user with no default region still marks a us-gov-*
+// region), else from the caller's ARN partition. With none of them it is
+// tried: a refusal then refuses only ControlRegion's table.
+func globalReachable(cfgRegion string, scopes []string, arnPartition string) bool {
+	if cfgRegion != "" {
+		return GlobalReachable(cfgRegion)
+	}
+	for _, s := range scopes {
+		if s != "" && s != ScopeGlobal {
+			return GlobalReachable(s)
+		}
+	}
+	if arnPartition != "" {
+		return arnPartition == "aws"
+	}
+	return true
+}
+
+// tableRegion is the region whose lifecycle table holds scope's item.
+func tableRegion(scope string) string {
+	if scope == ScopeGlobal {
+		return ControlRegion
+	}
+	return scope
 }
 
 // ScopeGlobal is the scope of spawn's account-wide resources.
@@ -172,17 +204,27 @@ type marker struct {
 	debugf func(format string, args ...any)
 	now    func() time.Time
 	sleep  func(ctx context.Context, d time.Duration) error
-	// refused: an identity was refused the table; no more marks this process.
-	refused bool
-	logged  bool
+	// refused: the tables (by region) an identity was refused; none is asked
+	// again this process. refusedAll: no table is (a test binary, or a refusal
+	// that names no table).
+	refused    map[string]bool
+	refusedAll bool
+	logged     bool
 	// loggedGlobal: the skip of an unreachable global scope was logged.
 	loggedGlobal bool
 	waiting      map[string]time.Duration
 	marked       map[string]time.Time
-	// accountOf resolves cfg's account (sts:GetCallerIdentity, which needs no
+	// accountOf resolves cfg's caller (sts:GetCallerIdentity, which needs no
 	// permission); accounts caches it by access key.
-	accountOf func(ctx context.Context, cfg aws.Config) (string, error)
-	accounts  map[string]string
+	accountOf func(ctx context.Context, cfg aws.Config) (caller, error)
+	accounts  map[string]caller
+}
+
+// caller is who a mark's credentials belong to: the account, and the
+// partition of their ARN (aws, aws-us-gov, aws-cn, ...).
+type caller struct {
+	account   string
+	partition string
 }
 
 func newMarker() *marker {
@@ -191,22 +233,33 @@ func newMarker() *marker {
 		out:       os.Stderr,
 		debugf:    log.Printf,
 		now:       time.Now,
+		refused:   map[string]bool{},
 		waiting:   map[string]time.Duration{},
 		marked:    map[string]time.Time{},
 		accountOf: defaultAccountOf,
-		accounts:  map[string]string{},
+		accounts:  map[string]caller{},
 	}
 }
 
-func defaultAccountOf(ctx context.Context, cfg aws.Config) (string, error) {
+func defaultAccountOf(ctx context.Context, cfg aws.Config) (caller, error) {
 	if testing.Testing() {
-		return "", errInTest
+		return caller{}, errInTest
 	}
 	out, err := sts.NewFromConfig(cfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
 	if err != nil {
-		return "", err
+		return caller{}, err
 	}
-	return aws.ToString(out.Account), nil
+	return caller{account: aws.ToString(out.Account), partition: arnPartition(aws.ToString(out.Arn))}, nil
+}
+
+// arnPartition is the partition of an ARN ("aws-us-gov" in
+// arn:aws-us-gov:sts::...), or "" when it is not one.
+func arnPartition(s string) string {
+	a, err := arn.Parse(s)
+	if err != nil {
+		return ""
+	}
+	return a.Partition
 }
 
 var std = newMarker()
@@ -247,14 +300,14 @@ func Override(f Factory, out io.Writer, debugf func(format string, args ...any))
 	if debugf != nil {
 		std.debugf = debugf
 	}
-	std.refused, std.logged, std.loggedGlobal = false, false, false
-	std.waiting, std.marked, std.accounts = map[string]time.Duration{}, map[string]time.Time{}, map[string]string{}
+	std.refused, std.refusedAll, std.logged, std.loggedGlobal = map[string]bool{}, false, false, false
+	std.waiting, std.marked, std.accounts = map[string]time.Duration{}, map[string]time.Time{}, map[string]caller{}
 	return func() {
 		std.mu.Lock()
 		defer std.mu.Unlock()
 		std.factory, std.out, std.debugf, std.now, std.sleep = saved.factory, saved.out, saved.debugf, saved.now, saved.sleep
-		std.refused, std.logged, std.loggedGlobal = false, false, false
-		std.waiting, std.marked, std.accounts = map[string]time.Duration{}, map[string]time.Time{}, map[string]string{}
+		std.refused, std.refusedAll, std.logged, std.loggedGlobal = map[string]bool{}, false, false, false
+		std.waiting, std.marked, std.accounts = map[string]time.Duration{}, map[string]time.Time{}, map[string]caller{}
 	}
 }
 
@@ -272,22 +325,14 @@ func (m *marker) mark(ctx context.Context, cfg aws.Config, scopes ...string) {
 	}
 	who := identity(ctx, cfg)
 	m.mu.Lock()
-	if m.refused {
+	if m.refusedAll {
 		m.mu.Unlock()
 		return
 	}
 	now := m.now()
 	var todo []string
 	for _, s := range scopes {
-		if s == "" {
-			continue
-		}
-		if s == ScopeGlobal && !GlobalReachable(cfg.Region) {
-			if !m.loggedGlobal {
-				m.loggedGlobal = true
-				m.debugf("lifecyclemark: not marking the global scope: its table is in %s, which credentials for %s cannot reach",
-					ControlRegion, cfg.Region)
-			}
+		if s == "" || m.refused[tableRegion(s)] {
 			continue
 		}
 		if t, ok := m.marked[who+"|"+s]; ok && who != "" && now.Sub(t) < cacheFor {
@@ -297,8 +342,18 @@ func (m *marker) mark(ctx context.Context, cfg aws.Config, scopes ...string) {
 	}
 	factory := m.factory
 	m.mu.Unlock()
-	if len(todo) == 0 || m.isInfra(ctx, cfg, who) {
+	if len(todo) == 0 {
 		return
+	}
+	id, known := m.caller(ctx, cfg, who)
+	if known && id.account == footprintspawn.InfraAccountID {
+		return
+	}
+	if !globalReachable(cfg.Region, scopes, id.partition) {
+		todo = m.withoutGlobal(todo, cfg.Region, scopes)
+		if len(todo) == 0 {
+			return
+		}
 	}
 
 	c, err := lifecycle.New(lifecycle.Options{
@@ -309,15 +364,15 @@ func (m *marker) mark(ctx context.Context, cfg aws.Config, scopes ...string) {
 		Sleep:         m.sleeper(todo),
 	})
 	if err != nil {
-		m.fail(err)
+		m.fail("", err)
 		return
 	}
 	for _, s := range todo {
+		if m.isRefused(tableRegion(s)) {
+			continue // refused earlier in this mark (a region's scope and global share us-east-1)
+		}
 		if err := c.MarkActive(ctx, Tool, s); err != nil {
-			m.fail(fmt.Errorf("scope %s: %w", s, err))
-			if m.isRefused() {
-				return
-			}
+			m.fail(tableRegion(s), fmt.Errorf("scope %s: %w", s, err))
 			continue
 		}
 		if who != "" {
@@ -326,6 +381,26 @@ func (m *marker) mark(ctx context.Context, cfg aws.Config, scopes ...string) {
 			m.mu.Unlock()
 		}
 	}
+}
+
+// withoutGlobal drops ScopeGlobal from todo, logging the first time why.
+func (m *marker) withoutGlobal(todo []string, cfgRegion string, scopes []string) []string {
+	out := todo[:0:0]
+	for _, s := range todo {
+		if s != ScopeGlobal {
+			out = append(out, s)
+		}
+	}
+	if len(out) != len(todo) {
+		m.mu.Lock()
+		if !m.loggedGlobal {
+			m.loggedGlobal = true
+			m.debugf("lifecyclemark: not marking the global scope: its table is in %s, outside these credentials' partition "+
+				"(region %q, scopes %v)", ControlRegion, cfgRegion, scopes)
+		}
+		m.mu.Unlock()
+	}
+	return out
 }
 
 // sleeper is lifecycle's Sleep. MarkActive waits while the table is being
@@ -361,45 +436,52 @@ func (m *marker) sleeper(scopes []string) func(ctx context.Context, d time.Durat
 	}
 }
 
-// isInfra reports whether cfg's account is spore.host's infra account. An
-// account that cannot be resolved is marked as any other: the mark itself
-// will then most likely fail, and log.
-func (m *marker) isInfra(ctx context.Context, cfg aws.Config, who string) bool {
+// caller resolves who cfg's credentials belong to, cached by access key. ok
+// is false when it cannot be resolved; the mark then goes on as in any
+// account (it will most likely fail, and log), with the partition unknown.
+func (m *marker) caller(ctx context.Context, cfg aws.Config, who string) (caller, bool) {
 	m.mu.Lock()
-	acct, ok := m.accounts[who]
+	id, ok := m.accounts[who]
 	lookup := m.accountOf
 	m.mu.Unlock()
-	if !ok || who == "" {
-		var err error
-		if acct, err = lookup(ctx, cfg); err != nil {
-			return false
-		}
-		if who != "" {
-			m.mu.Lock()
-			m.accounts[who] = acct
-			m.mu.Unlock()
-		}
+	if ok && who != "" {
+		return id, true
 	}
-	return acct == footprintspawn.InfraAccountID
+	id, err := lookup(ctx, cfg)
+	if err != nil {
+		return caller{}, false
+	}
+	if who != "" {
+		m.mu.Lock()
+		m.accounts[who] = id
+		m.mu.Unlock()
+	}
+	return id, true
 }
 
-func (m *marker) isRefused() bool {
+// isRefused reports whether region's table was refused this process.
+func (m *marker) isRefused(region string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.refused
+	return m.refusedAll || m.refused[region]
 }
 
-// fail records a failed mark: one diagnostic log line per process, nothing
-// the user sees, and no more marks after a refusal.
-func (m *marker) fail(err error) {
+// fail records a failed mark of region's table ("" when the failure names no
+// table): one diagnostic log line per process, nothing the user sees, and no
+// more marks of that table after a refusal. Other tables are still marked.
+func (m *marker) fail(region string, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if errors.Is(err, errInTest) {
-		m.refused = true
+		m.refusedAll = true
 		return
 	}
 	if isRefusal(err) {
-		m.refused = true
+		if region == "" {
+			m.refusedAll = true
+		} else {
+			m.refused[region] = true
+		}
 	}
 	if m.logged {
 		return
@@ -470,16 +552,24 @@ const probeNever = "attribute_exists(#k) AND attribute_not_exists(#k)"
 // reason is ErrInconclusive. Probing the UpdateItem alone would pass an
 // identity granted UpdateItem but not ConditionCheckItem, whose every mark is
 // refused (spawn#1672). nil means usable; ErrNoTable that the table does not
-// exist yet; ErrInconclusive that the probe proved nothing; any other error is
-// the refusal.
+// exist yet; ErrInconclusive that the probe proved nothing (a throttle, a
+// timeout, a 5xx, a table being created or deleted); any other error is the
+// refusal, and only what isRefusal calls one (AccessDenied and the
+// credential errors) is.
 func Probe(ctx context.Context, api lifecycle.API) error {
-	_, err := api.DescribeTable(ctx, &dynamodb.DescribeTableInput{TableName: aws.String(lifecycle.TableName)})
+	out, err := api.DescribeTable(ctx, &dynamodb.DescribeTableInput{TableName: aws.String(lifecycle.TableName)})
 	var nf *ddbtypes.ResourceNotFoundException
 	switch {
 	case errors.As(err, &nf):
 		return ErrNoTable
 	case err != nil:
-		return fmt.Errorf("dynamodb:DescribeTable: %w", err)
+		return probeFailure("dynamodb:DescribeTable", err)
+	}
+	if out != nil && out.Table != nil {
+		switch st := out.Table.TableStatus; st {
+		case ddbtypes.TableStatusCreating, ddbtypes.TableStatusDeleting:
+			return fmt.Errorf("%w: the table is %s; try again", ErrInconclusive, st)
+		}
 	}
 	key := func(k string) map[string]ddbtypes.AttributeValue {
 		return map[string]ddbtypes.AttributeValue{"pk": &ddbtypes.AttributeValueMemberS{Value: k}}
@@ -510,7 +600,18 @@ func Probe(ctx context.Context, api lifecycle.API) error {
 	case err == nil:
 		return errors.New("the probe's never-true conditions held; the table is not behaving as DynamoDB")
 	}
-	return fmt.Errorf("the mark's transaction (dynamodb:ConditionCheckItem, dynamodb:UpdateItem): %w", err)
+	return probeFailure("the mark's transaction (dynamodb:ConditionCheckItem, dynamodb:UpdateItem)", err)
+}
+
+// probeFailure is a failed probe call: a refusal when isRefusal says so, and
+// ErrInconclusive otherwise. A throttle, a timeout, a 5xx or a table that
+// vanished between the calls proves nothing about the identity, and must not
+// send an administrator to attach a policy.
+func probeFailure(what string, err error) error {
+	if isRefusal(err) {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	return fmt.Errorf("%w: %s: %v; try again", ErrInconclusive, what, err)
 }
 
 // cancelledByConditions reports whether a cancellation is the probe's own:

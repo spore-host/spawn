@@ -210,7 +210,9 @@ func TestMarkSkipsTheInfraAccount(t *testing.T) {
 	install(t, fs.factory, &buf)
 	std.mu.Lock()
 	prev := std.accountOf
-	std.accountOf = func(context.Context, aws.Config) (string, error) { return footprintspawn.InfraAccountID, nil }
+	std.accountOf = func(context.Context, aws.Config) (caller, error) {
+		return caller{account: footprintspawn.InfraAccountID}, nil
+	}
 	std.mu.Unlock()
 	t.Cleanup(func() { std.mu.Lock(); std.accountOf = prev; std.mu.Unlock() })
 
@@ -404,6 +406,160 @@ func TestMarkSkipsTheGlobalScopeOutsideTheAWSPartition(t *testing.T) {
 	}
 	if !strings.Contains(debug.String(), "not marking the global scope") {
 		t.Errorf("the skip left no diagnostic line: %q", debug.String())
+	}
+}
+
+// A refusal of one table refuses that table only (spawn#1672). An SCP that
+// denies us-east-1 refuses the global scope's table, which IAM creates mark
+// first; every other region must still be marked, in the same mark and in
+// later ones, and the refused table must not be asked again.
+func TestMarkARefusedTableDoesNotStopOtherRegions(t *testing.T) {
+	fs := fakes{}
+	denied := lifecycletest.New()
+	denied.Err = func(string, any) error {
+		return &smithy.GenericAPIError{Code: "AccessDeniedException",
+			Message: "with an explicit deny in a service control policy"}
+	}
+	fs[ControlRegion] = denied
+	install(t, fs.factory, &bytes.Buffer{})
+	ctx := context.Background()
+	cfg := cfgFor("AKIASCP")
+
+	Mark(ctx, cfg, ScopeGlobal, "eu-west-1")
+	Mark(ctx, cfg, "eu-west-2")
+	before := denied.Calls("TransactWriteItems") + denied.Calls("DescribeTable")
+	Mark(ctx, cfg, ScopeGlobal, "eu-central-1")
+
+	for _, region := range []string{"eu-west-1", "eu-west-2", "eu-central-1"} {
+		if it := item(t, fs[region], region); attr(it, "state") != string(lifecycle.StateActive) {
+			t.Errorf("%s was not marked after the %s table was refused: %v", region, ControlRegion, it)
+		}
+	}
+	if after := denied.Calls("TransactWriteItems") + denied.Calls("DescribeTable"); after != before {
+		t.Errorf("the refused %s table was asked again (%d more calls)", ControlRegion, after-before)
+	}
+}
+
+// With no region configured, the partition comes from the mark's regional
+// scopes, and else from the caller's ARN: a GovCloud user with no default
+// region must not have the global mark sent to us-east-1 (spawn#1672).
+func TestMarkInfersThePartitionWithoutARegion(t *testing.T) {
+	ctx := context.Background()
+	unreachable := func() *lifecycletest.Fake {
+		f := lifecycletest.New()
+		f.Err = func(string, any) error {
+			return &smithy.GenericAPIError{Code: "UnrecognizedClientException", Message: "The security token included in the request is invalid."}
+		}
+		return f
+	}
+	t.Run("from the regional scopes", func(t *testing.T) {
+		fs := fakes{ControlRegion: unreachable()}
+		install(t, fs.factory, &bytes.Buffer{})
+		cfg := cfgFor("AKIAGOV1")
+		cfg.Region = ""
+		Mark(ctx, cfg, ScopeGlobal, "us-gov-east-1")
+		if n := fs[ControlRegion].Calls("TransactWriteItems") + fs[ControlRegion].Calls("DescribeTable"); n != 0 {
+			t.Errorf("the global mark went to %s %d times", ControlRegion, n)
+		}
+		if it := item(t, fs["us-gov-east-1"], "us-gov-east-1"); attr(it, "state") != string(lifecycle.StateActive) {
+			t.Errorf("the GovCloud region was not marked: %v", it)
+		}
+	})
+	t.Run("from the caller's ARN", func(t *testing.T) {
+		fs := fakes{ControlRegion: unreachable()}
+		install(t, fs.factory, &bytes.Buffer{})
+		std.mu.Lock()
+		std.accountOf = func(context.Context, aws.Config) (caller, error) {
+			return caller{account: "123456789012", partition: arnPartition("arn:aws-us-gov:sts::123456789012:assumed-role/r/s")}, nil
+		}
+		std.mu.Unlock()
+		t.Cleanup(func() { std.mu.Lock(); std.accountOf = defaultAccountOf; std.mu.Unlock() })
+		cfg := cfgFor("AKIAGOV2")
+		cfg.Region = ""
+		Mark(ctx, cfg, ScopeGlobal)
+		if n := fs[ControlRegion].Calls("TransactWriteItems") + fs[ControlRegion].Calls("DescribeTable"); n != 0 {
+			t.Errorf("the global mark went to %s %d times", ControlRegion, n)
+		}
+	})
+	t.Run("unknown: tried", func(t *testing.T) {
+		fs := fakes{}
+		install(t, fs.factory, &bytes.Buffer{})
+		cfg := cfgFor("AKIAANY")
+		cfg.Region = ""
+		Mark(ctx, cfg, ScopeGlobal)
+		if it := item(t, fs[ControlRegion], ScopeGlobal); attr(it, "state") != string(lifecycle.StateActive) {
+			t.Errorf("with nothing to say the partition, the global scope was not marked: %v", it)
+		}
+	})
+}
+
+func TestArnPartition(t *testing.T) {
+	for in, want := range map[string]string{
+		"arn:aws:sts::123456789012:assumed-role/r/s":        "aws",
+		"arn:aws-us-gov:sts::123456789012:assumed-role/r/s": "aws-us-gov",
+		"arn:aws-cn:iam::123456789012:user/u":               "aws-cn",
+		"":                                                  "",
+		"not-an-arn":                                        "",
+	} {
+		if got := arnPartition(in); got != want {
+			t.Errorf("arnPartition(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Probe calls a failure a refusal only when it is one (AccessDenied, the
+// credential errors). A throttle, a 5xx, a timeout, or a table being created
+// or deleted proves nothing about the identity and is ErrInconclusive, so
+// doctor does not send an administrator to attach a policy (spawn#1672).
+func TestProbeCallsOnlyARefusalARefusal(t *testing.T) {
+	ctx := context.Background()
+	newTable := func(t *testing.T) *lifecycletest.Fake {
+		t.Helper()
+		f := lifecycletest.New()
+		if err := lifecycleClient(t, f).MarkActive(ctx, Tool, "us-east-1"); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	failOn := func(f *lifecycletest.Fake, op string, err error) *lifecycletest.Fake {
+		f.Err = func(o string, _ any) error {
+			if o == op {
+				return err
+			}
+			return nil
+		}
+		return f
+	}
+	api := func(code string) error { return &smithy.GenericAPIError{Code: code, Message: code} }
+	creating := lifecycletest.New()
+	if err := lifecycleClient(t, creating).MarkActive(ctx, Tool, "us-east-1"); err != nil {
+		t.Fatal(err)
+	}
+	creating.SetStatus(lifecycle.TableName, types.TableStatusCreating, 100)
+
+	for _, tc := range []struct {
+		name    string
+		f       *lifecycletest.Fake
+		refusal bool
+	}{
+		{"DescribeTable refused", failOn(newTable(t), "DescribeTable", api("AccessDeniedException")), true},
+		{"DescribeTable throttled", failOn(newTable(t), "DescribeTable", api("ThrottlingException")), false},
+		{"DescribeTable timed out", failOn(newTable(t), "DescribeTable", context.DeadlineExceeded), false},
+		{"transaction refused", failOn(newTable(t), "TransactWriteItems", api("AccessDeniedException")), true},
+		{"transaction with expired credentials", failOn(newTable(t), "TransactWriteItems", api("ExpiredTokenException")), true},
+		{"transaction 5xx", failOn(newTable(t), "TransactWriteItems", api("InternalServerError")), false},
+		{"table gone between the calls", failOn(newTable(t), "TransactWriteItems", &types.ResourceNotFoundException{Message: aws.String("gone")}), false},
+		{"table being created", creating, false},
+	} {
+		err := Probe(ctx, tc.f)
+		switch {
+		case err == nil:
+			t.Errorf("%s: passed", tc.name)
+		case tc.refusal && errors.Is(err, ErrInconclusive):
+			t.Errorf("%s: %v, want a refusal", tc.name, err)
+		case !tc.refusal && !errors.Is(err, ErrInconclusive):
+			t.Errorf("%s: %v, want ErrInconclusive", tc.name, err)
+		}
 	}
 }
 
