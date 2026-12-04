@@ -1,0 +1,445 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/aws-sdk-go-v2/service/iam"
+	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
+	"github.com/spore-host/libs/lifecycle"
+	libtags "github.com/spore-host/libs/tags"
+
+	"github.com/spore-host/spawn/internal/sdkanswer"
+	spawnaws "github.com/spore-host/spawn/pkg/aws"
+	"github.com/spore-host/spawn/pkg/instancerole"
+)
+
+// spawn#1684: plans held, never run. The first account-idle report of the dev
+// account planned global deletions with its CloudFormation stacks unlisted
+// (a failed listing was only a warning) and with all 11 regions unmarked, so
+// that a launch there could not have fenced the teardown.
+
+const idleRole = "arn:aws:iam::" + idleAcct + ":role/spawn-instance-abc"
+
+// twoRegions is newIdleWorld covering us-east-1 and us-west-2, in mode.
+func twoRegions(t *testing.T, mode string) *idleWorld {
+	t.Helper()
+	w := newIdleWorld(t)
+	w.r.regions = []string{"us-east-1", "us-west-2"}
+	w.ec2.regions = []string{"us-east-1", "us-west-2"}
+	w.r.accountIdle = mode
+	return w
+}
+
+// due marks scopes, observes every scope idle, and runs again past the grace.
+func (w *idleWorld) due(scopes ...string) Summary {
+	w.t.Helper()
+	w.markActive(scopes...)
+	w.run()
+	w.clock.add(25 * time.Hour)
+	return w.run()
+}
+
+// reportLines are the account-idle REPORT lines of scope since from.
+func (w *idleWorld) reportLines(scope string, from int) []string {
+	var out []string
+	for _, l := range strings.Split(w.logs.String()[from:], "\n") {
+		if strings.Contains(l, "account-idle REPORT account="+idleAcct+" region="+scope+" ") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func (w *idleWorld) describedRole() bool {
+	for _, a := range w.deleter.describedARNs {
+		if a == idleRole {
+			return true
+		}
+	}
+	return false
+}
+
+// Report mode, one region never marked: the global plan is logged in full,
+// every line held=true after the reason, and counted held, not reported. The
+// marked region is reported as before.
+func TestAccountIdleUnmarkedRegionHoldsGlobalInReportMode(t *testing.T) {
+	w := twoRegions(t, accountIdleReport)
+	sum := w.due("us-east-1", lifecycle.ScopeGlobal)
+	if sum.AccountIdleHeldUnmarked != 1 || sum.AccountIdleReported != 1 || sum.AccountIdleWouldDelete != 1 || sum.AccountIdleClaimed != 2 {
+		t.Fatalf("%+v: want global claimed and held, us-east-1 reported with its one would-delete\n%s", sum, w.logs.String())
+	}
+	if len(w.deleter.deleted) != 0 {
+		t.Fatalf("deleted %v", w.deleter.deleted)
+	}
+	lines := w.reportLines(lifecycle.ScopeGlobal, 0)
+	if len(lines) != 3 {
+		t.Fatalf("global lines %q, want the reason, the role and the summary", lines)
+	}
+	for _, l := range lines {
+		if !strings.Contains(l, "region=global held=true ") {
+			t.Errorf("a global line is not labelled held: %s", l)
+		}
+	}
+	for _, want := range []string{
+		`region=global held=true reason="lease unavailable in 1 of 2 covered regions (no spawn creator has marked us-west-2): ` +
+			`a launch there would not stop this teardown, so the global scope is held until a creator has marked every covered region (spawn#1684)"`,
+		"region=global held=true outcome=would-delete type=AWS::IAM::Role name=spawn-instance-abc",
+		"region=global held=true would_delete=1 kept=0",
+		"account-idle REPORT account=" + idleAcct + " region=us-east-1 would_delete=1 kept=1",
+	} {
+		if !strings.Contains(w.logs.String(), want) {
+			t.Errorf("logs lack %q:\n%s", want, w.logs.String())
+		}
+	}
+}
+
+// Reap mode, one region never marked: the global scope is not claimed and
+// nothing of it is planned; the marked region goes on as before.
+func TestAccountIdleUnmarkedRegionHoldsGlobalInReapMode(t *testing.T) {
+	w := twoRegions(t, accountIdleReap)
+	sum := w.due("us-east-1", lifecycle.ScopeGlobal)
+	if sum.AccountIdleHeldUnmarked != 1 || sum.AccountIdleClaimed != 1 || sum.AccountIdleReported != 1 {
+		t.Fatalf("%+v: want global held unclaimed and us-east-1 reported\n%s", sum, w.logs.String())
+	}
+	if lines := w.reportLines(lifecycle.ScopeGlobal, 0); len(lines) != 0 {
+		t.Errorf("reap logged a held global plan: %q", lines)
+	}
+	if w.describedRole() {
+		t.Error("reap re-read the global role, so it planned a held scope")
+	}
+	if it := w.item(lifecycle.ScopeGlobal); it.Lease != nil || it.State != lifecycle.StateIdle {
+		t.Errorf("global item %+v, want IDLE with no lease: never claimed", it)
+	}
+	if !strings.Contains(w.logs.String(), "region=global: idle for 25h0m0s, past the grace; held: lease unavailable in 1 of 2 covered regions "+
+		"(no spawn creator has marked us-west-2)") || !strings.Contains(w.logs.String(), "not claimed, nothing planned or deleted") {
+		t.Errorf("the hold is not explained:\n%s", w.logs.String())
+	}
+}
+
+// The hold lifts by itself once a creator has marked every covered region.
+func TestAccountIdleUnmarkedHoldLiftsOnceEveryRegionIsMarked(t *testing.T) {
+	for _, mode := range []string{accountIdleReport, accountIdleReap} {
+		t.Run(mode, func(t *testing.T) {
+			w := twoRegions(t, mode)
+			w.due("us-east-1", lifecycle.ScopeGlobal)
+			from := w.logs.Len()
+			w.markActive("us-west-2")
+			var sum Summary
+			for range 2 {
+				s := w.run()
+				sum.AccountIdleHeldUnmarked += s.AccountIdleHeldUnmarked
+				w.clock.add(25 * time.Hour)
+			}
+			if sum.AccountIdleHeldUnmarked != 0 {
+				t.Errorf("held %d after us-west-2 was marked", sum.AccountIdleHeldUnmarked)
+			}
+			if !strings.Contains(w.logs.String()[from:], "account-idle REPORT account="+idleAcct+" region=global would_delete=1 kept=0") {
+				t.Errorf("global not reported once every region was marked:\n%s", w.logs.String()[from:])
+			}
+		})
+	}
+}
+
+// A covered region whose lease cannot be read holds the global scope too:
+// whether a creator marked it cannot be told.
+func TestAccountIdleUnreadableRegionLeaseHoldsGlobal(t *testing.T) {
+	for _, mode := range []string{accountIdleReport, accountIdleReap} {
+		t.Run(mode, func(t *testing.T) {
+			w := twoRegions(t, mode)
+			w.markActive("us-east-1", "us-west-2", lifecycle.ScopeGlobal)
+			w.unreadable["us-west-2"] = true
+			w.run()
+			w.clock.add(25 * time.Hour)
+			sum := w.run()
+			if sum.AccountIdleHeldUnmarked != 1 || sum.AccountIdleReported != 1 {
+				t.Fatalf("%+v: want global held and us-east-1 reported\n%s", sum, w.logs.String())
+			}
+			if !strings.Contains(w.logs.String(), "lease unavailable in 1 of 2 covered regions (the lease of us-west-2 could not be read or updated)") {
+				t.Errorf("the hold does not name the unreadable region:\n%s", w.logs.String())
+			}
+		})
+	}
+}
+
+// stackAccount is a member account answered in-process: one deletable
+// spawn-instance role and nothing else, its stacks listing denied when
+// denyStacks is set, as the dev account's member role was.
+func stackAccount(denyStacks bool) sdkanswer.Func {
+	spawnTags := []iamtypes.Tag{{Key: aws.String(libtags.ManagedBy), Value: aws.String("spawn")}, {Key: aws.String("spawn:managed"), Value: aws.String("true")}}
+	return func(service, op string, _ any) (any, error) {
+		switch service + "." + op {
+		case "CloudFormation.DescribeStacks":
+			if denyStacks {
+				return nil, sdkanswer.Err("AccessDenied")
+			}
+		case "IAM.ListRoles":
+			return &iam.ListRolesOutput{Roles: []iamtypes.Role{{RoleName: aws.String("spawn-instance-abc"), Arn: aws.String(idleRole)}}}, nil
+		case "IAM.ListRoleTags":
+			return &iam.ListRoleTagsOutput{Tags: spawnTags}, nil
+		case "EC2.DescribeRegions":
+			return &ec2.DescribeRegionsOutput{Regions: []ec2types.Region{{RegionName: aws.String("us-east-1")}}}, nil
+		}
+		return nil, nil
+	}
+}
+
+// useStackAccount plans w's account with pkg/aws's own footprint scan over
+// stackAccount, so a denied stacks listing reaches the sweep as it does in
+// production.
+func (w *idleWorld) useStackAccount(denyStacks bool) {
+	c := spawnaws.NewClientFromConfig(sdkanswer.Config("us-east-1", stackAccount(denyStacks)))
+	w.acct.footprintFor = func(ctx context.Context, regions []string, _ instancerole.References, now time.Time) idleFootprint {
+		rep, gaps := c.AccountFootprintWithGaps(ctx, idleAcct, regions, now)
+		return idleFootprint{report: rep, gaps: gaps, deleter: w.deleter}
+	}
+}
+
+// With the stacks listing denied, every region marked: the global plan is
+// held, in report mode labelled with the failed listing, in reap mode not
+// run at all (would_delete=0). The region whose listing failed is held too.
+func TestAccountIdleStacksAccessDeniedHoldsTheGlobalPlan(t *testing.T) {
+	t.Run("report", func(t *testing.T) {
+		w := newIdleWorld(t)
+		w.useStackAccount(true)
+		sum := w.due("us-east-1", lifecycle.ScopeGlobal)
+		if sum.AccountIdleHeldIncomplete != 2 || sum.AccountIdleReported != 0 || sum.AccountIdleWouldDelete != 0 {
+			t.Fatalf("%+v: want both plans held, none reported\n%s", sum, w.logs.String())
+		}
+		lines := w.reportLines(lifecycle.ScopeGlobal, 0)
+		for _, l := range lines {
+			if !strings.Contains(l, "region=global held=true ") {
+				t.Errorf("a global line is not labelled held: %s", l)
+			}
+		}
+		for _, want := range []string{
+			`region=global held=true reason="the footprint is incomplete, listings failed: us-east-1: cloudformation stacks: `,
+			"(listing them needs cloudformation:DescribeStacks and cloudformation:ListStacks)",
+			"region=global held=true outcome=would-delete type=AWS::IAM::Role name=spawn-instance-abc",
+			"region=global held=true would_delete=1 kept=0",
+			`region=us-east-1 held=true reason="the footprint is incomplete`,
+		} {
+			if !strings.Contains(w.logs.String(), want) {
+				t.Errorf("logs lack %q:\n%s", want, w.logs.String())
+			}
+		}
+	})
+	t.Run("reap", func(t *testing.T) {
+		w := newIdleWorld(t)
+		w.r.accountIdle = accountIdleReap
+		w.useStackAccount(true)
+		sum := w.due("us-east-1", lifecycle.ScopeGlobal)
+		if sum.AccountIdleHeldIncomplete != 2 || sum.AccountIdleWouldDelete != 0 || sum.AccountIdleReported != 0 {
+			t.Fatalf("%+v: want would_delete=0 and both plans held\n%s", sum, w.logs.String())
+		}
+		if w.deleter.described != 0 || len(w.reportLines(lifecycle.ScopeGlobal, 0)) != 0 {
+			t.Errorf("reap planned a held scope: %d re-reads, lines %q", w.deleter.described, w.reportLines(lifecycle.ScopeGlobal, 0))
+		}
+		if !strings.Contains(w.logs.String(), "region=global: held: the footprint is incomplete, listings failed: us-east-1: cloudformation stacks:") ||
+			!strings.Contains(w.logs.String(), "released, nothing planned or deleted") {
+			t.Errorf("the hold is not explained:\n%s", w.logs.String())
+		}
+		// Released: the grace restarts, as after a report.
+		if it := w.item(lifecycle.ScopeGlobal); it.Lease != nil || it.State != lifecycle.StateActive {
+			t.Errorf("global after the hold: %+v, want ACTIVE with no lease", it)
+		}
+	})
+}
+
+// Every region marked and the footprint complete: global proceeds as today,
+// through the same scan, in both modes.
+func TestAccountIdleCompleteFootprintAndMarkedRegionsProceed(t *testing.T) {
+	for _, mode := range []string{accountIdleReport, accountIdleReap} {
+		t.Run(mode, func(t *testing.T) {
+			w := newIdleWorld(t)
+			w.r.accountIdle = mode
+			w.useStackAccount(false)
+			sum := w.due("us-east-1", lifecycle.ScopeGlobal)
+			if sum.AccountIdleHeldUnmarked+sum.AccountIdleHeldIncomplete != 0 || sum.AccountIdleReported != 2 || sum.AccountIdleWouldDelete != 1 {
+				t.Fatalf("%+v: want both scopes reported, the role would-delete\n%s", sum, w.logs.String())
+			}
+			if strings.Contains(w.logs.String(), "held=true") {
+				t.Errorf("a complete plan is labelled held:\n%s", w.logs.String())
+			}
+			if !strings.Contains(w.logs.String(), "account-idle REPORT account="+idleAcct+" region=global would_delete=1 kept=0") || len(w.deleter.deleted) != 0 {
+				t.Errorf("global not reported as before (deleted %v):\n%s", w.deleter.deleted, w.logs.String())
+			}
+		})
+	}
+}
+
+// The hold cannot be bypassed: over every combination of the two covered
+// regions' leases (marked, never marked, unreadable), the footprint's gaps
+// (none, either region, global), both modes, and the operated and the
+// self-hosted reaper, the global plan runs unheld exactly when every covered
+// region is marked and the footprint has no gap; a held one is never claimed
+// in reap mode, never re-read there, and never plans the reaper's own
+// removal; and the regions are judged as before: a marked region's plan is
+// held only by a gap of its own.
+func TestAccountIdleHoldCannotBeBypassed(t *testing.T) {
+	const (
+		marked = iota
+		unmarked
+		unreadable
+	)
+	stateName := []string{"marked", "unmarked", "unreadable"}
+	regions := []string{"us-east-1", "us-west-2"}
+	for _, mode := range []string{accountIdleReport, accountIdleReap} {
+		for _, selfHosted := range []bool{false, true} {
+			for s1 := marked; s1 <= unreadable; s1++ {
+				for s2 := marked; s2 <= unreadable; s2++ {
+					for _, gapIn := range []string{"", "us-east-1", "us-west-2", lifecycle.ScopeGlobal} {
+						states := []int{s1, s2}
+						name := fmt.Sprintf("%s/self=%t/%s,%s/gap=%s", mode, selfHosted, stateName[s1], stateName[s2], gapIn)
+						t.Run(name, func(t *testing.T) {
+							var w *idleWorld
+							var self *selfAWS
+							if selfHosted {
+								w, self = selfWorld(t)
+							} else {
+								w = newIdleWorld(t)
+							}
+							w.r.regions = regions
+							w.ec2.regions = regions
+							w.r.accountIdle = mode
+							if gapIn != "" {
+								w.gaps = []spawnaws.FootprintGap{{Region: gapIn, Warning: gapIn + ": cloudformation stacks: AccessDenied"}}
+							}
+							w.markActive(lifecycle.ScopeGlobal)
+							allMarked := true
+							for i, r := range regions {
+								switch states[i] {
+								case marked:
+									w.markActive(r)
+								case unmarked:
+									allMarked = false
+								case unreadable:
+									w.markActive(r)
+									w.unreadable[r] = true
+									allMarked = false
+								}
+							}
+							w.run()
+							w.clock.add(25 * time.Hour)
+							sum := w.run()
+							logs := w.logs.String()
+
+							hold := !allMarked || gapIn != ""
+							unheld := strings.Contains(logs, "account-idle REPORT account="+idleAcct+" region=global would_delete=")
+							if unheld == hold {
+								t.Fatalf("hold=%t but the global plan ran unheld=%t: %+v\n%s", hold, unheld, sum, logs)
+							}
+							if len(w.deleter.deleted) != 0 || (self != nil && len(self.writes) != 0) {
+								t.Fatalf("deleted %v", w.deleter.deleted)
+							}
+							if !hold {
+								// Nothing held: as before #1684, every scope
+								// is reported, and the self-hosted reaper
+								// plans its removal.
+								if sum.AccountIdleReported != 3 || strings.Contains(logs, "held=true") {
+									t.Errorf("an unheld account: %+v\n%s", sum, logs)
+								}
+								if selfHosted && sum.SelfRemovalPlanned != 1 {
+									t.Errorf("the self-hosted reaper did not plan its removal: %+v\n%s", sum, logs)
+								}
+								return
+							}
+							for _, l := range w.reportLines(lifecycle.ScopeGlobal, 0) {
+								if mode == accountIdleReap || !strings.Contains(l, "region=global held=true ") {
+									t.Errorf("held global line in %s mode: %s", mode, l)
+								}
+							}
+							if mode == accountIdleReap && w.describedRole() {
+								t.Error("reap re-read the held global plan's role")
+							}
+							if mode == accountIdleReap && !allMarked {
+								if it := w.item(lifecycle.ScopeGlobal); it.Lease != nil || it.State != lifecycle.StateIdle {
+									t.Errorf("global %+v: reap claimed a scope held for an unmarked region", it)
+								}
+							}
+							if sum.SelfRemovalPlanned != 0 || strings.Contains(logs, "reaper-selfremoval REPORT") {
+								t.Errorf("the self-removal was planned under a held global scope:\n%s", logs)
+							}
+							for i, r := range regions {
+								if states[i] != marked {
+									continue
+								}
+								ranUnheld := strings.Contains(logs, "account-idle REPORT account="+idleAcct+" region="+r+" would_delete=")
+								heldByGap := gapIn == r
+								// The self-hosted reaper's own hold (spawn#1655)
+								// does not apply: every judged scope came due
+								// in the same run.
+								if ranUnheld == heldByGap {
+									t.Errorf("%s (marked, gap=%q) ran unheld=%t\n%s", r, gapIn, ranUnheld, logs)
+								}
+							}
+						})
+					}
+				}
+			}
+		}
+	}
+}
+
+// The production wiring (newAccount) hands the sweep the footprint's gaps,
+// so a denied stack listing reaches the hold.
+func TestNewAccountPassesTheFootprintGapsThrough(t *testing.T) {
+	a := newAccount(idleAcct, idleAcct, sdkanswer.Config("us-east-1", stackAccount(true)))
+	fp := a.footprintFor(context.Background(), []string{"us-east-1"}, instancerole.References{}, time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC))
+	if fp.report == nil || fp.deleter == nil {
+		t.Fatalf("footprint %+v: no report or deleter", fp)
+	}
+	if len(fp.gaps) != 1 || fp.gaps[0].Region != "us-east-1" || !strings.Contains(fp.gaps[0].Warning, "cloudformation stacks") {
+		t.Errorf("gaps %+v, want the us-east-1 stack listing", fp.gaps)
+	}
+}
+
+// A plan that cannot be made is not reported, and the self-hosted reaper's
+// removal is not planned without a reported global plan.
+func TestAccountIdleUnplannableFootprintIsNotReported(t *testing.T) {
+	cases := map[string]struct {
+		setup    func(w *idleWorld)
+		log      string
+		reported int // us-east-1's plan is still made when only global's fails
+	}{
+		"no footprint":    {func(w *idleWorld) { w.acct.footprintFor = nil }, "idle past the grace, but no footprint could be planned", 0},
+		"another account": {func(w *idleWorld) { w.report.Account = "444455556666" }, `the footprint is for account "444455556666"; not reported`, 0},
+		"a resource listed twice": {func(w *idleWorld) { w.report.Resources = append(w.report.Resources, w.report.Resources[1]) },
+			"region=global: plan: footprint: resource " + idleRole + " listed twice", 1},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			w, f := selfWorld(t)
+			tc.setup(w)
+			sum := w.due("us-east-1", lifecycle.ScopeGlobal)
+			if sum.AccountIdleClaimed != 2 || sum.AccountIdleReported != tc.reported {
+				t.Fatalf("%+v\n%s", sum, w.logs.String())
+			}
+			if !strings.Contains(w.logs.String(), tc.log) {
+				t.Errorf("logs lack %q:\n%s", tc.log, w.logs.String())
+			}
+			if sum.SelfRemovalPlanned != 0 || len(f.writes) != 0 ||
+				!strings.Contains(w.logs.String(), "reaper-selfremoval: account="+idleAcct+": not planned: ") {
+				t.Errorf("the removal was planned without a reported global plan: %+v\n%s", sum, w.logs.String())
+			}
+		})
+	}
+}
+
+// REAPER_ACCOUNT_IDLE=reap says it reports, and holds what reap holds.
+func TestAccountIdleReapModeFromEnvSaysSo(t *testing.T) {
+	w := newIdleWorld(t)
+	t.Setenv("REAPER_ACCOUNT_IDLE", "reap")
+	if m := accountIdleModeFromEnv(); m != accountIdleReap {
+		t.Fatalf("mode %q", m)
+	}
+	if !strings.Contains(w.logs.String(), "it reports, and holds what reap holds") {
+		t.Errorf("no notice:\n%s", w.logs.String())
+	}
+}

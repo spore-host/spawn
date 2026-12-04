@@ -24,6 +24,7 @@ import (
 	"github.com/spore-host/libs/lifecycle/lifecycletest"
 	libtags "github.com/spore-host/libs/tags"
 
+	spawnaws "github.com/spore-host/spawn/pkg/aws"
 	"github.com/spore-host/spawn/pkg/egressproxy/deploy"
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
 	"github.com/spore-host/spawn/pkg/instancerole"
@@ -171,13 +172,16 @@ func s(v string) ddbtypes.AttributeValue { return &ddbtypes.AttributeValueMember
 type recordingDeleter struct {
 	mu        sync.Mutex
 	described int
-	deleted   []string
+	// describedARNs are the resources re-read, in order.
+	describedARNs []string
+	deleted       []string
 }
 
 func (d *recordingDeleter) Describe(_ context.Context, r footprint.Resource) (footprint.Resource, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.described++
+	d.describedARNs = append(d.describedARNs, r.ARN)
 	return footprint.Resource{Tags: r.Tags}, nil
 }
 
@@ -208,20 +212,25 @@ type idleWorld struct {
 	infra   *infraTables
 	deleter *recordingDeleter
 	report  *footprint.Report
-	calque  *calquefootprint.Footprint
-	calqErr error
-	r       *reaper
-	acct    account
-	logs    *bytes.Buffer
+	// gaps are the footprint's incomplete listings (spawn#1684).
+	gaps []spawnaws.FootprintGap
+	// unreadable fails every lease read of these scopes.
+	unreadable map[string]bool
+	calque     *calquefootprint.Footprint
+	calqErr    error
+	r          *reaper
+	acct       account
+	logs       *bytes.Buffer
 }
 
 func newIdleWorld(t *testing.T) *idleWorld {
 	t.Helper()
 	w := &idleWorld{t: t, clock: &clock{t: time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)},
 		table: lifecycletest.New(), ec2: &idleEC2{regions: []string{"us-east-1"}}, fsx: &idleFSx{}, sqs: &idleSQS{},
-		infra: &infraTables{items: map[string][]map[string]ddbtypes.AttributeValue{}, err: map[string]error{}}, deleter: &recordingDeleter{}}
+		infra: &infraTables{items: map[string][]map[string]ddbtypes.AttributeValue{}, err: map[string]error{}}, deleter: &recordingDeleter{},
+		unreadable: map[string]bool{}}
 	lc, err := lifecycle.New(lifecycle.Options{
-		DynamoDB:      func(string) (lifecycle.API, error) { return w.table, nil },
+		DynamoDB:      func(string) (lifecycle.API, error) { return leaseTable{API: w.table, w: w}, nil },
 		ControlRegion: leaseControlRegion, Owner: leaseOwner, Now: w.clock.Now,
 		Sleep: func(context.Context, time.Duration) error { return nil },
 	})
@@ -244,8 +253,8 @@ func newIdleWorld(t *testing.T) *idleWorld {
 		sqsFor:     func(string) sqsAPI { return w.sqs },
 		regionsFor: func() regionsAPI { return w.ec2 },
 		lease:      w.lease,
-		footprintFor: func(context.Context, []string, instancerole.References, time.Time) (*footprint.Report, footprint.Deleter) {
-			return w.report, w.deleter
+		footprintFor: func(context.Context, []string, instancerole.References, time.Time) idleFootprint {
+			return idleFootprint{report: w.report, gaps: w.gaps, deleter: w.deleter}
 		},
 		calqueFor: func(context.Context, time.Time) (*calquefootprint.Footprint, error) {
 			if w.calqErr != nil {
@@ -261,6 +270,24 @@ func newIdleWorld(t *testing.T) *idleWorld {
 	log.SetOutput(w.logs)
 	t.Cleanup(func() { log.SetOutput(log.Writer()) })
 	return w
+}
+
+// leaseTable is the fake lease table, refusing to read the item of a scope
+// in w.unreadable (its key is lifecycle.ItemKey, tool#<tool>#<scope>).
+type leaseTable struct {
+	lifecycle.API
+	w *idleWorld
+}
+
+var errLeaseDenied = errors.New("AccessDeniedException: not authorized to perform dynamodb:GetItem")
+
+func (t leaseTable) GetItem(ctx context.Context, in *dynamodb.GetItemInput, o ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	for _, v := range in.Key {
+		if k, ok := v.(*ddbtypes.AttributeValueMemberS); ok && t.w.unreadable[k.Value[strings.LastIndex(k.Value, "#")+1:]] {
+			return nil, errLeaseDenied
+		}
+	}
+	return t.API.GetItem(ctx, in, o...)
 }
 
 // markActive is a spawn creator marking scope, as pkg/lifecyclemark does.

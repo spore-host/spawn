@@ -18,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/scheduler"
 	"github.com/spore-host/spawn/pkg/bucketsweep"
+	fs "github.com/spore-host/spawn/pkg/footprintspawn"
 	spawnscheduler "github.com/spore-host/spawn/pkg/scheduler"
 )
 
@@ -442,16 +443,31 @@ func listAllRules(ctx context.Context, c rulesLister, bus string) ([]ebtypes.Rul
 // Separate from ScanControlPlane because these are global, and listing them once
 // per region would report an 11-bucket family eleven times.
 func (c *Client) ScanGlobalFootprint(ctx context.Context) ([]ControlPlaneResource, []string) {
+	out, notes, _ := c.scanGlobalFootprint(ctx)
+	return out, notes
+}
+
+// scanGlobalFootprint is ScanGlobalFootprint, and which of its notes are
+// FootprintGaps: the role and instance profile listings (a kept role keeps
+// the policies attached to it, a kept profile its roles). The bucket listing
+// is not one: a bucket depends on nothing and nothing depends on it, so one
+// left out is only not planned itself.
+func (c *Client) scanGlobalFootprint(ctx context.Context) ([]ControlPlaneResource, []string, []FootprintGap) {
 	cfg := c.regionalConfig("")
 	var out []ControlPlaneResource
 	var notes []string
+	var gaps []FootprintGap
+	gap := func(w string) {
+		notes = append(notes, w)
+		gaps = append(gaps, FootprintGap{Region: fs.RegionGlobal, Warning: w})
+	}
 
 	ic := iam.NewFromConfig(cfg)
 	rp := iam.NewListRolesPaginator(ic, &iam.ListRolesInput{})
 	for rp.HasMorePages() {
 		page, err := rp.NextPage(ctx)
 		if err != nil {
-			notes = append(notes, fmt.Sprintf("iam roles: %v", err))
+			gap(fmt.Sprintf("iam roles: %v", err))
 			break
 		}
 		for _, r := range page.Roles {
@@ -474,7 +490,7 @@ func (c *Client) ScanGlobalFootprint(ctx context.Context) ([]ControlPlaneResourc
 	for pp.HasMorePages() {
 		page, err := pp.NextPage(ctx)
 		if err != nil {
-			notes = append(notes, fmt.Sprintf("iam instance profiles: %v", err))
+			gap(fmt.Sprintf("iam instance profiles: %v", err))
 			break
 		}
 		for _, p := range page.InstanceProfiles {
@@ -531,7 +547,7 @@ func (c *Client) ScanGlobalFootprint(ctx context.Context) ([]ControlPlaneResourc
 		}
 		return out[i].Name < out[j].Name
 	})
-	return out, notes
+	return out, notes, gaps
 }
 
 // sweptBucketDetail reads a spawn staging or results bucket's

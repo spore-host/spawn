@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	tm "github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
+	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/ebs"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -59,6 +60,11 @@ func TestImpliedActionsFollowTheCallSite(t *testing.T) {
 		"txPut":            {"dynamodb:PutItem"},
 		"txFromHelper":     {"dynamodb:ConditionCheckItem", "dynamodb:DeleteItem", "dynamodb:PutItem", "dynamodb:UpdateItem"},
 		"txFromParam":      {"dynamodb:DeleteItem"},
+		// spawn#1684: DescribeStacks with no StackName also needs
+		// ListStacks. Named, AWS needs only DescribeStacks, but whether a
+		// field is always set is not traced, so it counts too.
+		"stacksListed": {"cloudformation:DescribeStacks", "cloudformation:ListStacks"},
+		"stackNamed":   {"cloudformation:DescribeStacks", "cloudformation:ListStacks"},
 	} {
 		f, err := p.Func(fixturePkg + "." + fn)
 		if err != nil {
@@ -108,12 +114,22 @@ func TestAnUngrantedImpliedActionFailsTheCoverageGate(t *testing.T) {
 	if errs := run("queueUntagged", `["sqs:CreateQueue"]`); len(errs) != 0 {
 		t.Errorf("CreateQueue without Tags: %q, want none", errs)
 	}
+	// spawn#1684: the reaper's member role held DescribeStacks only, and its
+	// stack listing was denied in every region.
+	errs = run("stacksListed", `["cloudformation:DescribeStacks"]`)
+	if len(errs) != 1 || !strings.Contains(errs[0], "calls cloudformation:ListStacks") {
+		t.Errorf("DescribeStacks with no StackName and no ListStacks grant: errors %q, want exactly one naming cloudformation:ListStacks", errs)
+	}
+	if errs := run("stacksListed", `["cloudformation:DescribeStacks","cloudformation:ListStacks"]`); len(errs) != 0 {
+		t.Errorf("ListStacks granted: %q, want none", errs)
+	}
 }
 
 // impliedInputTypes is the SDK input type of every impliedRules operation, so
 // each rule's field is checked against the real type even when no code here
 // calls the operation (the site-level check only fires where it is called).
 var impliedInputTypes = map[string]any{
+	"cloudformation:DescribeStacks":                     cloudformation.DescribeStacksInput{},
 	"sqs:CreateQueue":                                   sqs.CreateQueueInput{},
 	"iam:CreateRole":                                    iam.CreateRoleInput{},
 	"iam:CreateInstanceProfile":                         iam.CreateInstanceProfileInput{},

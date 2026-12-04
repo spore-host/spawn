@@ -21,6 +21,7 @@ import (
 	"github.com/spore-host/libs/footprint"
 	"github.com/spore-host/libs/lifecycle"
 
+	spawnaws "github.com/spore-host/spawn/pkg/aws"
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
 	"github.com/spore-host/spawn/pkg/instancerole"
 	"github.com/spore-host/spawn/pkg/poolqueue"
@@ -36,12 +37,13 @@ import (
 //
 // REPORT MODE ONLY. The sweep computes the verdict, takes the shared-account
 // teardown lease (libs/lifecycle), re-checks, plans with spawn's own footprint
-// rules (pkg/aws AccountFootprint, the `spawn footprint -o json` scan) and
+// rules (pkg/aws AccountFootprintWithGaps, the `spawn footprint -o json` scan) and
 // runs the plan through footprint.Execute in ModeReport, with a deleter
 // (pkg/teardown.NewReportOnly) that cannot delete. It logs every row and a
 // summary, then releases the lease. It never calls Lease.Finish and never
 // deletes; arming it is spawn#1657. REAPER_ACCOUNT_IDLE=reap is accepted and
-// behaves as report, saying so.
+// behaves as report, saying so, except that it holds a plan as reap will (see
+// Held plans): not claimed, or not planned, rather than logged held.
 //
 // # The verdict
 //
@@ -83,6 +85,31 @@ import (
 // Each report releases the lease, which (lifecycle.Lease.Release) returns the
 // scope to ACTIVE and restarts its grace: an account that stays idle is
 // reported once per grace period, not on every run.
+//
+// # Held plans (spawn#1684)
+//
+// A plan is HELD, never run, while either of these holds:
+//
+//   - for the global scope, any region the reaper covers has its lease
+//     unavailable (no creator has marked it, or it cannot be read). A launch
+//     there marks nothing, so nothing would fence a teardown of the IAM it
+//     uses: today every spawn-ts launch (spawn-ts#143). This is the owner's
+//     decision, and matches setup-account's promise that an account whose
+//     lease is not writable is never idle-torn-down. It lifts by itself once
+//     a creator has marked every covered region. The regional scopes are
+//     judged as before.
+//   - the footprint is incomplete for the scope: a listing failed whose rows
+//     can keep a resource from deletion (pkg/aws FootprintGap; a gap in a
+//     region holds that region's plan and the global one).
+//
+// In reap mode a held global scope is not claimed and nothing is planned or
+// deleted; a scope held for an incomplete footprint (known only once it is
+// claimed and its footprint read) is released with nothing planned. In
+// report mode the full plan is still logged, every line labelled held=true,
+// after a line giving the reason, so reports stay informative. A held plan is
+// counted in account_idle_held_unmarked or account_idle_held_incomplete, not
+// in account_idle_reported or account_idle_would_delete, and the self-hosted
+// reaper never plans its own removal under one.
 const (
 	accountIdleOff    = reaperconfig.ModeOff
 	accountIdleReport = reaperconfig.ModeReport
@@ -644,9 +671,9 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 	if selfRemoval {
 		held, waiting = holdForSelfRemoval(judged)
 	}
-	var report *footprint.Report
-	var deleter footprint.Deleter
-	reported := map[string]bool{}
+	unmarked := unmarkedHold(judged)
+	var fp *idleFootprint
+	reported, heldScopes := map[string]bool{}, map[string]bool{}
 	for _, j := range judged {
 		if j.state != scopeDue {
 			continue
@@ -656,6 +683,23 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 			sum.AccountIdleHeld++
 			log.Printf("account-idle: account=%s region=%s: idle for %s, past the grace; held until %s are too, so the reaper's "+
 				"own removal is planned in the same run (spawn#1655)", acct.accountID, scope, j.idleFor.Round(time.Minute), strings.Join(waiting, ", "))
+			continue
+		}
+		h := planHold{}
+		if scope == lifecycle.ScopeGlobal {
+			h.unmarked = unmarked
+		}
+		if h.unmarked != "" && r.accountIdle == accountIdleReap {
+			// Reap holds before the claim: nothing is claimed, planned or
+			// deleted while a covered region cannot fence a launch.
+			sum.AccountIdleHeldUnmarked++
+			heldScopes[scope] = true
+			log.Printf("account-idle: account=%s region=%s: idle for %s, past the grace; held: %s; not claimed, nothing planned or deleted",
+				acct.accountID, scope, j.idleFor.Round(time.Minute), h.unmarked)
+			if selfRemoval {
+				sum.SelfRemovalBlocked++
+				log.Printf("reaper-selfremoval: account=%s: not planned: the global scope is held: %s", acct.accountID, h.unmarked)
+			}
 			continue
 		}
 		lease, err := acct.lease.Claim(ctx, fs.Tool, scope, grace)
@@ -673,26 +717,122 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 			releaseLease(ctx, lease, acct.accountID, scope)
 			continue
 		}
-		if report == nil && acct.footprintFor != nil {
-			report, deleter = acct.footprintFor(ctx, r.regions, r.roleReferences(ctx), now)
+		if fp == nil && acct.footprintFor != nil {
+			f := acct.footprintFor(ctx, r.regions, r.roleReferences(ctx), now)
+			fp = &f
 		}
-		r.reportScope(ctx, acct, scope, report, deleter, lease, sum)
-		reported[scope] = true
+		if fp != nil {
+			h.incomplete = incompleteHold(scope, fp.gaps)
+		}
+		if r.reportScope(ctx, acct, scope, fp, lease, h, sum) {
+			reported[scope] = true
+		}
+		if !h.none() {
+			heldScopes[scope] = true
+		}
 		if scope == lifecycle.ScopeGlobal {
-			r.reportCalque(ctx, acct, now)
+			// Report mode logs calque's verdicts with the plan, held or not;
+			// reap logs nothing for a plan it holds.
+			if h.none() || r.accountIdle != accountIdleReap {
+				r.reportCalque(ctx, acct, now)
+			}
 			// Global is the last scope: every other one has been judged
 			// and, if it was due, reported.
 			if selfRemoval {
-				if why := selfRemovalBlocker(judged, reported); why != "" {
+				switch why := selfRemovalBlocker(judged, reported, heldScopes); {
+				case !h.none():
+					sum.SelfRemovalBlocked++
+					log.Printf("reaper-selfremoval: account=%s: not planned: the global scope is held: %s", acct.accountID, h.String())
+				case why != "":
 					sum.SelfRemovalBlocked++
 					log.Printf("reaper-selfremoval: account=%s: not planned: %s", acct.accountID, why)
-				} else {
+				default:
 					r.removeSelf(ctx, acct, lease, now, sum)
 				}
 			}
 		}
 		releaseLease(ctx, lease, acct.accountID, scope)
 	}
+}
+
+// idleFootprint is what account.footprintFor gives the sweep: spawn's
+// footprint, the listings it could not complete that leave a plan a blind
+// spot (pkg/aws FootprintGap), and a deleter that re-checks a plan and
+// cannot delete.
+type idleFootprint struct {
+	report  *footprint.Report
+	gaps    []spawnaws.FootprintGap
+	deleter footprint.Deleter
+}
+
+// planHold is why a due scope's plan is held (spawn#1684): unmarked for the
+// global scope while a covered region's lease is unavailable, incomplete
+// while its footprint has a gap in the scope. Empty strings: not held.
+type planHold struct {
+	unmarked, incomplete string
+}
+
+func (h planHold) none() bool { return h.unmarked == "" && h.incomplete == "" }
+
+func (h planHold) String() string {
+	var why []string
+	for _, w := range []string{h.unmarked, h.incomplete} {
+		if w != "" {
+			why = append(why, w)
+		}
+	}
+	return strings.Join(why, "; ")
+}
+
+// unmarkedHold is why the global scope is held while a region the reaper
+// covers has its lease unavailable: never marked by a creator, or unreadable
+// (spawn#1684). "" once every covered region is marked.
+func unmarkedHold(js []scopeJudgment) string {
+	var unmarked, unreadable []string
+	covered := 0
+	for _, j := range js {
+		if j.scope == lifecycle.ScopeGlobal {
+			continue
+		}
+		covered++
+		switch j.state {
+		case scopeUnmarked:
+			unmarked = append(unmarked, j.scope)
+		case scopeUnavailable:
+			unreadable = append(unreadable, j.scope)
+		}
+	}
+	if len(unmarked)+len(unreadable) == 0 {
+		return ""
+	}
+	sort.Strings(unmarked)
+	sort.Strings(unreadable)
+	var which []string
+	if len(unmarked) > 0 {
+		which = append(which, "no spawn creator has marked "+strings.Join(unmarked, ", "))
+	}
+	if len(unreadable) > 0 {
+		which = append(which, "the lease of "+strings.Join(unreadable, ", ")+" could not be read or updated")
+	}
+	return fmt.Sprintf("lease unavailable in %d of %d covered regions (%s): a launch there would not stop this teardown, "+
+		"so the global scope is held until a creator has marked every covered region (spawn#1684)",
+		len(unmarked)+len(unreadable), covered, strings.Join(which, "; "))
+}
+
+// incompleteHold is why scope's plan is held for its footprint's gaps: any
+// gap holds the global scope, a region's gap that region's. "" when none
+// applies.
+func incompleteHold(scope string, gaps []spawnaws.FootprintGap) string {
+	var why []string
+	for _, g := range gaps {
+		if scope == lifecycle.ScopeGlobal || g.Region == scope {
+			why = append(why, g.Warning)
+		}
+	}
+	if len(why) == 0 {
+		return ""
+	}
+	return "the footprint is incomplete, listings failed: " + strings.Join(why, "; ")
 }
 
 // roleReferences are the schedules that name per-task roles, for the plan's
@@ -714,19 +854,45 @@ func releaseLease(ctx context.Context, lease *lifecycle.Lease, account, scope st
 }
 
 // reportScope runs the plan for scope in report mode, under the real lease,
-// and logs every row and the summary line.
-func (r *reaper) reportScope(ctx context.Context, acct account, scope string, rep *footprint.Report, deleter footprint.Deleter, lease *lifecycle.Lease, sum *Summary) {
-	if rep == nil || deleter == nil {
+// and logs every row and the summary line. It reports whether the plan was
+// run unheld.
+//
+// A held plan (h) is not run in reap mode: one line says why, and nothing is
+// planned. In report mode it is run and logged in full, after a line giving
+// the reason, with every line labelled held=true; it is counted as held, not
+// as reported or would-delete.
+func (r *reaper) reportScope(ctx context.Context, acct account, scope string, fp *idleFootprint, lease *lifecycle.Lease, h planHold, sum *Summary) bool {
+	if fp == nil || fp.report == nil || fp.deleter == nil {
 		log.Printf("account-idle: account=%s region=%s: idle past the grace, but no footprint could be planned", acct.accountID, scope)
-		return
+		return false
 	}
+	rep := fp.report
 	if rep.Account != acct.accountID {
 		// The plan is for one account, and the deleter refuses any other.
 		log.Printf("account-idle: account=%s region=%s: the footprint is for account %q; not reported", acct.accountID, scope, rep.Account)
-		return
+		return false
+	}
+	isHeld := !h.none()
+	if isHeld {
+		if h.unmarked != "" {
+			sum.AccountIdleHeldUnmarked++
+		}
+		if h.incomplete != "" {
+			sum.AccountIdleHeldIncomplete++
+		}
+		if r.accountIdle == accountIdleReap {
+			log.Printf("account-idle: account=%s region=%s: held: %s; released, nothing planned or deleted", acct.accountID, scope, h)
+			return false
+		}
+	}
+	// label is inserted after region= in every line of a held plan.
+	label := ""
+	if isHeld {
+		label = " held=true"
+		log.Printf("account-idle REPORT account=%s region=%s held=true reason=%q", acct.accountID, scope, h.String())
 	}
 	for _, w := range rep.Warnings {
-		log.Printf("account-idle REPORT account=%s region=%s warning=%q", acct.accountID, scope, w)
+		log.Printf("account-idle REPORT account=%s region=%s%s warning=%q", acct.accountID, scope, label, w)
 	}
 	var rs []footprint.Resource
 	for _, res := range rep.Resources {
@@ -737,31 +903,35 @@ func (r *reaper) reportScope(ctx context.Context, acct account, scope string, re
 	plan, err := footprint.NewPlan(fs.Tool, fs.Patterns, rs)
 	if err != nil {
 		log.Printf("account-idle: account=%s region=%s: plan: %v", acct.accountID, scope, err)
-		return
+		return false
 	}
 	// Report mode, always: reap is spawn#1657.
-	res, err := footprint.Execute(ctx, plan, footprint.ModeReport, deleter, lease)
+	res, err := footprint.Execute(ctx, plan, footprint.ModeReport, fp.deleter, lease)
 	if res == nil {
 		log.Printf("account-idle: account=%s region=%s: execute: %v", acct.accountID, scope, err)
-		return
+		return false
 	}
 	for _, a := range res.Actions {
 		why := a.Reason
 		if a.Err != nil {
 			why = a.Err.Error()
 		}
-		log.Printf("account-idle REPORT account=%s region=%s outcome=%s type=%s name=%s arn=%s reason=%q",
-			acct.accountID, scope, a.Outcome, a.Type, a.Name, a.ARN, why)
+		log.Printf("account-idle REPORT account=%s region=%s%s outcome=%s type=%s name=%s arn=%s reason=%q",
+			acct.accountID, scope, label, a.Outcome, a.Type, a.Name, a.ARN, why)
 	}
 	would := res.Count(footprint.OutcomeWouldDelete)
 	kept := len(res.Actions) - would
-	log.Printf("account-idle REPORT account=%s region=%s would_delete=%d kept=%d", acct.accountID, scope, would, kept)
+	log.Printf("account-idle REPORT account=%s region=%s%s would_delete=%d kept=%d", acct.accountID, scope, label, would, kept)
 	if errors.Is(err, lifecycle.ErrLeaseLost) {
 		log.Printf("account-idle: account=%s region=%s: the lease was lost mid-report (a creator marked the scope active)", acct.accountID, scope)
+	}
+	if isHeld {
+		return false
 	}
 	sum.AccountIdleReported++
 	sum.AccountIdleWouldDelete += would
 	sum.AccountIdleKept += kept
+	return true
 }
 
 // reportCalque logs calque's footprint verdicts for the account, report only:
@@ -788,11 +958,12 @@ func (r *reaper) reportCalque(ctx context.Context, acct account, now time.Time) 
 }
 
 // accountIdleModeFromEnv reads REAPER_ACCOUNT_IDLE, saying so when reap was
-// asked for: reaping is spawn#1657, so reap reports.
+// asked for: reaping is spawn#1657, so reap reports, and holds what reap
+// holds (spawn#1684).
 func accountIdleModeFromEnv() string {
 	m := parseAccountIdle(os.Getenv("REAPER_ACCOUNT_IDLE"))
 	if m == accountIdleReap {
-		log.Printf("REAPER_ACCOUNT_IDLE=reap: the account-idle sweep cannot delete yet (spawn#1657); it reports")
+		log.Printf("REAPER_ACCOUNT_IDLE=reap: the account-idle sweep cannot delete yet (spawn#1657); it reports, and holds what reap holds")
 	}
 	return m
 }

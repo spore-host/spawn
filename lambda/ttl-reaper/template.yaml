@@ -280,11 +280,15 @@ Parameters:
       then releases the lease. It NEVER deletes: 'reap' behaves as 'report'
       until spawn#1657. 'off' skips it. An account no spawn creator has marked
       in the lease table (its users cannot write it, or spawn never ran
-      there) is skipped as lease unavailable and never idle-torn-down. The
-      infra account is always refused. The member accounts' role stack
-      (ttl-reaper-cross-account-role.yaml) must be redeployed for the lease
-      and footprint grants; until then each scope is logged as lease
-      unavailable.
+      there) is skipped as lease unavailable and never idle-torn-down. A plan
+      is HELD (spawn#1684) for the global scope while any scanned region's
+      lease is unavailable, and for any scope whose footprint listings failed
+      where they can keep a resource: 'report' logs it labelled held=true,
+      'reap' does not claim or plan it. The infra account is always refused.
+      The member accounts' role stack (ttl-reaper-cross-account-role.yaml)
+      must be redeployed for the lease and footprint grants (cloudformation
+      ListStacks since spawn#1684); until then each scope is logged as lease
+      unavailable, or its plan held as incomplete.
 
   AccountIdleGrace:
     Type: String
@@ -826,6 +830,7 @@ Resources:
                 - Effect: Allow
                   Action:
                     - cloudformation:DescribeStacks
+                    - cloudformation:ListStacks
                     - dynamodb:ListTables
                     - dynamodb:ListTagsOfResource
                     - ec2:DescribeImages
