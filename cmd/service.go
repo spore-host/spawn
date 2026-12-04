@@ -506,6 +506,12 @@ func launchServiceInstance(ctx context.Context, out io.Writer, client *aws.Clien
 		}
 		cfg.AMI = ami
 	}
+	// VPC Block Public Access (#1691): before the key import and the
+	// instance profile Provision creates, which a refusal at Launch would
+	// leave behind.
+	if err := preflightBlockPublicAccess(ctx, client, &cfg, nil, os.Stderr); err != nil {
+		return nil, err
+	}
 	keyName, err := setupSSHKey(ctx, client, region, cfg.AMI, plat)
 	if err != nil {
 		return nil, fmt.Errorf("set up an SSH key: %w", err)

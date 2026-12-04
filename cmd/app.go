@@ -355,6 +355,14 @@ func runAppLaunch(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("%s is a web app but no port is set — add `port:` to its catalog entry or pass --web-port <n>", entry.Name)
 	}
 
+	// VPC Block Public Access (#1691): before the key import, the instance
+	// profile and the security group below, which a refusal at Launch would
+	// leave behind. An app launches into the default VPC with a public IP.
+	if err := preflightBlockPublicAccess(ctx, client, &spawnclient.LaunchConfig{Region: region, InstanceType: instanceType,
+		AllowBlockPublicAccess: allowBlockPublicAccess}, nil, os.Stderr); err != nil {
+		return err
+	}
+
 	// 5. Resolve image + base AMI (container catalog, #290).
 	//
 	// Container apps run a Docker image (entry.Image:tag) on the SSM-resolved base

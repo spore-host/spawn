@@ -84,6 +84,10 @@ func TestBlockPublicAccessUnknownOrOpen(t *testing.T) {
 
 // What the real probe makes of each verdict.
 func TestBPAVerdict(t *testing.T) {
+	// As the CLI, which doctor is part of, sets it at startup.
+	prev := aws.BlockPublicAccessOverride
+	aws.BlockPublicAccessOverride = "--allow-block-public-access"
+	t.Cleanup(func() { aws.BlockPublicAccessOverride = prev })
 	bpa := aws.BlockPublicAccess{Region: "us-east-1", Mode: aws.BPAModeBlockIngress, ExclusionsAllowed: "allowed"}
 	target := aws.BPATarget{Region: "us-east-1", VPCID: "vpc-def", Subnets: []string{"subnet-a"}}
 

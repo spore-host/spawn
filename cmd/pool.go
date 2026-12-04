@@ -328,6 +328,13 @@ var poolCreateCmd = &cobra.Command{
 		if region == "" {
 			return fmt.Errorf("no region configured")
 		}
+		// VPC Block Public Access (#1691): workers launch with a public IP
+		// into the default VPC. Before the bucket, the queue and the
+		// per-run instance profile, which a refusal at Launch would leave.
+		if err := preflightBlockPublicAccess(ctx, awsClient, &aws.LaunchConfig{Region: region, InstanceType: poolInstanceType,
+			AllowBlockPublicAccess: allowBlockPublicAccess}, nil, os.Stderr); err != nil {
+			return err
+		}
 		account, err := awsClient.GetAccountID(ctx)
 		if err != nil {
 			return fmt.Errorf("resolve account id: %w", err)

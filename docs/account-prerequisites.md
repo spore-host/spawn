@@ -71,7 +71,10 @@ FATAL: no verified bootstrap body for spawn ...
 - **spawn never changes BPA.** It only reads the settings. It doesn't create an
   exclusion or anything else.
 - **A read that fails doesn't stop a launch.** If your credentials can't read
-  the settings, spawn warns and launches. The reads need
+  the settings, spawn warns and launches. The exception: once BPA is known to
+  block a `--subnet-id` subnet's internet gateway, a subnet whose route can't
+  be read is refused, because the instance can reach nothing through that
+  gateway. The reads need
   `ec2:DescribeVpcBlockPublicAccessOptions` and
   `ec2:DescribeVpcBlockPublicAccessExclusions`. With `--subnet-id`, the route
   read also needs `ec2:DescribeRouteTables`, `ec2:DescribeVpcEndpoints` and

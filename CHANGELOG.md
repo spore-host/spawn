@@ -43,15 +43,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     default VPC. While BPA blocks a default launch, the check warns with the
     same remedies and doctor doesn't print "Ready to launch". The JSON output
     adds `ready_to_launch` and, on the check, `blocks_default_launch`.
-  - **A read that fails or is denied** doesn't stop a launch: spawn warns and
-    launches. It re-reads the settings after a minute, so a long-running
-    caller sees a new exclusion. The reads need
+  - **A BPA read that fails or is denied** doesn't stop a launch: spawn warns
+    and launches. It re-reads the settings after a minute, so a long-running
+    caller sees a new exclusion. One case still refuses: once BPA is known to
+    block a `--subnet-id` subnet's internet gateway, a launch whose subnet
+    route can't be read is refused, and the message names the reads. The reads need
     `ec2:DescribeVpcBlockPublicAccessOptions` and
     `ec2:DescribeVpcBlockPublicAccessExclusions`, and for a NAT gateway's own
     subnet `ec2:DescribeNatGateways`. All three are now listed in
     `docs/reference/cli-iam-actions.md`.
   - **Launching anyway:** `--allow-block-public-access`, on every command that
-    launches, goes ahead and prints what BPA blocks. From Go, set
+    launches, goes ahead and prints what BPA blocks. A detached sweep records
+    it, so a detached resume honours it too. From Go, set
     `LaunchConfig.AllowBlockPublicAccess` or
     `tasklaunch.Deps.AllowBlockPublicAccess`.
   - spawn only reads BPA. It never creates an exclusion or anything else.

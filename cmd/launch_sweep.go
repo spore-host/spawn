@@ -1538,6 +1538,8 @@ func launchSweepDetached(ctx context.Context, paramFormat *ParamFileFormat, base
 		EstimatedCost:          costEstimate.TotalCost,
 		Budget:                 budget,
 		EgressProxies:          egressTargets,
+		// So a detached resume honours it (#1691).
+		AllowBlockPublicAccess: baseConfig.AllowBlockPublicAccess,
 	}
 
 	// Check if multi-region sweep

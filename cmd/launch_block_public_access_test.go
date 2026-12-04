@@ -313,3 +313,106 @@ func TestDetachedResumeRechecksBlockPublicAccess(t *testing.T) {
 		t.Errorf("checked %+v, want subnet-a once, with the flag", seen)
 	}
 }
+
+// #1691 re-review, finding 6: a detached resume honours the launch's own
+// --allow-block-public-access, which the sweep record keeps, as well as
+// resume's; the detached launch records it.
+func TestDetachedResumeHonoursTheLaunchsOverride(t *testing.T) {
+	var seen []bool
+	prevFor := preflightBlockPublicAccessFor
+	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, cfg *aws.LaunchConfig, _ []string, _ io.Writer) (aws.BPACheck, error) {
+		seen = append(seen, cfg.AllowBlockPublicAccess)
+		return aws.BPACheck{}, nil
+	}
+	t.Cleanup(func() { preflightBlockPublicAccessFor = prevFor })
+	b, _ := json.Marshal(aws.NewLaunchSettings(aws.LaunchConfig{SubnetID: "subnet-a"}, "", 0))
+	var settings map[string]interface{}
+	_ = json.Unmarshal(b, &settings)
+	pf := &ParamFileFormat{Defaults: map[string]interface{}{"region": "us-east-1"}, Params: []map[string]interface{}{{detachedLaunchSettingsKey: settings}}}
+	newClient := func(context.Context) (*aws.Client, error) { return nil, nil }
+	for _, c := range []struct{ recorded, flag, want bool }{{true, false, true}, {false, true, true}, {false, false, false}} {
+		seen = nil
+		rec := &sweep.SweepRecord{TotalParams: 1, AllowBlockPublicAccess: c.recorded}
+		if err := recheckDetachedBlockPublicAccess(context.Background(), rec, pf, c.flag, newClient, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		if len(seen) != 1 || seen[0] != c.want {
+			t.Errorf("recorded=%v flag=%v: checked with %v, want %v", c.recorded, c.flag, seen, c.want)
+		}
+	}
+	body, err := os.ReadFile("launch_sweep.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`(?m)^\s*AllowBlockPublicAccess:\s+baseConfig\.AllowBlockPublicAccess,`).Match(body) {
+		t.Error("a detached sweep's record does not keep --allow-block-public-access")
+	}
+}
+
+// #1691 re-review, finding 2: the commands that launch through Client.Launch
+// check VPC Block Public Access before they create anything (a key pair, an
+// instance profile, a security group, a bucket, a queue, a registry table, an
+// ISO upload and import), not only inside Launch, after it. Each is run to the
+// refusal against a recording fake: no mutating call is made.
+func TestLaunchingCommandsCheckBPABeforeCreatingAnything(t *testing.T) {
+	refused := fmt.Errorf("%w: the instance would land in a default subnet", aws.ErrBlockPublicAccess)
+	cases := map[string]func(t *testing.T) error{
+		"app launch": func(t *testing.T) error {
+			prevR, prevT := appLaunchRegion, appLaunchInstanceType
+			appLaunchRegion, appLaunchInstanceType = "us-east-1", "g5.xlarge"
+			t.Cleanup(func() { appLaunchRegion, appLaunchInstanceType = prevR, prevT })
+			return runAppLaunch(appLaunchCmd, []string{"paraview"})
+		},
+		"image import (warm seed)": func(t *testing.T) error {
+			prevI, prevN, prevW, prevR := imageImportISO, imageImportName, imageImportNoWarm, imageImportRegion
+			imageImportISO, imageImportName, imageImportNoWarm, imageImportRegion = "s3://iso-bucket/win11.ISO", "win11", false, "us-east-1"
+			t.Cleanup(func() {
+				imageImportISO, imageImportName, imageImportNoWarm, imageImportRegion = prevI, prevN, prevW, prevR
+			})
+			return imageImportCmd.RunE(imageImportCmd, nil)
+		},
+		"pool create": func(t *testing.T) error {
+			prevID, prevT, prevW := poolRunID, poolInstanceType, poolWorkers
+			poolRunID, poolInstanceType, poolWorkers = "run-1", "c7i.large", 2
+			t.Cleanup(func() { poolRunID, poolInstanceType, poolWorkers = prevID, prevT, prevW })
+			poolCreateCmd.SetContext(context.Background())
+			return poolCreateCmd.RunE(poolCreateCmd, nil)
+		},
+		"service": func(t *testing.T) error {
+			prevT, prevA, prevTTL := serviceInstanceType, serviceAMI, serviceTTL
+			serviceInstanceType, serviceAMI, serviceTTL = "m7i.large", "ami-0123456789abcdef0", "1h"
+			t.Cleanup(func() { serviceInstanceType, serviceAMI, serviceTTL = prevT, prevA, prevTTL })
+			client, err := aws.NewClient(context.Background())
+			if err != nil {
+				return err
+			}
+			_, err = launchServiceInstance(context.Background(), io.Discard, client, "us-east-1")
+			return err
+		},
+		"burst": func(t *testing.T) error {
+			prevC, prevT, prevA, prevJ, prevTTL := burstCount, burstInstanceType, burstAMI, burstJobArrayID, burstTTL
+			burstCount, burstInstanceType, burstAMI, burstJobArrayID, burstTTL = 1, "c7i.large", "ami-0123456789abcdef0", "arr-1", "1h"
+			t.Cleanup(func() {
+				burstCount, burstInstanceType, burstAMI, burstJobArrayID, burstTTL = prevC, prevT, prevA, prevJ, prevTTL
+			})
+			return runBurst(burstCmd, nil)
+		},
+	}
+	for name, run := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := &efaSubnetAWS{}
+			serveEFASubnetAWS(t, f)
+			seen := stubBlockPublicAccess(t, refused)
+			err := run(t)
+			if !errors.Is(err, aws.ErrBlockPublicAccess) {
+				t.Fatalf("err = %v, want the BPA refusal", err)
+			}
+			if len(*seen) != 1 || (*seen)[0].Region != "us-east-1" {
+				t.Errorf("BPA check asked about %+v, want one config in us-east-1", *seen)
+			}
+			if m := f.mutating(); len(m) != 0 {
+				t.Errorf("mutating AWS call(s) before the refusal: %v", m)
+			}
+		})
+	}
+}

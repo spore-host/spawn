@@ -82,6 +82,8 @@ func detachedResumeRecheck(ctx context.Context, infra awssdk.Config, rec *sweep.
 	if err := recheckDetachedNoPublicIP(ctx, rec, pf, allow, newClient, out); err != nil {
 		return err
 	}
+	// The launch's --allow-block-public-access, recorded, or resume's own
+	// (#1691).
 	return recheckDetachedBlockPublicAccess(ctx, rec, pf, allowBlockPublicAccess, newClient, out)
 }
 
@@ -122,13 +124,15 @@ func detachedPublicIPRechecks(rec *sweep.SweepRecord, pf *ParamFileFormat) ([]de
 // recheckDetachedBlockPublicAccess re-runs the VPC Block Public Access check
 // for the pending members with a public IP before a detached resume
 // re-invokes the orchestrator, which launches them without it (#1691). allow
-// is resume's --allow-block-public-access.
+// is resume's --allow-block-public-access, beside the launch's, which the
+// sweep record keeps.
 func recheckDetachedBlockPublicAccess(ctx context.Context, rec *sweep.SweepRecord, pf *ParamFileFormat, allow bool,
 	newClient func(context.Context) (*aws.Client, error), out io.Writer) error {
 	checks, err := detachedPublicIPRechecks(rec, pf)
 	if err != nil || len(checks) == 0 {
 		return err
 	}
+	allow = allow || rec.AllowBlockPublicAccess
 	client, err := newClient(ctx)
 	if err != nil {
 		return fmt.Errorf("VPC Block Public Access: re-check the pending members: %w", err)
@@ -282,7 +286,7 @@ func recheckDetachedNoPublicIP(ctx context.Context, rec *sweep.SweepRecord, pf *
 	for _, c := range checks {
 		cfg := c.cfg
 		cfg.AllowMissingEndpoints = allow
-		cfg.AllowBlockPublicAccess = allowBlockPublicAccess // resume's --allow-block-public-access (#1691)
+		cfg.AllowBlockPublicAccess = rec.AllowBlockPublicAccess || allowBlockPublicAccess // the launch's or resume's (#1691)
 		if _, err := preflightNoPublicIPFor(ctx, client, &cfg, nil, out); err != nil {
 			return fmt.Errorf("parameter set %d: %w", c.index, err)
 		}

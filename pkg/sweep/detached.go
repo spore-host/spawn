@@ -114,6 +114,12 @@ type SweepRecord struct {
 	// egress proxy (#1515), as the CLI found or created them at submit time;
 	// the orchestrator ensures each again before it launches their members.
 	EgressProxies []sweepproxy.Target `dynamodbav:"egress_proxies,omitempty" json:"egress_proxies,omitempty"`
+
+	// AllowBlockPublicAccess is the launch's --allow-block-public-access
+	// (#1691), so a detached resume, which re-checks VPC Block Public Access
+	// before the orchestrator relaunches its members, honours it as well as
+	// its own.
+	AllowBlockPublicAccess bool `dynamodbav:"allow_block_public_access,omitempty" json:"allow_block_public_access,omitempty"`
 }
 
 // RegionConstraint defines constraints for region selection (embedded for DynamoDB compatibility)
