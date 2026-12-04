@@ -130,6 +130,7 @@ spawn task run --spec <file> [flags]
 
 | Flag | Short | Type | Default | Description |
 |------|-------|------|---------|-------------|
+| `--allow-block-public-access` |  | bool |  | Launch even when VPC Block Public Access blocks the way the instance reaches S3 and EC2: its public IP's internet gateway (or, for spawn launch --no-public-ip, a NAT route or the egress proxy). Before anything is created spawn reads the region's BPA mode and exclusions and refuses such a launch, which would retire at boot; new Isengard and Merlon accounts are created with block-ingress. What BPA blocks is still printed. See https://github.com/spore-host/spawn/blob/main/docs/account-prerequisites.md#vpc-block-public-access |
 | `--ami` |  | string |  | Pin a specific AMI (overrides auto-selection and placement.ami); empty = auto-select from the sized instance type (GPU DLAMI for GPU families) |
 | `--dry-run` |  | bool |  | Size and preview the task without launching |
 | `--poll-interval` |  | duration | `15s` | How often to poll for completion when --wait is set |

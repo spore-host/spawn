@@ -121,6 +121,10 @@ func registerResumeFlags(c *cobra.Command) {
 	c.Flags().BoolVar(&resumeAllowMissingEndpoints, "allow-missing-endpoints", false, "With --detach, for a sweep launched with --no-public-ip: "+
 		"resume even when a pinned subnet no longer has a VPC endpoint or NAT route its members need. The resume re-checks each "+
 		"pending member's subnet first, and refuses if one fails. A foreground resume uses the sweep's own --allow-missing-endpoints")
+	// --allow-block-public-access (#1691): an old checkpoint does not record
+	// the launch's, and BPA may have come on since a new one was written.
+	// Added to every pending member's own, foreground or --detach.
+	addAllowBlockPublicAccessFlag(c)
 	for _, w := range sweepWithheldSettings {
 		c.Flags().StringVar(resumeWithheld[w.flag], w.flag, "", fmt.Sprintf("The sweep's --%s, passed again: the checkpoint does not store it, since it may carry a token. Required when the sweep was launched with it. Not supported with --detach", w.flag))
 	}
@@ -426,6 +430,10 @@ func runResume(cmd *cobra.Command, args []string) error {
 	}
 	if err := preflightSweepElasticIPs(ctx, awsClient, launchConfigs, os.Stderr); err != nil {
 		return err
+	}
+	// resume's --allow-block-public-access (#1691), beside each member's own.
+	for _, cfg := range launchConfigs {
+		cfg.AllowBlockPublicAccess = cfg.AllowBlockPublicAccess || allowBlockPublicAccess
 	}
 	// --no-public-ip (#1433): each member's subnet, pinned and checked for the
 	// endpoints or NAT route a private instance needs. Before the EFA subnets,

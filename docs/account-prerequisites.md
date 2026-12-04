@@ -37,7 +37,9 @@ increasingly turn it on too.
 Under `block-ingress`, a spore with a public IP in the default VPC can't reach
 S3. Its bootstrap can't download spored, and the instance retires at boot. It
 can't reach EC2 to terminate itself either, so it shuts down, which stops it,
-and its volumes bill until it's terminated:
+and its volumes bill until it's terminated
+([spawn#1695](https://github.com/spore-host/spawn/issues/1695) tracks making
+it terminate instead):
 
 ```
 curl: (28) Connection timed out after 10001 ms
@@ -47,12 +49,23 @@ FATAL: no verified bootstrap body for spawn ...
 
 ### What spawn does
 
-- **`spawn launch` checks before it creates anything.** That includes
-  `--dry-run`, job arrays, MPI clusters, and parameter sweeps (a detached sweep
-  is checked at `--detach`). spawn reads the region's mode and exclusions, works
-  out where the instance will land, and refuses a launch that BPA would block.
-  The refusal says which VPC and subnet, why the instance can't reach S3 or EC2,
-  and the exact commands to ask for. You don't pay for a boot that retires.
+- **Every launch checks before it creates anything.** That includes
+  `spawn launch` and its `--dry-run`, job arrays, MPI clusters and parameter
+  sweeps, as well as `spawn app launch`, `burst`, `service`, `pool create`,
+  `task run`, `array retry`, `image import`, `resume` and the Go library's
+  `Launch`. A detached sweep is checked at `--detach`, and a detached resume
+  before it hands the members to the orchestrator.
+- **How it decides.** spawn reads the region's mode and exclusions, works out
+  where the instance will land, and refuses a launch that BPA would block. With
+  `--subnet-id`, it also reads that subnet's route. A subnet that sends
+  0.0.0.0/0 to a NAT gateway BPA lets through, or whose VPC endpoints serve
+  everything the instance needs, works even with a public IP.
+- **What the refusal says.** It names the VPC and subnet, explains why the
+  instance can't reach S3 or EC2, and gives the exact commands to ask for. You
+  don't pay for a boot that retires.
+- **`spawn schedule create` checks when you create the schedule.** Its runs
+  come later and aren't checked again, so it warns you that the check can go
+  stale.
 - **`spawn doctor` checks the default VPC.** While BPA blocks a default launch,
   it warns, gives the same remedies, and doesn't print "Ready to launch".
 - **spawn never changes BPA.** It only reads the settings. It doesn't create an
@@ -60,7 +73,11 @@ FATAL: no verified bootstrap body for spawn ...
 - **A read that fails doesn't stop a launch.** If your credentials can't read
   the settings, spawn warns and launches. The reads need
   `ec2:DescribeVpcBlockPublicAccessOptions` and
-  `ec2:DescribeVpcBlockPublicAccessExclusions`, which the IAM baseline grants.
+  `ec2:DescribeVpcBlockPublicAccessExclusions`. With `--subnet-id`, the route
+  read also needs `ec2:DescribeRouteTables`, `ec2:DescribeVpcEndpoints` and
+  `ec2:DescribeNatGateways`. The IAM baseline grants all five. spawn
+  re-reads the settings after a minute, so a long-running caller notices a
+  new exclusion.
 
 To check a region yourself:
 
@@ -74,6 +91,7 @@ aws ec2 describe-vpc-block-public-access-exclusions --region us-east-1 --max-res
 | Launch | `block-ingress` | `block-bidirectional` |
 | --- | --- | --- |
 | A public IP (the default) | An `allow-bidirectional` exclusion on its subnet or VPC | An `allow-bidirectional` exclusion on its subnet or VPC |
+| A public IP, `--subnet-id` of a subnet whose 0.0.0.0/0 goes to a NAT gateway | Works | An exclusion (`allow-egress` is enough) on the NAT gateway's subnet or the VPC |
 | `--no-public-ip` behind a NAT gateway | Works | An exclusion (`allow-egress` is enough) on the NAT gateway's subnet or the VPC |
 | `--no-public-ip` with VPC endpoints for s3, ec2, ssm, ssmmessages and ec2messages | Works | Works |
 | `--no-public-ip --bootstrap-egress proxy` | An `allow-bidirectional` exclusion on the proxy's public subnet or the VPC | The same |
@@ -83,7 +101,9 @@ mode.
 
 **`--no-public-ip` with `--bootstrap-egress proxy` doesn't avoid BPA.** The
 egress proxy has a public IP and reaches the internet through the internet
-gateway, so BPA blocks it the same way it blocks a public-IP launch.
+gateway, so BPA blocks it the same way it blocks a public-IP launch. When
+only some of the VPC's public subnets are excluded, spawn places the proxy in
+one of those, and won't reuse a proxy that's in another one.
 
 An image with no `aws` CLI (stock Ubuntu, for example) downloads it from
 awscli.amazonaws.com at boot. Without a NAT route, a `--no-public-ip` launch of
@@ -125,7 +145,9 @@ asks them to build something, so ask for the narrowest one that works.
 ### Launching anyway
 
 `--allow-block-public-access` launches even when spawn finds that BPA blocks
-the instance. spawn still prints what's blocked. Use it only when you know
+the instance. Every command that launches accepts it. From Go, set
+`LaunchConfig.AllowBlockPublicAccess`, or `tasklaunch.Deps.AllowBlockPublicAccess`
+for a task. spawn still prints what's blocked. Use it only when you know
 better than the check: for example, when an exclusion is about to finish being
 created. An instance that BPA does block retires at boot as described above,
 and you pay for the boot and its stopped volumes.

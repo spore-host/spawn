@@ -402,7 +402,7 @@ func FindOrCreate(ctx context.Context, d Deps, r Request) (Result, error) {
 	res := Result{Groups: groups}
 	reusable, rejected, err := Find(ctx, d.EC2, Want{
 		VPCID: r.VPCID, Version: r.Version, ProxyGroupID: groups.ProxyID,
-		InstanceProfile: r.InstanceProfile, Now: d.now(),
+		InstanceProfile: r.InstanceProfile, Now: d.now(), Subnets: SubnetIDs(r.PublicSubnets),
 	})
 	if err != nil {
 		return res, err

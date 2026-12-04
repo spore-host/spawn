@@ -95,8 +95,9 @@ type detachedBootstrap struct {
 	// publicAccessOf is a member with a public IP's VPC Block Public Access
 	// check (#1691), run at --detach for the reason privateNetOf is: it
 	// refuses a member BPA would block, unless --allow-block-public-access.
-	// aws.Client.PreflightBlockPublicAccess in production. nil (a schedule,
-	// whose launches run for as long as it does): not checked.
+	// aws.Client.PreflightBlockPublicAccess in production; a schedule's
+	// warns that its later runs are not checked again
+	// (scheduleBlockPublicAccessCheck). nil: not checked (tests).
 	publicAccessOf func(cfg *aws.LaunchConfig) error
 	// egress collects the --bootstrap-egress proxy members whose subnet
 	// check counts on the egress proxy, by (region, VPC), for

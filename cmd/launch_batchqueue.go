@@ -257,14 +257,16 @@ func batchQueueLaunchConfig(ctx context.Context, queueConfig *queue.QueueConfig)
 		instanceName = fmt.Sprintf("%s-%s", queueConfig.QueueName, queueConfig.QueueID)
 	}
 	launchConfig := &aws.LaunchConfig{
-		Name:         instanceName,
-		InstanceType: instanceType,
-		KeyName:      keyPair,
-		Spot:         spot,
-		SpotMaxPrice: spotMaxPrice,
-		Hibernate:    hibernate,
-		TTL:          queueConfig.GlobalTimeout, // Use global timeout as TTL
-		DNSName:      instanceName,
+		// --allow-block-public-access (#1691).
+		AllowBlockPublicAccess: allowBlockPublicAccess,
+		Name:                   instanceName,
+		InstanceType:           instanceType,
+		KeyName:                keyPair,
+		Spot:                   spot,
+		SpotMaxPrice:           spotMaxPrice,
+		Hibernate:              hibernate,
+		TTL:                    queueConfig.GlobalTimeout, // Use global timeout as TTL
+		DNSName:                instanceName,
 	}
 
 	// Add network config if specified (sgIDs may be empty — let spawn auto-create)

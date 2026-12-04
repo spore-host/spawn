@@ -50,12 +50,12 @@ type Client struct {
 	// repeat check (Launch after the CLI's, each job array member) prints
 	// nothing it already printed (#1443).
 	privateNetReported sync.Map
-	// bpa caches BlockPublicAccess by region, and bpaChecks
-	// CheckLaunchBlockPublicAccess by region and placement, so the check the
-	// CLI ran before creating anything is not repeated by Launch, nor once per
-	// member of a job array (#1691).
-	bpa       sync.Map
-	bpaChecks sync.Map
+	// bpa caches BlockPublicAccess by region, and bpaTargets where a launch
+	// lands by region and placement, for bpaCacheTTL, so the check the CLI ran
+	// before creating anything is not repeated by Launch, nor once per member
+	// of a job array, while a long-lived client still sees a change (#1691).
+	bpa        sync.Map
+	bpaTargets sync.Map
 	// imageCLI caches, by region and AMI, whether a --no-public-ip launch's
 	// image needs the AWS CLI downloaded (imageAWSCLINeed, #1515), so the
 	// check Launch repeats reads the image once.
@@ -761,7 +761,7 @@ func (c *Client) prepareLaunch(ctx context.Context, launchConfig LaunchConfig) (
 	// retire at boot. The CLI has checked already (a cache hit there); an SDK
 	// caller gets it here. A --no-public-ip launch was checked above, with its
 	// subnet's network.
-	if _, err := c.PreflightBlockPublicAccess(ctx, &launchConfig, os.Stderr); err != nil {
+	if _, err := c.PreflightBlockPublicAccess(ctx, &launchConfig, nil, os.Stderr); err != nil {
 		return nil, err
 	}
 

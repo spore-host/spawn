@@ -261,7 +261,7 @@ func (p *awsProber) VPCAndSubnet(ctx context.Context) (string, error) {
 // BlockPublicAccess checks the region's VPC Block Public Access against a
 // default launch: a public IP in a default subnet of the default VPC (#1691).
 func (p *awsProber) BlockPublicAccess(ctx context.Context) (string, error) {
-	check, err := p.client.CheckLaunchBlockPublicAccess(ctx, aws.LaunchConfig{Region: p.cfg.Region})
+	check, err := p.client.CheckLaunchBlockPublicAccess(ctx, aws.LaunchConfig{Region: p.cfg.Region}, nil)
 	return bpaVerdict(check, err)
 }
 
@@ -277,10 +277,14 @@ func bpaVerdict(check aws.BPACheck, err error) (string, error) {
 		return check.BPA.Mode + " in " + check.BPA.Region, fmt.Errorf("%w: %s", ErrBlocksDefaultLaunch, check.Summary())
 	case check.Unknown != "":
 		return check.BPA.Mode + " in " + check.BPA.Region, errors.New(check.Summary())
-	case check.BPA.On() && check.Target.NoDefaultVPC:
-		return check.BPA.Mode + " in " + check.BPA.Region, fmt.Errorf("%s in %s and no default VPC: a launch with a public IP works only "+
-			"in a subnet an allow-bidirectional exclusion covers, and --no-public-ip only behind a NAT gateway or VPC endpoints BPA "+
-			"does not block. %s", check.BPA.Mode, check.BPA.Region, aws.BlockPublicAccessDocURL)
+	case check.BPA.On() && (check.Target.NoDefaultVPC || check.Target.NoDefaultSubnet):
+		what := "no default VPC"
+		if check.Target.NoDefaultSubnet {
+			what = "no default subnet in the default VPC " + check.Target.VPCID
+		}
+		return check.BPA.Mode + " in " + check.BPA.Region, fmt.Errorf("%s in %s and %s: a launch with a public IP works only "+
+			"in a subnet an allow-bidirectional exclusion covers, or one behind a NAT gateway or VPC endpoints BPA does not block. %s",
+			check.BPA.Mode, check.BPA.Region, what, aws.BlockPublicAccessDocURL)
 	}
 	return check.Summary(), nil
 }

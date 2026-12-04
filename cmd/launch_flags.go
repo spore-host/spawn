@@ -440,11 +440,7 @@ func init() {
 	launchCmd.Flags().BoolVar(&allowMissingEndpoints, "allow-missing-endpoints", false, "With --no-public-ip: launch even when the subnet lacks a VPC endpoint or NAT route it needs. "+
 		"What is missing is still listed; without it the bootstrap may not install spored, spored may not enforce --ttl or --cost-limit, "+
 		"and spawn connect may not reach the instance")
-	launchCmd.Flags().BoolVar(&allowBlockPublicAccess, "allow-block-public-access", false, "Launch even when VPC Block Public Access "+
-		"blocks the way the instance reaches S3 and EC2: a public IP's internet gateway, or with --no-public-ip a NAT route or the egress proxy. "+
-		"Before anything is created spawn reads the region's BPA mode and exclusions and refuses such a launch, which would retire at boot; "+
-		"new Isengard and Merlon accounts are created with block-ingress. What BPA blocks is still printed. "+
-		"See "+aws.BlockPublicAccessDocURL)
+	addAllowBlockPublicAccessFlag(launchCmd)
 	launchCmd.Flags().StringVar(&bootstrapEgress, "bootstrap-egress", aws.BootstrapEgressNone, "With --no-public-ip: how the bootstrap reaches the few hosts outside AWS it fetches from "+
 		"(the EFA installer, and the AWS CLI on an image with none, such as stock Ubuntu) when the subnet has no NAT route. none (default): it does not, and such a launch is refused, naming what it needs. "+
 		"proxy: through a spawn egress proxy in the VPC, a t4g.micro in a public subnet that spawn finds or creates, which forwards only to "+

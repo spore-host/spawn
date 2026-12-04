@@ -79,7 +79,68 @@ func detachedResumeRecheck(ctx context.Context, infra awssdk.Config, rec *sweep.
 			orUnknown(rec.S3ParamsKey), why, err)
 		return nil
 	}
-	return recheckDetachedNoPublicIP(ctx, rec, pf, allow, newClient, out)
+	if err := recheckDetachedNoPublicIP(ctx, rec, pf, allow, newClient, out); err != nil {
+		return err
+	}
+	return recheckDetachedBlockPublicAccess(ctx, rec, pf, allowBlockPublicAccess, newClient, out)
+}
+
+// detachedPublicIPRechecks is the VPC Block Public Access checks resuming rec
+// needs (#1691): one per distinct region, subnet and AZ among the pending
+// members whose uploaded launch settings ask for a public IP. Pure: params
+// only. A member with no settings (params from an older CLI) is not
+// rebuilt: nothing says where it lands.
+func detachedPublicIPRechecks(rec *sweep.SweepRecord, pf *ParamFileFormat) ([]detachedSubnetRecheck, error) {
+	var out []detachedSubnetRecheck
+	seen := map[string]bool{}
+	for _, idx := range detachedResumePending(rec) {
+		if idx < 0 || idx >= len(pf.Params) {
+			return nil, fmt.Errorf("the sweep's record has parameter set %d pending, but its uploaded params have %d sets", idx, len(pf.Params))
+		}
+		raw, ok := pf.Params[idx][detachedLaunchSettingsKey]
+		if !ok {
+			continue
+		}
+		s, err := aws.DecodeLaunchSettings(raw)
+		if err != nil {
+			return nil, fmt.Errorf("parameter set %d: %w", idx, err)
+		}
+		region := paramSetRegion(pf, idx)
+		if s.NoPublicIP || region == "" {
+			continue
+		}
+		key := region + "|" + s.SubnetID + "|" + s.AvailabilityZone
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, detachedSubnetRecheck{index: idx, cfg: aws.LaunchConfig{Region: region, SubnetID: s.SubnetID, AvailabilityZone: s.AvailabilityZone}})
+	}
+	return out, nil
+}
+
+// recheckDetachedBlockPublicAccess re-runs the VPC Block Public Access check
+// for the pending members with a public IP before a detached resume
+// re-invokes the orchestrator, which launches them without it (#1691). allow
+// is resume's --allow-block-public-access.
+func recheckDetachedBlockPublicAccess(ctx context.Context, rec *sweep.SweepRecord, pf *ParamFileFormat, allow bool,
+	newClient func(context.Context) (*aws.Client, error), out io.Writer) error {
+	checks, err := detachedPublicIPRechecks(rec, pf)
+	if err != nil || len(checks) == 0 {
+		return err
+	}
+	client, err := newClient(ctx)
+	if err != nil {
+		return fmt.Errorf("VPC Block Public Access: re-check the pending members: %w", err)
+	}
+	for _, c := range checks {
+		cfg := c.cfg
+		cfg.AllowBlockPublicAccess = allow
+		if err := preflightBlockPublicAccess(ctx, client, &cfg, nil, out); err != nil {
+			return fmt.Errorf("parameter set %d: %w", c.index, err)
+		}
+	}
+	return nil
 }
 
 func orUnknown(s string) string {
@@ -221,6 +282,7 @@ func recheckDetachedNoPublicIP(ctx context.Context, rec *sweep.SweepRecord, pf *
 	for _, c := range checks {
 		cfg := c.cfg
 		cfg.AllowMissingEndpoints = allow
+		cfg.AllowBlockPublicAccess = allowBlockPublicAccess // resume's --allow-block-public-access (#1691)
 		if _, err := preflightNoPublicIPFor(ctx, client, &cfg, nil, out); err != nil {
 			return fmt.Errorf("parameter set %d: %w", c.index, err)
 		}

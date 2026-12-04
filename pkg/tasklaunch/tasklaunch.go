@@ -80,6 +80,11 @@ type Deps struct {
 	// clear a previous attempt's completion record. Verbose receives detail
 	// the CLI prints under -v. A nil writer discards.
 	Out, Warn, Verbose io.Writer
+
+	// AllowBlockPublicAccess launches a task even when VPC Block Public
+	// Access blocks its instance's way to S3 and EC2 (#1691):
+	// aws.LaunchConfig.AllowBlockPublicAccess, for every attempt.
+	AllowBlockPublicAccess bool
 }
 
 // NewDeps returns the real dependencies for region: spawn's AWS-backed
@@ -236,6 +241,7 @@ func Launch(ctx context.Context, deps Deps, spec *taskproto.TaskSpec, region str
 	if err != nil {
 		return nil, err
 	}
+	cfg.AllowBlockPublicAccess = deps.AllowBlockPublicAccess
 	var staged *stagedObject
 	if stage {
 		staged = stageTaskFiles(cfg.JobArrayCommand, &opts, region, stagingBucket, spec.TaskID)

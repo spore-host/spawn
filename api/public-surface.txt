@@ -104,15 +104,19 @@ field BPACheck.BPA BlockPublicAccess
 field BPACheck.Blocked bool
 field BPACheck.By *BPAExclusion
 field BPACheck.Open []string
+field BPACheck.Route string
 field BPACheck.Target BPATarget
 field BPACheck.Unknown string
+field BPACheck.WayOut string
 field BPAExclusion.ID string
 field BPAExclusion.Mode string
 field BPAExclusion.ResourceARN string
 field BPAExclusion.State string
 field BPAExclusion.SubnetID string
+field BPAExclusion.SubnetVPCID string
 field BPAExclusion.VPCID string
 field BPATarget.AvailabilityZone string
+field BPATarget.NoDefaultSubnet bool
 field BPATarget.NoDefaultVPC bool
 field BPATarget.Pinned bool
 field BPATarget.Region string
@@ -476,6 +480,7 @@ field PrivateNetwork.EgressProxyBlocked string
 field PrivateNetwork.Endpoints []PrivateEndpoint
 field PrivateNetwork.NATBlocked string
 field PrivateNetwork.NATGatewayID string
+field PrivateNetwork.NATGatewaySubnetID string
 field PrivateNetwork.NATInstanceID string
 field PrivateNetwork.NATInstanceProblem string
 field PrivateNetwork.NATInstanceSubnetID string
@@ -588,7 +593,7 @@ func (*Client) BlockPublicAccess(ctx context.Context, region string) (BlockPubli
 func (*Client) BuildSnapshotFromReader(ctx context.Context, in BuildSnapshotInput, image io.Reader) (*BuildSnapshotResult, error)
 func (*Client) CheckAMIHealth(ctx context.Context, ami AMIInfo, region string) (*AMIHealthCheck, error)
 func (*Client) CheckKeyPairExists(ctx context.Context, region, keyName string) (bool, error)
-func (*Client) CheckLaunchBlockPublicAccess(ctx context.Context, cfg LaunchConfig) (BPACheck, error)
+func (*Client) CheckLaunchBlockPublicAccess(ctx context.Context, cfg LaunchConfig, internet []string) (BPACheck, error)
 func (*Client) Config() aws.Config
 func (*Client) CopyAMI(ctx context.Context, in CopyAMIInput) (*CopyAMIResult, error)
 func (*Client) CreateAMI(ctx context.Context, region string, input CreateAMIInput) (string, error)
@@ -675,7 +680,7 @@ func (*Client) ListS3Keys(ctx context.Context, region, bucket, prefix, expectedO
 func (*Client) LiveInstancesWithTag(ctx context.Context, region, key, value string) ([]InstanceInfo, error)
 func (*Client) NewLaunchTagger(ctx context.Context) (*LaunchTagger, error)
 func (*Client) OpenImageSource(ctx context.Context, source, region string) (io.ReadCloser, error)
-func (*Client) PreflightBlockPublicAccess(ctx context.Context, cfg *LaunchConfig, out io.Writer) (BPACheck, error)
+func (*Client) PreflightBlockPublicAccess(ctx context.Context, cfg *LaunchConfig, internet []string, out io.Writer) (BPACheck, error)
 func (*Client) PreflightNoPublicIP(ctx context.Context, cfg *LaunchConfig, internet []string, out io.Writer) (PrivateCheck, error)
 func (*Client) PrepareSnapshotImage(ctx context.Context, source, region string, maxBytes int64, tempDir string) (*PreparedImage, error)
 func (*Client) PurchaseCapacityBlock(ctx context.Context, region, offeringID, platform string, dryRun bool, tags map[string]string) (string, error)
@@ -957,6 +962,7 @@ type UserPolicyOutcome struct
 type ZoneAttempt struct
 type ZoneFallbackError struct
 type ZoneOfferings struct
+var BlockPublicAccessOverride
 var CallerVersion
 var ErrAMIWaitExhausted
 var ErrBlockPublicAccess
@@ -1093,6 +1099,7 @@ type Observer struct
 ## pkg/tasklaunch (imported by: spore-host-mcp)
 const CompletionFile
 field Deps.AWS AWS
+field Deps.AllowBlockPublicAccess bool
 field Deps.Finder taskproto.InstanceFinder
 field Deps.Out io.Writer
 field Deps.Provisioner Provisioner

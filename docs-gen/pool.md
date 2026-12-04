@@ -37,6 +37,7 @@ spawn pool create --run-id R --workers N --instance-type T [flags]
 
 | Flag | Short | Type | Default | Description |
 |------|-------|------|---------|-------------|
+| `--allow-block-public-access` |  | bool |  | Launch even when VPC Block Public Access blocks the way the instance reaches S3 and EC2: its public IP's internet gateway (or, for spawn launch --no-public-ip, a NAT route or the egress proxy). Before anything is created spawn reads the region's BPA mode and exclusions and refuses such a launch, which would retire at boot; new Isengard and Merlon accounts are created with block-ingress. What BPA blocks is still printed. See https://github.com/spore-host/spawn/blob/main/docs/account-prerequisites.md#vpc-block-public-access |
 | `--container` |  | stringArray |  | Container image the pool's tasks run (repeatable); a private-ECR image adds an ECR pull grant to the workers' role, as 'spawn task run' does |
 | `--cost-limit` |  | float64 |  | Spend ceiling in USD PER WORKER, covering compute and storage (0 = disabled); spored terminates a worker that reaches it, as with 'spawn launch --cost-limit' |
 | `--idle-timeout` |  | duration | `5m0s` | Workers terminate after this long with an empty queue |

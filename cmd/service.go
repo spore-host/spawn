@@ -170,15 +170,17 @@ func serviceAddrArgsFor(cmd *cobra.Command) string {
 // no use to a launcher.
 func serviceLaunchConfig(name, region string) aws.LaunchConfig {
 	return aws.LaunchConfig{
-		InstanceType:     serviceInstanceType,
-		Region:           region,
-		AMI:              serviceAMI,
-		Name:             name,
-		Spot:             serviceSpot,
-		TTL:              serviceTTL,
-		IdleTimeout:      serviceIdleTimeout,
-		SubnetID:         serviceSubnetID,
-		SecurityGroupIDs: serviceSecurityGroup,
+		// --allow-block-public-access (#1691).
+		AllowBlockPublicAccess: allowBlockPublicAccess,
+		InstanceType:           serviceInstanceType,
+		Region:                 region,
+		AMI:                    serviceAMI,
+		Name:                   name,
+		Spot:                   serviceSpot,
+		TTL:                    serviceTTL,
+		IdleTimeout:            serviceIdleTimeout,
+		SubnetID:               serviceSubnetID,
+		SecurityGroupIDs:       serviceSecurityGroup,
 		// A service does not "complete" — it serves until its lifetime ends — so
 		// the TTL is what ends it, and it must terminate rather than stop: a
 		// stopped instance still holds a billable EBS volume, and "everything dies
@@ -735,6 +737,7 @@ func init() {
 			"  e.g.  spawn service --instance-type m7i.large --ttl 1h -- python3 -m myapp.serve", err)
 	})
 
+	addAllowBlockPublicAccessFlag(serviceCmd)
 	serviceCmd.Flags().StringVar(&serviceInstanceType, "instance-type", "", "EC2 instance type to launch (required unless --host is given)")
 	serviceCmd.Flags().StringVar(&serviceAMI, "ami", "", "AMI to launch (default: the recommended AMI for the instance type)")
 	serviceCmd.Flags().StringVar(&serviceTTL, "ttl", "", "Terminate the instance after this long (e.g. 2h). With no --ttl and no --idle-timeout, a 1h idle timeout is applied")

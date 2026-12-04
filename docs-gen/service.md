@@ -58,6 +58,7 @@ spawn service [flags] -- <command> [args...]
 | Flag | Short | Type | Default | Description |
 |------|-------|------|---------|-------------|
 | `--addr-args` |  | string | `--addr 127.0.0.1:0` | Arguments telling the service where to listen; pass an empty string to append nothing |
+| `--allow-block-public-access` |  | bool |  | Launch even when VPC Block Public Access blocks the way the instance reaches S3 and EC2: its public IP's internet gateway (or, for spawn launch --no-public-ip, a NAT route or the egress proxy). Before anything is created spawn reads the region's BPA mode and exclusions and refuses such a launch, which would retire at boot; new Isengard and Merlon accounts are created with block-ingress. What BPA blocks is still printed. See https://github.com/spore-host/spawn/blob/main/docs/account-prerequisites.md#vpc-block-public-access |
 | `--ami` |  | string |  | AMI to launch (default: the recommended AMI for the instance type) |
 | `--boot-timeout` |  | duration | `0s` | How long to wait for the readiness line (default 2m; raise it for a service that does heavy work before serving) |
 | `--dry-run` |  | bool |  | Print the plan without launching anything |

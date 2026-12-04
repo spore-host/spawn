@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
 
+	spawnaws "github.com/spore-host/spawn/pkg/aws"
 	"github.com/spore-host/spawn/pkg/egressproxy"
 	"github.com/spore-host/spawn/pkg/ttl"
 )
@@ -30,6 +31,11 @@ type Want struct {
 	// ReuseMargin is how much life a proxy must have left;
 	// [egressproxy.ReuseMargin] when zero.
 	ReuseMargin time.Duration
+	// Subnets are the subnets a reusable proxy may be in: the public subnets
+	// the launch would place a new one in. Where VPC Block Public Access
+	// lets only some of them out, that is only those, and a proxy in another
+	// cannot forward anything (#1691). Empty: any.
+	Subnets []string
 }
 
 // deadlineSlack absorbs the second or so between a proxy's spawn:launch-time
@@ -70,7 +76,29 @@ func Evaluate(inst types.Instance, w Want) (Proxy, string) {
 	if p.PrivateIP == "" {
 		return p, "it has no private IP yet"
 	}
+	if len(w.Subnets) > 0 && !containsSubnet(w.Subnets, p.SubnetID) {
+		return p, fmt.Sprintf("it is in subnet %s, not one of the public subnets it can reach the internet from (%s; "+
+			"VPC Block Public Access blocks the others)", orUnknown(p.SubnetID), strings.Join(w.Subnets, ", "))
+	}
 	return p, ""
+}
+
+func containsSubnet(subnets []string, id string) bool {
+	for _, s := range subnets {
+		if s == id {
+			return true
+		}
+	}
+	return false
+}
+
+// SubnetIDs are publics' IDs, for [Want.Subnets].
+func SubnetIDs(publics []spawnaws.PublicSubnet) []string {
+	out := make([]string, 0, len(publics))
+	for _, s := range publics {
+		out = append(out, s.SubnetID)
+	}
+	return out
 }
 
 // Verify decides whether inst is w.VPCID's egress proxy as spawn launched it,

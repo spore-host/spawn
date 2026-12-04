@@ -191,7 +191,7 @@ func EnsureSweep(ctx context.Context, d Deps, t *SweepTarget) SweepStep {
 	}
 	reusable, rejected, err := Find(ctx, d.EC2, Want{
 		VPCID: t.VPCID, Version: t.Version, ProxyGroupID: groups.ProxyID,
-		InstanceProfile: t.InstanceProfile, Now: now,
+		InstanceProfile: t.InstanceProfile, Now: now, Subnets: SubnetIDs(publicSubnets(t.PublicSubnets)),
 	})
 	if err != nil {
 		return awsError(t, now, err)

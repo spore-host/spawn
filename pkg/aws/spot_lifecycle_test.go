@@ -76,6 +76,11 @@ type fakeEC2 struct {
 	bpaDenied                 bool
 	// defaultVPC answers DescribeVpcs with that default VPC.
 	defaultVPC string
+	// natGatewaySubnet, when set, answers DescribeNatGateways with nat-1 in
+	// that subnet (#1691); otherwise the call is refused.
+	natGatewaySubnet string
+	// routeDenied refuses DescribeRouteTables.
+	routeDenied bool
 }
 
 type fakeSubnet struct {
@@ -202,7 +207,21 @@ func (f *fakeEC2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		b.WriteString(`</subnetSet></DescribeSubnetsResponse>`)
 		_, _ = w.Write(b.Bytes()) // nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, go.lang.security.injection.raw-html-format.raw-html-format -- test fixture: a fake EC2 Query API answering the SDK in XML, not HTML served to a browser
+	case "DescribeNatGateways":
+		if f.natGatewaySubnet == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`<Response><Errors><Error><Code>InvalidAction</Code><Message>not in this fake</Message></Error></Errors><RequestID>r</RequestID></Response>`))
+			return
+		}
+		// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, go.lang.security.injection.raw-html-format.raw-html-format -- test fixture: a fake EC2 Query API answering the SDK in XML, not HTML served to a browser
+		_, _ = w.Write([]byte(`<DescribeNatGatewaysResponse ` + ns + `><requestId>r</requestId><natGatewaySet><item><natGatewayId>nat-1</natGatewayId><subnetId>` +
+			f.natGatewaySubnet + `</subnetId><vpcId>vpc-1</vpcId><state>available</state></item></natGatewaySet></DescribeNatGatewaysResponse>`))
 	case "DescribeRouteTables":
+		if f.routeDenied {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<Response><Errors><Error><Code>UnauthorizedOperation</Code><Message>denied</Message></Error></Errors><RequestID>r</RequestID></Response>`))
+			return
+		}
 		// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, go.lang.security.injection.raw-html-format.raw-html-format -- test fixture: a fake EC2 Query API answering the SDK in XML, not HTML served to a browser
 		_, _ = w.Write([]byte(`<DescribeRouteTablesResponse ` + ns + `><requestId>r</requestId><routeTableSet>` + f.routeTablesXML + `</routeTableSet></DescribeRouteTablesResponse>`))
 	case "DescribeImages":

@@ -76,6 +76,7 @@ spawn schedule create <params-file> [flags]
 
 | Flag | Short | Type | Default | Description |
 |------|-------|------|---------|-------------|
+| `--allow-block-public-access` |  | bool |  | Launch even when VPC Block Public Access blocks the way the instance reaches S3 and EC2: its public IP's internet gateway (or, for spawn launch --no-public-ip, a NAT route or the egress proxy). Before anything is created spawn reads the region's BPA mode and exclusions and refuses such a launch, which would retire at boot; new Isengard and Merlon accounts are created with block-ingress. What BPA blocks is still printed. See https://github.com/spore-host/spawn/blob/main/docs/account-prerequisites.md#vpc-block-public-access |
 | `--at` |  | string |  | One-time execution time (ISO 8601 format) |
 | `--cron` |  | string |  | Cron expression for recurring execution |
 | `--end-after` |  | string |  | Stop executing after this time (ISO 8601 format) |

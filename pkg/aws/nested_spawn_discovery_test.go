@@ -105,6 +105,9 @@ var nestedSpawnNotGranted = map[string]string{
 	// 10,240-byte limit (TestSporedRolesFitTheInlineLimitWhenMixed).
 	"ec2:DescribeVpcBlockPublicAccessOptions":    nestedBPANotGranted,
 	"ec2:DescribeVpcBlockPublicAccessExclusions": nestedBPANotGranted,
+	// The NAT gateway's subnet, which BPA judges it by (#1691): read only
+	// for BPA's precision, so a denial leaves the verdict at the VPC.
+	"ec2:DescribeNatGateways": nestedBPANotGranted,
 }
 
 const nestedBPANotGranted = "the VPC Block Public Access read (#1691): denied, the launch warns and goes on; the role's inline fallback has no room left"

@@ -211,6 +211,12 @@ type PrivateNetwork struct {
 	RouteTableID string
 	// NATGatewayID is the NAT gateway the route table sends 0.0.0.0/0 to.
 	NATGatewayID string
+	// NATGatewaySubnetID is the NAT gateway's own subnet, which VPC Block
+	// Public Access judges its traffic by (#1691), read with
+	// ec2:DescribeNatGateways. "" when there is no NAT gateway or it could
+	// not be read: the check needs no more than the route, so a refused read
+	// costs only BPA's precision.
+	NATGatewaySubnetID string
 	// NATInstanceID is the instance the route table sends 0.0.0.0/0 to (#1515),
 	// directly or through one of its network interfaces. It is a way out only
 	// when NATInstanceProblem is empty.
@@ -529,12 +535,16 @@ type privateNetworkAPI interface {
 	// Every launch path already calls it, so the check needs no new IAM; it
 	// deliberately reads nothing else (no DescribeNetworkInterfaces).
 	DescribeInstances(ctx context.Context, in *ec2.DescribeInstancesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error)
+	// DescribeNatGateways reads the subnet a 0.0.0.0/0 route's NAT gateway is
+	// in, which VPC Block Public Access judges it by (#1691). Best effort.
+	DescribeNatGateways(ctx context.Context, in *ec2.DescribeNatGatewaysInput, optFns ...func(*ec2.Options)) (*ec2.DescribeNatGatewaysOutput, error)
 }
 
 // DescribePrivateNetwork reads what [CheckPrivateNetwork] decides on for a
 // subnet: read-only (ec2:DescribeSubnets, ec2:DescribeRouteTables,
-// ec2:DescribeVpcEndpoints, and ec2:DescribeInstances for a default route to
-// an instance), and cached on the client per region and subnet.
+// ec2:DescribeVpcEndpoints, ec2:DescribeInstances for a default route to an
+// instance, and ec2:DescribeNatGateways for one to a NAT gateway), and
+// cached on the client per region and subnet.
 func (c *Client) DescribePrivateNetwork(ctx context.Context, region, subnetID string) (PrivateNetwork, error) {
 	key := region + "|" + subnetID
 	if v, ok := c.privateNets.Load(key); ok {
@@ -577,6 +587,9 @@ func describePrivateNetwork(ctx context.Context, api privateNetworkAPI, region, 
 	n.RouteTableID = aws.ToString(rt.RouteTableId)
 	route := defaultRoute(*rt)
 	n.NATGatewayID, n.DefaultRoute = route.nat, route.desc
+	if n.NATGatewayID != "" {
+		n.NATGatewaySubnetID = natGatewaySubnet(ctx, api, n.NATGatewayID)
+	}
 	switch {
 	case route.instance != "":
 		n.NATInstanceID = route.instance
@@ -642,6 +655,21 @@ func describePrivateNetwork(ctx context.Context, api privateNetworkAPI, region, 
 		}
 	}
 	return n, nil
+}
+
+// natGatewaySubnet is the subnet NAT gateway id is in, or "" when it cannot
+// be read: only VPC Block Public Access's verdict needs it (#1691).
+func natGatewaySubnet(ctx context.Context, api privateNetworkAPI, id string) string {
+	out, err := api.DescribeNatGateways(ctx, &ec2.DescribeNatGatewaysInput{NatGatewayIds: []string{id}})
+	if err != nil {
+		return ""
+	}
+	for _, g := range out.NatGateways {
+		if aws.ToString(g.NatGatewayId) == id {
+			return aws.ToString(g.SubnetId)
+		}
+	}
+	return ""
 }
 
 // subnetRouteTable is the subnet's explicitly associated route table, else the
@@ -964,8 +992,8 @@ func (c *Client) PreflightNoPublicIP(ctx context.Context, cfg *LaunchConfig, int
 	if blocked := check.blockedByBPA(); blocked.blockedByBPA() {
 		// What BPA blocks of what this launch counted on, and what to ask
 		// the account owner for (#1691).
-		err = fmt.Errorf("%w\n\n%w: it blocks %s.\n%s\nOr pass --allow-block-public-access to launch anyway",
-			err, ErrBlockPublicAccess, blockedWaysOut(blocked), privateRemedies(blocked, bpa))
+		err = fmt.Errorf("%w\n\n%w: it blocks %s.\n%s\nOr %s to launch anyway",
+			err, ErrBlockPublicAccess, blockedWaysOut(blocked), privateRemedies(blocked, bpa), overrideAdvice())
 	}
 	return check, err
 }

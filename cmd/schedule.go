@@ -159,6 +159,7 @@ Examples:
 func init() {
 	// Create subcommand flags
 	scheduleCreateCmd.Flags().StringVar(&scheduleAt, "at", "", "One-time execution time (ISO 8601 format)")
+	addAllowBlockPublicAccessFlag(scheduleCreateCmd)
 	scheduleCreateCmd.Flags().StringVar(&scheduleCron, "cron", "", "Cron expression for recurring execution")
 	scheduleCreateCmd.Flags().StringVar(&scheduleTimezone, "timezone", "UTC", "IANA timezone (e.g., America/New_York)")
 	scheduleCreateCmd.Flags().StringVar(&scheduleName, "name", "", "Friendly name for this schedule")
@@ -252,8 +253,12 @@ func runScheduleCreate(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to detect platform: %w", err)
 	}
-	seeded, err := seedScheduleParams(ctx, computeClient, params, scheduleRegion,
-		computeClient, newDetachedBootstrap(ctx, computeClient, plat))
+	boot := newDetachedBootstrap(ctx, computeClient, plat)
+	// VPC Block Public Access (#1691): each member is checked where it
+	// lands, now, since the orchestrator launches without the check. A
+	// schedule's runs come later, so the check can go stale; said once.
+	boot.publicAccessOf = scheduleBlockPublicAccessCheck(ctx, computeClient, os.Stderr)
+	seeded, err := seedScheduleParams(ctx, computeClient, params, scheduleRegion, computeClient, boot)
 	if err != nil {
 		return fmt.Errorf("scheduled sweep: %w", err)
 	}

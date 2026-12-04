@@ -532,6 +532,8 @@ func buildWarmAMI(ctx context.Context, awsClient *aws.Client, region, name, vers
 		Name:               name + "-warmseed",
 		TTL:                "3h", // safety backstop: reaper kills the seed if we crash
 		Tags:               map[string]string{"spawn:purpose": "warm-build-seed"},
+		// --allow-block-public-access (#1691).
+		AllowBlockPublicAccess: allowBlockPublicAccess,
 	})
 	if err != nil {
 		prog.Error("Launching warm-build seed instance", err)
@@ -691,5 +693,6 @@ func init() {
 	// so future launches skip the ~30 min Sysprep first boot.
 	f.BoolVar(&imageImportNoWarm, "no-warm", false, "Skip building the warm (fast-boot) AMI; produce only the raw imported base AMI")
 	f.StringVar(&imageImportWarmType, "warm-instance-type", "m7i.xlarge", "Instance type for the warm-build seed (non-burstable; Windows)")
+	addAllowBlockPublicAccessFlag(imageImportCmd)
 	f.IntVar(&imageImportWarmTimeout, "warm-timeout", 30, "Safety-net minutes to wait for the warm seed's first boot (Administrator password) before giving up")
 }

@@ -394,16 +394,18 @@ var poolCreateCmd = &cobra.Command{
 // EBS volume until the TTL.
 func poolWorkerBaseConfig(region, ami, iamProfile, userData string) aws.LaunchConfig {
 	return aws.LaunchConfig{
-		InstanceType:       poolInstanceType,
-		Region:             region,
-		AMI:                ami,
-		IamInstanceProfile: iamProfile,
-		Spot:               poolSpot,
-		TTL:                poolTTL,
-		IdleTimeout:        poolIdleTimeout.String(),
-		TerminateOnIdle:    true,
-		CostLimit:          poolCostLimit,
-		OnComplete:         "terminate",
+		// --allow-block-public-access (#1691).
+		AllowBlockPublicAccess: allowBlockPublicAccess,
+		InstanceType:           poolInstanceType,
+		Region:                 region,
+		AMI:                    ami,
+		IamInstanceProfile:     iamProfile,
+		Spot:                   poolSpot,
+		TTL:                    poolTTL,
+		IdleTimeout:            poolIdleTimeout.String(),
+		TerminateOnIdle:        true,
+		CostLimit:              poolCostLimit,
+		OnComplete:             "terminate",
 		// Tagged explicitly, like `spawn task run`, so on_complete never depends on
 		// provider-side defaulting (spawn#406). The worker script writes this file
 		// when the worker loop exits (buildPoolWorkerCommand, #1146).
@@ -760,6 +762,7 @@ func init() {
 
 	poolGroupCmd.PersistentFlags().StringVar(&poolRunID, "run-id", "", "Run id identifying the pool (queue) — shared by all commands")
 
+	addAllowBlockPublicAccessFlag(poolCreateCmd)
 	poolCreateCmd.Flags().IntVar(&poolWorkers, "workers", 0, "Number of worker instances to provision")
 	poolCreateCmd.Flags().IntVar(&poolMinViable, "min-viable", 1, "Minimum workers that must come up (best-effort: ask N, accept >= this)")
 	poolCreateCmd.Flags().StringVar(&poolInstanceType, "instance-type", "", "Worker instance type (e.g. c7i.large)")

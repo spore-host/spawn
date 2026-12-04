@@ -95,6 +95,7 @@ func init() {
 	appLaunchCmd.Flags().StringVar(&appLaunchInstanceType, "instance-type", "", "Override instance type (default: first catalog family + .xlarge)")
 	appLaunchCmd.Flags().StringVar(&appLaunchRegion, "region", "", "AWS region (default: from AWS config)")
 	appLaunchCmd.Flags().BoolVar(&appLaunchSpot, "spot", false, "Use Spot pricing")
+	addAllowBlockPublicAccessFlag(appLaunchCmd)
 	appLaunchCmd.Flags().StringVar(&appLaunchTTL, "ttl", appDefaultTTL, "Hard termination deadline (e.g. 4h, 8h, 1d). Always set: idle only stops the instance, so the TTL is what ends an abandoned session")
 	appLaunchCmd.Flags().StringVar(&appLaunchIdleTimeout, "idle-timeout", "", "Stop when DCV has no clients for this duration (default: catalog default)")
 	appLaunchCmd.Flags().BoolVar(&appLaunchNoOpen, "no-open", false, "Write session file but do not open browser automatically")
@@ -530,6 +531,9 @@ func runAppLaunch(cmd *cobra.Command, args []string) error {
 		// launch path floors this at the AMI's own snapshot size, so it can only
 		// grow the root, never undershoot the DLAMI.
 		RootVolumeSizeGiB: 100,
+		// --allow-block-public-access (#1691): Launch refuses what VPC Block
+		// Public Access blocks on every path.
+		AllowBlockPublicAccess: allowBlockPublicAccess,
 	}
 
 	// 12. Launch

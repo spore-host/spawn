@@ -470,6 +470,7 @@ func init() {
 	arrayLogsCmd.Flags().IntVar(&arrayLogsLines, "lines", 200, "Number of trailing lines to show")
 	arrayRetryCmd.Flags().BoolVar(&arrayRetryFailed, "failed", false, "Relaunch the missing/failed indexes (required)")
 	arrayRetryCmd.Flags().BoolVarP(&arrayRetryYes, "yes", "y", false, "Skip the confirmation prompt")
+	addAllowBlockPublicAccessFlag(arrayRetryCmd)
 	arrayCollectCmd.Flags().StringVar(&arrayCollectDir, "output-dir", "", "Destination directory hint for results")
 	arrayCancelCmd.Flags().BoolVarP(&arrayCancelYes, "yes", "y", false, "Skip the confirmation prompt")
 	arrayCancelCmd.Flags().BoolVar(&arrayCancelPend, "pending", false, "Only terminate members that are not actively running")

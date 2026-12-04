@@ -371,6 +371,8 @@ func taskDeps(client *aws.Client, finder taskproto.InstanceFinder, out io.Writer
 		Out:     out,
 		Warn:    os.Stderr,
 		Verbose: verboseWriter(),
+		// --allow-block-public-access (#1691).
+		AllowBlockPublicAccess: allowBlockPublicAccess,
 	}
 	// A nil client stays a nil interface rather than a typed nil.
 	if client != nil {
@@ -753,6 +755,7 @@ func init() {
 
 	taskGroupCmd.AddCommand(taskRunCmd)
 	taskRunCmd.Flags().StringVar(&taskRunSpecPath, "spec", "", "Path to a TaskSpec JSON file (required)")
+	addAllowBlockPublicAccessFlag(taskRunCmd)
 	taskRunCmd.Flags().BoolVar(&taskRunDryRun, "dry-run", false, "Size and preview the task without launching")
 	taskRunCmd.Flags().StringVar(&taskRunRegion, "region", "", "Region to size against (default: the configured AWS region)")
 	taskRunCmd.Flags().StringVar(&taskRunAMI, "ami", "", "Pin a specific AMI (overrides auto-selection and placement.ami); empty = auto-select from the sized instance type (GPU DLAMI for GPU families)")

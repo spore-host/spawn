@@ -162,6 +162,8 @@ func TestCLIActionInventoryIsCurrent(t *testing.T) {
 		}
 	}
 
+	checkBPAOverrideFlag(t, byCommand)
+
 	doc := renderCLIInventory(every, byCommand)
 	path := filepath.Join(repoRoot, cliDocPath)
 	if *update {
@@ -180,6 +182,54 @@ func TestCLIActionInventoryIsCurrent(t *testing.T) {
 	if string(got) != doc {
 		t.Errorf("%s is stale: the CLI's AWS calls changed. Regenerate it with `make cli-iam-actions` "+
 			"and review the diff — a new action there is a new permission every user needs.", cliDocPath)
+	}
+}
+
+// bpaReadAction is the VPC Block Public Access read every launch path makes
+// before it creates anything (#1691).
+const bpaReadAction = "ec2:DescribeVpcBlockPublicAccessOptions"
+
+// bpaOverrideNotNeeded are the commands that read BPA but launch nothing, so
+// there is nothing for --allow-block-public-access to let past.
+var bpaOverrideNotNeeded = map[string]string{
+	"spawn doctor": "reports BPA, launches nothing",
+}
+
+// checkBPAOverrideFlag is the #1691 review's gate: aws.Client.Launch refuses
+// a launch VPC Block Public Access blocks on every path, so every command
+// whose code reaches the BPA read must register --allow-block-public-access,
+// or a user of it has no way past a refusal. Discovered from the call graph,
+// not listed: a new launching command fails here until it registers the flag.
+func checkBPAOverrideFlag(t *testing.T, byCommand map[string]map[string]bool) {
+	t.Helper()
+	defer spawncmd.ShowExperimentalChat()()
+	root := spawncmd.RootCommand()
+	found := 0
+	for _, path := range sortedKeys(byCommand) {
+		if !byCommand[path][bpaReadAction] {
+			continue
+		}
+		found++
+		if _, ok := bpaOverrideNotNeeded[path]; ok {
+			continue
+		}
+		c, _, err := root.Find(strings.Fields(path)[1:])
+		if err != nil || c == nil || c.CommandPath() != path {
+			t.Errorf("%s reaches %s but is not in the command tree (%v)", path, bpaReadAction, err)
+			continue
+		}
+		if c.Flags().Lookup("allow-block-public-access") == nil {
+			t.Errorf("%s reaches %s, so its launches can be refused for VPC Block Public Access, but it registers no "+
+				"--allow-block-public-access to launch anyway (cmd addAllowBlockPublicAccessFlag, #1691)", path, bpaReadAction)
+		}
+	}
+	if found < 5 {
+		t.Errorf("found %d commands reaching %s; the discovery has broken", found, bpaReadAction)
+	}
+	for path := range bpaOverrideNotNeeded {
+		if !byCommand[path][bpaReadAction] {
+			t.Errorf("bpaOverrideNotNeeded lists %s, which no longer reaches %s; remove it", path, bpaReadAction)
+		}
 	}
 }
 

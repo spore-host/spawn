@@ -111,6 +111,10 @@ func TestBPAVerdict(t *testing.T) {
 	if _, err := bpaVerdict(noDefault, nil); err == nil || errors.Is(err, ErrBlocksDefaultLaunch) || !strings.Contains(err.Error(), "no default VPC") {
 		t.Errorf("BPA on, no default VPC: %v", err)
 	}
+	noSubnet := aws.CheckPublicIPLaunch(bpa, aws.BPATarget{Region: "us-east-1", VPCID: "vpc-def", NoDefaultSubnet: true})
+	if _, err := bpaVerdict(noSubnet, nil); err == nil || errors.Is(err, ErrBlocksDefaultLaunch) || !strings.Contains(err.Error(), "no default subnet in the default VPC vpc-def") {
+		t.Errorf("BPA on, no default subnet: %v, want a warning that does not blame BPA for the missing subnet", err)
+	}
 	if detail, err := bpaVerdict(aws.CheckPublicIPLaunch(aws.BlockPublicAccess{Region: "us-east-1", Mode: aws.BPAModeOff}, target), nil); err != nil || detail != "off in us-east-1" {
 		t.Errorf("off: %q, %v", detail, err)
 	}

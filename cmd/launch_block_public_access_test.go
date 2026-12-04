@@ -1,15 +1,20 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/spore-host/spawn/pkg/aws"
+	"github.com/spore-host/spawn/pkg/queue"
+	"github.com/spore-host/spawn/pkg/sweep"
 )
 
 // VPC Block Public Access (#1691), CLI side.
@@ -20,7 +25,7 @@ func stubBlockPublicAccess(t *testing.T, err error) *[]aws.LaunchConfig {
 	t.Helper()
 	var seen []aws.LaunchConfig
 	prev := preflightBlockPublicAccessFor
-	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, cfg *aws.LaunchConfig, _ io.Writer) (aws.BPACheck, error) {
+	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, cfg *aws.LaunchConfig, _ []string, _ io.Writer) (aws.BPACheck, error) {
 		seen = append(seen, *cfg)
 		return aws.BPACheck{}, err
 	}
@@ -67,7 +72,7 @@ func TestBlockPublicAccessCheckRunsBeforeAnyMutatingCall(t *testing.T) {
 // subnet's network; this check leaves it alone.
 func TestBlockPublicAccessCheckLeavesNoPublicIPToTheSubnetCheck(t *testing.T) {
 	seen := stubBlockPublicAccess(t, errors.New("must not be asked"))
-	if err := preflightBlockPublicAccess(context.Background(), nil, &aws.LaunchConfig{NoPublicIP: true, SubnetID: "subnet-1"}, io.Discard); err != nil {
+	if err := preflightBlockPublicAccess(context.Background(), nil, &aws.LaunchConfig{NoPublicIP: true, SubnetID: "subnet-1"}, nil, io.Discard); err != nil {
 		t.Errorf("--no-public-ip: %v", err)
 	}
 	if len(*seen) != 0 {
@@ -80,7 +85,7 @@ func TestBlockPublicAccessCheckLeavesNoPublicIPToTheSubnetCheck(t *testing.T) {
 func TestSweepBlockPublicAccessNamesTheParameterSet(t *testing.T) {
 	var seen []string
 	prev := preflightBlockPublicAccessFor
-	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, cfg *aws.LaunchConfig, _ io.Writer) (aws.BPACheck, error) {
+	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, cfg *aws.LaunchConfig, _ []string, _ io.Writer) (aws.BPACheck, error) {
 		seen = append(seen, cfg.SubnetID)
 		if cfg.SubnetID == "subnet-blocked" {
 			return aws.BPACheck{}, aws.ErrBlockPublicAccess
@@ -188,5 +193,123 @@ func TestEveryPreflightSiteChecksBlockPublicAccess(t *testing.T) {
 	}
 	if found < 3 {
 		t.Fatalf("found %d subnet-check call sites; the discovery has broken", found)
+	}
+}
+
+// #1691 review, finding 2: every launching command's config carries
+// --allow-block-public-access, since aws.Client.Launch refuses a launch BPA
+// blocks on every path. (internal/iamcoverage holds every command whose
+// code reaches the BPA read to registering the flag.)
+func TestLaunchingCommandsCarryAllowBlockPublicAccess(t *testing.T) {
+	prev := allowBlockPublicAccess
+	allowBlockPublicAccess = true
+	t.Cleanup(func() { allowBlockPublicAccess = prev })
+
+	if !serviceLaunchConfig("svc", "us-east-1").AllowBlockPublicAccess {
+		t.Error("spawn service drops the flag")
+	}
+	if !poolWorkerBaseConfig("us-east-1", "ami-1", "p", "").AllowBlockPublicAccess {
+		t.Error("spawn pool create drops the flag")
+	}
+	if !taskDeps(nil, nil, io.Discard).AllowBlockPublicAccess {
+		t.Error("spawn task run drops the flag")
+	}
+	members, err := burstMemberConfigs(burstTestParams())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range members {
+		if !m.AllowBlockPublicAccess {
+			t.Error("spawn burst drops the flag")
+		}
+	}
+	qc := &queue.QueueConfig{QueueID: "q-1", QueueName: "q", GlobalTimeout: "2h"}
+	cfg, err := batchQueueLaunchConfig(context.Background(), qc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AllowBlockPublicAccess {
+		t.Error("spawn launch --batch-queue drops the flag")
+	}
+	// The two configs built inline in a RunE: app launch and image import's
+	// warm seed. Matched on the assignment, not the name (CLAUDE.md, rule 3).
+	for _, file := range []string{"app.go", "image.go"} {
+		body, err := os.ReadFile(file) //nolint:gosec // the package's own source
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !regexp.MustCompile(`(?m)^\s*AllowBlockPublicAccess:\s+allowBlockPublicAccess,`).Match(body) {
+			t.Errorf("%s builds a LaunchConfig without AllowBlockPublicAccess: allowBlockPublicAccess", file)
+		}
+	}
+}
+
+// #1691 review, finding 6: `spawn schedule create` checks each member now,
+// with --allow-block-public-access, and says once that the schedule's later
+// runs are not checked again.
+func TestScheduleCreateChecksBlockPublicAccessAndSaysItMayGoStale(t *testing.T) {
+	var seen []bool
+	prevFor := preflightBlockPublicAccessFor
+	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, cfg *aws.LaunchConfig, _ []string, _ io.Writer) (aws.BPACheck, error) {
+		seen = append(seen, cfg.AllowBlockPublicAccess)
+		return aws.BPACheck{BPA: aws.BlockPublicAccess{Region: "us-east-1", Mode: aws.BPAModeBlockIngress}}, nil
+	}
+	prevAllow := allowBlockPublicAccess
+	allowBlockPublicAccess = true
+	t.Cleanup(func() { preflightBlockPublicAccessFor, allowBlockPublicAccess = prevFor, prevAllow })
+
+	var out bytes.Buffer
+	check := scheduleBlockPublicAccessCheck(context.Background(), nil, &out)
+	for i := 0; i < 2; i++ {
+		if err := check(&aws.LaunchConfig{Region: "us-east-1"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(seen) != 2 || !seen[0] || !seen[1] {
+		t.Errorf("checked %v, want both members with --allow-block-public-access", seen)
+	}
+	if n := strings.Count(out.String(), "not checked again"); n != 1 {
+		t.Errorf("the stale warning was printed %d times, want once:\n%s", n, out.String())
+	}
+	body, err := os.ReadFile("schedule.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`boot\.publicAccessOf = scheduleBlockPublicAccessCheck\(ctx, computeClient, `).Match(body) {
+		t.Error("spawn schedule create does not set the BPA check on its members")
+	}
+}
+
+// #1691 review, finding 2: a resume carries --allow-block-public-access to
+// the pending members a detached sweep's orchestrator will launch, and
+// re-checks those with a public IP, which the orchestrator does not.
+func TestDetachedResumeRechecksBlockPublicAccess(t *testing.T) {
+	var seen []aws.LaunchConfig
+	prevFor := preflightBlockPublicAccessFor
+	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, cfg *aws.LaunchConfig, _ []string, _ io.Writer) (aws.BPACheck, error) {
+		seen = append(seen, *cfg)
+		return aws.BPACheck{}, nil
+	}
+	t.Cleanup(func() { preflightBlockPublicAccessFor = prevFor })
+
+	settings := func(subnet string, private bool) map[string]interface{} {
+		b, _ := json.Marshal(aws.NewLaunchSettings(aws.LaunchConfig{SubnetID: subnet, NoPublicIP: private}, "", 0))
+		var m map[string]interface{}
+		_ = json.Unmarshal(b, &m)
+		return m
+	}
+	pf := &ParamFileFormat{Defaults: map[string]interface{}{"region": "us-east-1"}, Params: []map[string]interface{}{
+		{detachedLaunchSettingsKey: settings("subnet-a", false)},
+		{detachedLaunchSettingsKey: settings("subnet-a", false)}, // the same placement: one check
+		{detachedLaunchSettingsKey: settings("subnet-p", true)},  // --no-public-ip: the subnet check's
+		{}, // no settings: nothing says where it lands
+	}}
+	rec := &sweep.SweepRecord{TotalParams: 4}
+	newClient := func(context.Context) (*aws.Client, error) { return nil, nil }
+	if err := recheckDetachedBlockPublicAccess(context.Background(), rec, pf, true, newClient, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 1 || seen[0].SubnetID != "subnet-a" || seen[0].NoPublicIP || !seen[0].AllowBlockPublicAccess {
+		t.Errorf("checked %+v, want subnet-a once, with the flag", seen)
 	}
 }

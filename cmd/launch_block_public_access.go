@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/spf13/cobra"
+
 	"github.com/spore-host/spawn/pkg/aws"
 )
 
@@ -18,20 +20,41 @@ import (
 // subnet check (aws.Client.PreflightNoPublicIP), which has the subnet's
 // network in hand. aws.Client.Launch checks again, from the client's cache.
 
+// allowBlockPublicAccessFlag is the escape hatch every command that launches
+// registers (addAllowBlockPublicAccessFlag), bound to allowBlockPublicAccess:
+// aws.Client.Launch refuses a launch BPA blocks on every path, so every path
+// needs a way past it. internal/iamcoverage holds every command whose code
+// reaches the BPA read to registering it.
+const allowBlockPublicAccessFlag = "allow-block-public-access"
+
+// allowBlockPublicAccessUsage is the flag's help.
+const allowBlockPublicAccessUsage = "Launch even when VPC Block Public Access blocks the way the instance reaches S3 and EC2: " +
+	"its public IP's internet gateway (or, for spawn launch --no-public-ip, a NAT route or the egress proxy). " +
+	"Before anything is created spawn reads the region's BPA mode and exclusions and refuses such a launch, which would retire at boot; " +
+	"new Isengard and Merlon accounts are created with block-ingress. What BPA blocks is still printed. " +
+	"See " + aws.BlockPublicAccessDocURL
+
+// addAllowBlockPublicAccessFlag registers --allow-block-public-access on c.
+func addAllowBlockPublicAccessFlag(c *cobra.Command) {
+	c.Flags().BoolVar(&allowBlockPublicAccess, allowBlockPublicAccessFlag, false, allowBlockPublicAccessUsage)
+}
+
 // preflightBlockPublicAccessFor runs aws.Client.PreflightBlockPublicAccess. A
 // package-level seam so tests need no AWS.
-var preflightBlockPublicAccessFor = func(ctx context.Context, awsClient *aws.Client, config *aws.LaunchConfig, out io.Writer) (aws.BPACheck, error) {
-	return awsClient.PreflightBlockPublicAccess(ctx, config, out)
+var preflightBlockPublicAccessFor = func(ctx context.Context, awsClient *aws.Client, config *aws.LaunchConfig, internet []string, out io.Writer) (aws.BPACheck, error) {
+	return awsClient.PreflightBlockPublicAccess(ctx, config, internet, out)
 }
 
 // preflightBlockPublicAccess refuses a launch with a public IP that VPC Block
 // Public Access would block, unless --allow-block-public-access. A failed
-// read is warned about, not refused.
-func preflightBlockPublicAccess(ctx context.Context, awsClient *aws.Client, config *aws.LaunchConfig, out io.Writer) error {
+// read is warned about, not refused. internet are the launch's needs only a
+// NAT route meets beyond what the config names (noPublicIPInternetNeeds), for
+// a pinned subnet whose own route or endpoints may get it past BPA.
+func preflightBlockPublicAccess(ctx context.Context, awsClient *aws.Client, config *aws.LaunchConfig, internet []string, out io.Writer) error {
 	if config.NoPublicIP {
 		return nil
 	}
-	_, err := preflightBlockPublicAccessFor(ctx, awsClient, config, out)
+	_, err := preflightBlockPublicAccessFor(ctx, awsClient, config, internet, out)
 	return err
 }
 
@@ -49,11 +72,33 @@ func preflightSweepBlockPublicAccess(ctx context.Context, awsClient *aws.Client,
 		if indexes != nil {
 			idx = indexes[i]
 		}
-		if _, err := preflightBlockPublicAccessFor(ctx, awsClient, cfg, out); err != nil {
+		if _, err := preflightBlockPublicAccessFor(ctx, awsClient, cfg, nil, out); err != nil {
 			return fmt.Errorf("parameter set %d: %w", idx, err)
 		}
 	}
 	return nil
+}
+
+// scheduleBlockPublicAccessCheck is `spawn schedule create`'s
+// detachedBootstrap.publicAccessOf: each member checked now, with
+// --allow-block-public-access, and, where BPA is on, one warning that the
+// schedule's later runs are not checked again.
+func scheduleBlockPublicAccessCheck(ctx context.Context, client *aws.Client, out io.Writer) func(cfg *aws.LaunchConfig) error {
+	warned := false
+	return func(cfg *aws.LaunchConfig) error {
+		cfg.AllowBlockPublicAccess = cfg.AllowBlockPublicAccess || allowBlockPublicAccess
+		check, err := preflightBlockPublicAccessFor(ctx, client, cfg, nil, out)
+		if err != nil {
+			return err
+		}
+		if check.BPA.On() && !warned {
+			warned = true
+			fmt.Fprintf(out, "⚠️  VPC Block Public Access is %s in %s. spawn checked it for this schedule's members now; its runs "+
+				"come later and are not checked again, so if an exclusion is removed or BPA tightened before a run, that run's "+
+				"members retire at boot. More: %s\n", check.BPA.Mode, check.BPA.Region, aws.BlockPublicAccessDocURL)
+		}
+		return nil
+	}
 }
 
 // detachedBlockPublicAccessCheck is the production
@@ -62,6 +107,6 @@ func preflightSweepBlockPublicAccess(ctx context.Context, awsClient *aws.Client,
 // orchestrator launches it without the check.
 func detachedBlockPublicAccessCheck(ctx context.Context, client *aws.Client, out io.Writer) func(cfg *aws.LaunchConfig) error {
 	return func(cfg *aws.LaunchConfig) error {
-		return preflightBlockPublicAccess(ctx, client, cfg, out)
+		return preflightBlockPublicAccess(ctx, client, cfg, nil, out)
 	}
 }
