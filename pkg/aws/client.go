@@ -50,6 +50,12 @@ type Client struct {
 	// repeat check (Launch after the CLI's, each job array member) prints
 	// nothing it already printed (#1443).
 	privateNetReported sync.Map
+	// bpa caches BlockPublicAccess by region, and bpaChecks
+	// CheckLaunchBlockPublicAccess by region and placement, so the check the
+	// CLI ran before creating anything is not repeated by Launch, nor once per
+	// member of a job array (#1691).
+	bpa       sync.Map
+	bpaChecks sync.Map
 	// imageCLI caches, by region and AMI, whether a --no-public-ip launch's
 	// image needs the AWS CLI downloaded (imageAWSCLINeed, #1515), so the
 	// check Launch repeats reads the image once.
@@ -248,6 +254,13 @@ type LaunchConfig struct {
 	// subnet's VPC lacks an endpoint or NAT route it needs (#1433). The
 	// missing services are still listed. Without NoPublicIP it is refused.
 	AllowMissingEndpoints bool
+	// AllowBlockPublicAccess launches even when VPC Block Public Access
+	// blocks the way the instance reaches S3 and EC2 (#1691): its public IP's
+	// internet gateway, or a NoPublicIP launch's NAT route or egress proxy.
+	// What BPA blocks is still printed. Without it such a launch is refused
+	// before anything is created ([Client.PreflightBlockPublicAccess],
+	// [Client.PreflightNoPublicIP]).
+	AllowBlockPublicAccess bool
 	// BootstrapEgress is how a NoPublicIP launch reaches the few hosts outside
 	// AWS its bootstrap fetches from when the subnet has no NAT route (#1515):
 	// "" or [BootstrapEgressNone], not at all, so such a launch is refused; or
@@ -741,6 +754,14 @@ func (c *Client) prepareLaunch(ctx context.Context, launchConfig LaunchConfig) (
 	// that opted in without one would be told its needs are met when nothing
 	// in the VPC meets them.
 	if err := check.requireEgressProxy(launchConfig); err != nil {
+		return nil, err
+	}
+	// VPC Block Public Access (#1691): an instance with a public IP reaches
+	// S3 and EC2 through the internet gateway, which BPA can block, and would
+	// retire at boot. The CLI has checked already (a cache hit there); an SDK
+	// caller gets it here. A --no-public-ip launch was checked above, with its
+	// subnet's network.
+	if _, err := c.PreflightBlockPublicAccess(ctx, &launchConfig, os.Stderr); err != nil {
 		return nil, err
 	}
 

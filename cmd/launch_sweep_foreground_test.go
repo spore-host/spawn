@@ -383,6 +383,8 @@ var foregroundDispositions = map[string]foregroundDisposition{
 		prereq: func(c *aws.LaunchConfig) { c.NoPublicIP, c.SubnetID = true, "subnet-1" }},
 	"EgressProxyAddr": {userData: true, direct: whyDirect + " (a launch counting on the proxy is refused without it, #1515)",
 		prereq: func(c *aws.LaunchConfig) { c.NoPublicIP, c.SubnetID = true, "subnet-1" }},
+	"AllowBlockPublicAccess": {direct: whyDirect + " (its VPC Block Public Access check launches past what BPA blocks, #1691); " +
+		"the CLI checks each member first (preflightSweepBlockPublicAccess)"},
 	"AllowMissingEndpoints": {direct: whyDirect + " (--no-public-ip's subnet check launches past what is missing, #1433)", prereq: func(c *aws.LaunchConfig) {
 		c.NoPublicIP, c.SubnetID = true, "subnet-1"
 	}},

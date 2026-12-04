@@ -67,6 +67,15 @@ type fakeEC2 struct {
 	// imagesByID, when it has the requested ImageId.1, answers with that
 	// item instead (a spawn-built image and its base, #1515).
 	imagesByID map[string]string
+
+	// bpaMode is DescribeVpcBlockPublicAccessOptions' InternetGatewayBlockMode
+	// (#1691); "" answers off. bpaExclusionsXML is the exclusion item set
+	// DescribeVpcBlockPublicAccessExclusions answers with. bpaDenied refuses
+	// both, as an identity without the grant is.
+	bpaMode, bpaExclusionsXML string
+	bpaDenied                 bool
+	// defaultVPC answers DescribeVpcs with that default VPC.
+	defaultVPC string
 }
 
 type fakeSubnet struct {
@@ -212,6 +221,34 @@ func (f *fakeEC2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "DescribeVpcEndpoints":
 		// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, go.lang.security.injection.raw-html-format.raw-html-format -- test fixture: a fake EC2 Query API answering the SDK in XML, not HTML served to a browser
 		_, _ = w.Write([]byte(`<DescribeVpcEndpointsResponse ` + ns + `><requestId>r</requestId><vpcEndpointSet>` + f.vpcEndpointsXML + `</vpcEndpointSet></DescribeVpcEndpointsResponse>`))
+	case "DescribeVpcBlockPublicAccessOptions", "DescribeVpcBlockPublicAccessExclusions":
+		if f.bpaDenied {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<Response><Errors><Error><Code>UnauthorizedOperation</Code><Message>denied</Message></Error></Errors><RequestID>r</RequestID></Response>`))
+			return
+		}
+		if form.Get("Action") == "DescribeVpcBlockPublicAccessExclusions" {
+			// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, go.lang.security.injection.raw-html-format.raw-html-format -- test fixture: a fake EC2 Query API answering the SDK in XML, not HTML served to a browser
+			_, _ = w.Write([]byte(`<DescribeVpcBlockPublicAccessExclusionsResponse ` + ns + `><requestId>r</requestId><vpcBlockPublicAccessExclusionSet>` +
+				f.bpaExclusionsXML + `</vpcBlockPublicAccessExclusionSet></DescribeVpcBlockPublicAccessExclusionsResponse>`))
+			return
+		}
+		mode := f.bpaMode
+		if mode == "" {
+			mode = BPAModeOff
+		}
+		// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, go.lang.security.injection.raw-html-format.raw-html-format -- test fixture: a fake EC2 Query API answering the SDK in XML, not HTML served to a browser
+		_, _ = w.Write([]byte(`<DescribeVpcBlockPublicAccessOptionsResponse ` + ns + `><requestId>r</requestId><vpcBlockPublicAccessOptions>` +
+			`<awsRegion>us-west-2</awsRegion><internetGatewayBlockMode>` + mode + `</internetGatewayBlockMode><state>update-complete</state>` +
+			`<exclusionsAllowed>allowed</exclusionsAllowed><managedBy>account</managedBy></vpcBlockPublicAccessOptions></DescribeVpcBlockPublicAccessOptionsResponse>`))
+	case "DescribeVpcs":
+		var b bytes.Buffer
+		b.WriteString(`<DescribeVpcsResponse ` + ns + `><requestId>r</requestId><vpcSet>`)
+		if f.defaultVPC != "" {
+			fmt.Fprintf(&b, `<item><vpcId>%s</vpcId><isDefault>true</isDefault></item>`, f.defaultVPC)
+		}
+		b.WriteString(`</vpcSet></DescribeVpcsResponse>`)
+		_, _ = w.Write(b.Bytes()) // nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, go.lang.security.injection.raw-html-format.raw-html-format -- test fixture: a fake EC2 Query API answering the SDK in XML, not HTML served to a browser
 	case "TerminateInstances":
 		_, _ = w.Write([]byte(`<TerminateInstancesResponse ` + ns + `><requestId>r</requestId><instancesSet/></TerminateInstancesResponse>`))
 	case "DescribeAddresses":

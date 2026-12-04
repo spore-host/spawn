@@ -437,6 +437,10 @@ func runResume(cmd *cobra.Command, args []string) error {
 	if err := resolveSweepEFASubnets(ctx, awsClient, launchConfigs, pending, os.Stderr); err != nil {
 		return err
 	}
+	// VPC Block Public Access (#1691): each pending member with a public IP.
+	if err := preflightSweepBlockPublicAccess(ctx, awsClient, launchConfigs, pending, os.Stderr); err != nil {
+		return err
+	}
 
 	// Setup SSH key
 	if firstConfig.KeyName == "" {

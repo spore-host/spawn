@@ -95,6 +95,8 @@ var detachedDispositions = map[string]detachedDisposition{
 	"EgressProxyAddr": {refused: true, prereq: func(c *aws.LaunchConfig) { c.NoPublicIP, c.SubnetID = true, "subnet-1" }},
 	"AllowMissingEndpoints": {why: "read only by --no-public-ip's subnet check, which runs at --detach (detachedBootstrap.privateNetOf)",
 		prereq: func(c *aws.LaunchConfig) { c.NoPublicIP, c.SubnetID = true, "subnet-1" }},
+	"AllowBlockPublicAccess": {why: "read only by the VPC Block Public Access check, which runs at --detach " +
+		"(detachedBootstrap.publicAccessOf, and privateNetOf for --no-public-ip, #1691)"},
 	"EBSKMSKeyID":     {refused: true, settings: true},
 	"FSxLustreCreate": {refused: true},
 	"FSxLustreRecall": {refused: true},

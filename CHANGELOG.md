@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`spawn launch` refuses a launch that VPC Block Public Access would block,
+  before it creates anything, and `spawn doctor` reports it** (#1691). New
+  Isengard and Merlon accounts are created with BPA set to `block-ingress`.
+  Under it, a spore with a public IP can't reach S3 or EC2 through the
+  internet gateway: it retired at boot ("FATAL: no verified bootstrap body")
+  after you'd paid for the boot, while `spawn doctor` said "Ready to launch"
+  and `--dry-run` passed.
+  - Every launch path now reads the region's BPA mode and exclusions (job
+    arrays, MPI clusters, sweeps, `--dry-run` and the Go library's `Launch`,
+    with a detached sweep checked at `--detach`). It refuses a launch whose
+    subnet and VPC no exclusion opens. The message explains BPA and its mode,
+    names the VPC and subnet, and gives the account-side options: the exact
+    `aws ec2 create-vpc-block-public-access-exclusion` command (noting that it
+    weakens the control the account owner chose), a NAT gateway, or VPC
+    endpoints with `--no-public-ip`.
+  - With `--no-public-ip`, the subnet check counts what BPA blocks.
+    `block-bidirectional` blocks a NAT gateway unless its subnet is excluded,
+    and either mode blocks a NAT instance and the egress proxy. VPC endpoints
+    still count. `--no-public-ip --bootstrap-egress proxy` doesn't avoid BPA,
+    because the proxy also reaches the internet through the internet gateway.
+  - `spawn doctor` has a new "VPC Block Public Access" check for the default
+    VPC. While BPA blocks a default launch, the check warns with the same
+    remedies and doctor doesn't print "Ready to launch". The JSON output adds
+    `ready_to_launch` and, on the check, `blocks_default_launch`.
+  - A read that fails or is denied doesn't stop a launch: spawn warns and
+    launches. The reads need `ec2:DescribeVpcBlockPublicAccessOptions` and
+    `ec2:DescribeVpcBlockPublicAccessExclusions`, now listed in
+    `docs/reference/cli-iam-actions.md`.
+  - The new `--allow-block-public-access` flag launches anyway and prints
+    what BPA blocks.
+  - spawn only reads BPA. It never creates an exclusion or anything else.
+  - [docs/account-prerequisites.md](docs/account-prerequisites.md#vpc-block-public-access)
+    explains BPA, what each kind of launch needs under each mode, and what to
+    ask the account owner for.
+
 ## [0.170.0] - 2026-12-03
 
 ### Changed
