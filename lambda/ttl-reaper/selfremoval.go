@@ -29,7 +29,9 @@ import (
 // When: the account-idle sweep (accountidle.go) has, in one run, claimed,
 // re-checked and reported EVERY scope it judges (each scanned region and
 // global; a scope no creator has marked counts only when nothing in it is
-// active), and the artifact bucket holds nothing but ttl-reaper/ objects. To
+// active, but while any is unmarked the global scope is held, so the removal
+// is not planned: spawn#1684), and the artifact bucket holds nothing but
+// ttl-reaper/ objects. No plan held for an incomplete footprint counts. To
 // make "every scope in one run" reachable, a scope that comes due while
 // another is still inside its grace, with none active, is held until they all
 // are (holdForSelfRemoval): each report releases its lease and restarts that
@@ -160,13 +162,17 @@ func holdForSelfRemoval(js []scopeJudgment) (held bool, waiting []string) {
 }
 
 // selfRemovalBlocker says why the self-removal is not planned this run, given
-// the scopes reported: "" when every scope was reported, or has never been
-// marked and is idle.
-func selfRemovalBlocker(js []scopeJudgment, reported map[string]bool) string {
+// the scopes reported and those whose plan was held (spawn#1684): "" when
+// every scope was reported, or has never been marked and is idle. (An
+// unmarked region also holds the global scope, which the caller checks
+// first.)
+func selfRemovalBlocker(js []scopeJudgment, reported, held map[string]bool) string {
 	var why []string
 	for _, j := range js {
 		switch {
 		case reported[j.scope]:
+		case held[j.scope]:
+			why = append(why, j.scope+"'s plan is held")
 		case j.state == scopeUnmarked && len(j.reasons) == 0:
 		case j.state == scopeUnmarked:
 			why = append(why, j.scope+" is active")

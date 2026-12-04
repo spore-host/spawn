@@ -209,6 +209,8 @@ field FSxInfo.S3Bucket string
 field FSxInfo.S3ExportPath string
 field FSxInfo.S3ImportPath string
 field FSxInfo.StorageCapacity int32
+field FootprintGap.Region string
+field FootprintGap.Warning string
 field FootprintInput.Account string
 field FootprintInput.ControlPlane []ControlPlaneResource
 field FootprintInput.Global []ControlPlaneResource
@@ -545,6 +547,7 @@ func (*AccountRemovalPlan) Empty() bool
 func (*BoundaryMissingError) Error() string
 func (*BoundaryMissingError) Unwrap() error
 func (*Client) AccountFootprint(ctx context.Context, account string, regions []string, now time.Time) *footprint.Report
+func (*Client) AccountFootprintWithGaps(ctx context.Context, account string, regions []string, now time.Time) (*footprint.Report, []FootprintGap)
 func (*Client) AttachSnapshotToSelf(ctx context.Context, snapshotID string) (*MountSnapshotResult, error)
 func (*Client) BuildSnapshotFromReader(ctx context.Context, in BuildSnapshotInput, image io.Reader) (*BuildSnapshotResult, error)
 func (*Client) CheckAMIHealth(ctx context.Context, ami AMIInfo, region string) (*AMIHealthCheck, error)
@@ -861,6 +864,7 @@ type EnsureImportInfrastructureInput struct
 type FSxBrief struct
 type FSxConfig struct
 type FSxInfo struct
+type FootprintGap struct
 type FootprintInput struct
 type IAMRoleConfig struct
 type ImageProvenance struct

@@ -67,7 +67,6 @@ import (
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/spore-host/calque/pkg/calquefootprint"
-	"github.com/spore-host/libs/footprint"
 	"github.com/spore-host/libs/lifecycle"
 	spawnaws "github.com/spore-host/spawn/pkg/aws"
 	"github.com/spore-host/spawn/pkg/dns"
@@ -127,10 +126,11 @@ type account struct {
 	// The account-idle sweep (spawn#1654, accountidle.go): lease is the
 	// account's lifecycle tables, through this account's credentials (nil
 	// skips the sweep: lease unavailable); footprintFor plans spawn's
-	// teardown here with `spawn footprint`'s own scan and a deleter that
-	// cannot delete; calqueFor inventories calque's footprint.
+	// teardown here with `spawn footprint`'s own scan, the listings it could
+	// not complete (spawn#1684), and a deleter that cannot delete; calqueFor
+	// inventories calque's footprint.
 	lease        *lifecycle.Client
-	footprintFor func(ctx context.Context, regions []string, refs instancerole.References, now time.Time) (*footprint.Report, footprint.Deleter)
+	footprintFor func(ctx context.Context, regions []string, refs instancerole.References, now time.Time) idleFootprint
 	calqueFor    func(ctx context.Context, now time.Time) (*calquefootprint.Footprint, error)
 }
 
@@ -651,9 +651,10 @@ func newAccount(label, accountID string, cfg aws.Config) account {
 		configsFor: func(region string) launchConfigS3API { return s3.NewFromConfig(regionalCopy(cfg, region)) },
 		// #1654: the account-idle sweep's plan, re-checked by a deleter that
 		// cannot delete.
-		footprintFor: func(ctx context.Context, regions []string, refs instancerole.References, now time.Time) (*footprint.Report, footprint.Deleter) {
-			rep := spawnaws.NewClientFromConfig(cfg).AccountFootprint(ctx, accountID, regions, now)
-			return rep, teardown.NewReportOnly(cfg, teardown.Options{Account: accountID, Now: func() time.Time { return now }, RoleReferences: refs})
+		footprintFor: func(ctx context.Context, regions []string, refs instancerole.References, now time.Time) idleFootprint {
+			rep, gaps := spawnaws.NewClientFromConfig(cfg).AccountFootprintWithGaps(ctx, accountID, regions, now)
+			return idleFootprint{report: rep, gaps: gaps,
+				deleter: teardown.NewReportOnly(cfg, teardown.Options{Account: accountID, Now: func() time.Time { return now }, RoleReferences: refs})}
 		},
 		calqueFor: calqueFootprintFor(calquefootprint.Clients{
 			IAM: iam.NewFromConfig(cfg),
@@ -911,6 +912,14 @@ type Summary struct {
 	// AccountIdleHeld counts due scopes the self-hosted reaper held back
 	// until every scope is due (#1655).
 	AccountIdleHeld int `json:"account_idle_held"`
+	// The plans held, never run (#1684): HeldUnmarked counts global scopes
+	// held while a covered region's lease is unavailable (reap: not
+	// claimed), HeldIncomplete scopes held because a footprint listing that
+	// can keep a resource failed (reap: released unplanned). Report mode
+	// logs a held plan labelled held=true and counts it here, not in
+	// Reported, WouldDelete or Kept.
+	AccountIdleHeldUnmarked   int `json:"account_idle_held_unmarked"`
+	AccountIdleHeldIncomplete int `json:"account_idle_held_incomplete"`
 
 	// The self-hosted reaper's removal of itself (#1655), report mode:
 	// Planned counts plans logged, OneShots their jobs, Blocked the runs

@@ -443,10 +443,13 @@ Resources:
                 Resource: !Sub 'arn:aws:dynamodb:*:${AWS::AccountId}:table/spore-host-lifecycle'
               # The footprint scan's reads. These APIs either have no
               # resource-level ARN or are listed across every spore.host name
-              # prefix; all are Describe/List/Get.
+              # prefix; all are Describe/List/Get. Listing every stack
+              # (DescribeStacks with no StackName) is authorized as ListStacks
+              # too, and neither has a narrower resource for it (#1684).
               - Effect: Allow
                 Action:
                   - cloudformation:DescribeStacks
+                  - cloudformation:ListStacks
                   - dynamodb:ListTables
                   - dynamodb:ListTagsOfResource
                   - ec2:DescribeImages

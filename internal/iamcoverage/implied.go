@@ -31,6 +31,13 @@ type impliedRule struct {
 	// Service Authorization Reference gives the pass (ec2.amazonaws.com for
 	// RunInstances): the service a principal's PassRole grant must admit.
 	PassedTo string
+	// Unset turns the rule around: Actions are needed when Field is left
+	// unset (spawn#1684: cloudformation:DescribeStacks with no StackName
+	// lists every stack, which is authorized as cloudformation:ListStacks
+	// too). Whether a field is always set is not traced, so an Unset rule
+	// applies to every call of its operation: an over-approximation in the
+	// safe direction, as for the other rules.
+	Unset bool
 }
 
 // The Service Authorization Reference's "API operations defined by <service>"
@@ -54,6 +61,7 @@ const (
 	sarSTS          = "https://docs.aws.amazon.com/service-authorization/latest/reference/list_sts.html#list_sts-operation-"
 	sarScheduler    = "https://docs.aws.amazon.com/service-authorization/latest/reference/list_scheduler.html#list_scheduler-operation-"
 	sarSSM          = "https://docs.aws.amazon.com/service-authorization/latest/reference/list_ssm.html#list_ssm-operation-"
+	sarCFN          = "https://docs.aws.amazon.com/service-authorization/latest/reference/list_cloudformation.html#list_cloudformation-operation-"
 
 	// "If tags are specified in the resource-creating action, Amazon performs
 	// additional authorization on the ec2:CreateTags action".
@@ -237,6 +245,15 @@ var impliedRules = concatRules(
 		"https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html",
 		"PutObject", "CopyObject", "CreateMultipartUpload"),
 	[]impliedRule{
+		// spawn#1684. The SAR's DescribeStacks operation authorizes
+		// cloudformation:ListStacks as well; the API reference: "If you don't
+		// pass a parameter to StackName ... This requires ListStacks and
+		// DescribeStacks permissions." The footprint's stack listing passes
+		// none, and a member role holding only DescribeStacks was denied it in
+		// every region while the gate passed.
+		{Op: "cloudformation:DescribeStacks", Field: "StackName", Unset: true, Actions: []string{"cloudformation:ListStacks"},
+			Docs: []string{sarCFN + "DescribeStacks",
+				"https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_DescribeStacks.html"}},
 		// "You must have the s3:TagResource permission to create a general
 		// purpose bucket with tags". The SAR's CreateBucket entry does not
 		// list s3:TagResource; the API reference does, and is the source.
@@ -286,7 +303,7 @@ func applyImplied(op foundOp, input ssa.Value, call ssa.Instruction, cg *callgra
 	if len(rules) == 0 || op.err != "" {
 		return op
 	}
-	var fields []string
+	var fields, unset []string
 	for _, r := range rules {
 		path := strings.Split(r.Field, ".")
 		if op.input != nil && !hasFieldPath(op.input, path) {
@@ -295,10 +312,15 @@ func applyImplied(op foundOp, input ssa.Value, call ssa.Instruction, cg *callgra
 			op.actions = nil
 			return op
 		}
-		if input != nil && !fieldMaybeSet(input, path, call, cg) {
+		switch {
+		case r.Unset:
+			// Applies whatever the call sets: see impliedRule.Unset.
+			unset = append(unset, r.Field)
+		case input != nil && !fieldMaybeSet(input, path, call, cg):
 			continue
+		default:
+			fields = append(fields, r.Field)
 		}
-		fields = append(fields, r.Field)
 		for _, a := range r.Actions {
 			if !containsString(op.actions, a) {
 				op.actions = append(append([]string(nil), op.actions...), a)
@@ -307,6 +329,9 @@ func applyImplied(op foundOp, input ssa.Value, call ssa.Instruction, cg *callgra
 	}
 	if len(fields) > 0 {
 		op.display += " [" + strings.Join(fields, ",") + " set]"
+	}
+	if len(unset) > 0 {
+		op.display += " [" + strings.Join(unset, ",") + " unset]"
 	}
 	return op
 }

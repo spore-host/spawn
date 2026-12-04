@@ -13,6 +13,7 @@ import (
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	tm "github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
+	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -91,6 +92,27 @@ func implied(ctx context.Context, cfg aws.Config, c *ec2.Client, s3c *s3.Client)
 	txPut(ctx, ddb)
 	txFromHelper(ctx, ddb)
 	txFromParam(ctx, ddb, []ddbtypes.TransactWriteItem{{Delete: &ddbtypes.Delete{TableName: aws.String("t")}}})
+	cfn := cloudformation.NewFromConfig(cfg)
+	stacksListed(ctx, cfn)
+	stackNamed(ctx, cfn)
+}
+
+// stacksListed is the footprint's stack listing (spawn#1684): DescribeStacks
+// with no StackName, through its paginator, which also needs ListStacks.
+func stacksListed(ctx context.Context, c *cloudformation.Client) {
+	p := cloudformation.NewDescribeStacksPaginator(c, &cloudformation.DescribeStacksInput{})
+	for p.HasMorePages() {
+		if _, err := p.NextPage(ctx); err != nil {
+			return
+		}
+	}
+}
+
+// stackNamed names its stack, which AWS authorizes as DescribeStacks alone;
+// the discovery does not trace whether a field is always set, so it counts
+// ListStacks here too (impliedRule.Unset).
+func stackNamed(ctx context.Context, c *cloudformation.Client) {
+	_, _ = c.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String("s")})
 }
 
 // txCheckAndUpdate is spawn doctor's probe's shape: both items are built at

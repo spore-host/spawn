@@ -474,7 +474,8 @@ const (
 // Lease.Finish, the one call that deletes the lease item.
 //
 // The reads are Resource '*' where the footprint scan spans every spore.host
-// name prefix (IAM metadata and tags, CloudFormation, Lambda, Logs,
+// name prefix (IAM metadata and tags, CloudFormation, whose listing of every
+// stack is authorized as both DescribeStacks and ListStacks, Lambda, Logs,
 // EventBridge, Scheduler, SNS, DynamoDB table listing and tags, the tagging
 // API, the EC2 images, snapshots, volumes and network interfaces) or the API
 // has no resource ARN (ListBuckets, which returns names only). Two reads are
@@ -503,7 +504,12 @@ func AccountIdleStatements() []Statement {
 		{
 			Effect: "Allow",
 			Action: []string{
+				// The footprint lists every stack (DescribeStacks with no
+				// StackName), which CloudFormation authorizes as ListStacks
+				// too; neither has a narrower resource for that call
+				// (spawn#1684).
 				"cloudformation:DescribeStacks",
+				"cloudformation:ListStacks",
 				"dynamodb:ListTables",
 				"dynamodb:ListTagsOfResource",
 				"ec2:DescribeImages",

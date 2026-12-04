@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The TTL reaper's account-idle sweep holds a plan instead of making one
+  it cannot trust** (#1684, part of #1657's prerequisites). Two cases:
+  - **A region the reaper covers that no spawn creator has marked** (its
+    lease is unavailable, or cannot be read) now holds the account's global
+    (IAM) scope: a launch there marks nothing, so nothing would stop a
+    teardown of the IAM it uses. Today that is every spawn-ts launch. The
+    hold lifts by itself once a creator has marked every covered region.
+    Regional scopes are judged as before.
+  - **A footprint listing that failed where it can keep a resource from
+    deletion** (CloudFormation stacks, the tagged scans, IAM roles, instance
+    profiles and attached policies, instance dependencies, network
+    interfaces, or instance use) now holds the plan of its region and the
+    global one. Before, such a failure was only a warning and the plan went
+    ahead with a blind spot. Failures that cannot keep anything (Lambda, log
+    groups, EventBridge, Scheduler, DynamoDB, SNS, buckets, managed policies,
+    calque's resources, names and tags) stay warnings.
+
+  In report mode a held plan is still logged in full, after a line giving
+  the reason, with `held=true` on every line, e.g.
+  `account-idle REPORT account=<id> region=global held=true reason="lease unavailable in 11 of 11 covered regions (no spawn creator has marked ...)..."`.
+  With `REAPER_ACCOUNT_IDLE=reap`, a held global scope is not claimed, and a
+  plan held for an incomplete footprint is released with nothing planned.
+  New summary counters `account_idle_held_unmarked` and
+  `account_idle_held_incomplete` count held plans, which are no longer
+  counted as reported or would-delete. While a covered region is unmarked,
+  the self-hosted reaper no longer plans its own removal either.
+
+### Fixed
+
+- **The reaper's member role can list CloudFormation stacks** (#1684).
+  Listing every stack (`DescribeStacks` with no stack name) also needs
+  `cloudformation:ListStacks`, which `ttl-reaper-cross-account-role.yaml`,
+  the SAM template's scan-self branch and the `spawn reaper deploy` role did
+  not grant, so the footprint missed every stack in every region. Redeploy
+  the member stack to pick up the grant. `spawn footprint` also needs it,
+  and its warning now names both actions. A footprint tag read that fails
+  part-way now leaves the resource untagged (never deleted) rather than
+  tagged from the pages read before the failure.
+
 ## [0.169.0] - 2026-11-30
 
 ### Added

@@ -49,6 +49,32 @@ type FootprintInput struct {
 	// Notes are the scans' own gaps; they become the report's warnings.
 	Notes []string
 	Now   time.Time
+	// gaps are the Notes that are FootprintGaps (GatherFootprint's).
+	gaps []FootprintGap
+}
+
+// FootprintGap is a listing the footprint could not complete whose rows can
+// keep a resource from being deleted (spawn#1684): a resource that is kept and
+// so keeps what it depends on (footprint.Execute skips those), the dependency
+// links themselves, the owner of what it made (a CloudFormation stack), or the
+// evidence that something is in use. An in-use row is no protection on its
+// own: footprint.Deletable lets an active resource through, because the idle
+// backstop plans only once nothing is active. A plan built without the listing
+// has a blind spot, so the account-idle sweep holds the scope instead of
+// planning it.
+//
+// Every gap is also one of the report's Warnings. A warning that is not a gap
+// leaves out only rows that keep nothing (a kind the plan never deletes and
+// nothing depends on, or one that is only ever depended on), or was taken in
+// the direction that keeps the resource: untagged, so legacy-name, which is
+// never deleted; an id for a name, which matches no pattern.
+type FootprintGap struct {
+	// Region is the region whose listing failed, or "global"
+	// (footprintspawn.RegionGlobal) for an account-wide one. A gap holds its
+	// own region's plan and the global one.
+	Region string
+	// Warning is the failure, as it appears in the report's Warnings.
+	Warning string
 }
 
 // FootprintReport turns in into the libs/footprint report, adding what the
@@ -59,14 +85,22 @@ type FootprintInput struct {
 // Read-only and tolerant like the rest of the footprint: a call that fails
 // becomes a warning, and the facts it would have given are taken in the safe
 // direction (a resource whose use could not be checked is active, a bucket
-// whose emptiness could not be checked holds user data).
+// whose emptiness could not be checked holds user data, one whose tags could
+// not be read is untagged). The warnings that leave the plan a blind spot are
+// FootprintGaps; footprintReport returns them.
 func (c *Client) FootprintReport(ctx context.Context, in FootprintInput) *footprint.Report {
+	rep, _ := c.footprintReport(ctx, in)
+	return rep
+}
+
+func (c *Client) footprintReport(ctx context.Context, in FootprintInput) (*footprint.Report, []FootprintGap) {
 	now := in.Now
 	if now.IsZero() {
 		now = time.Now()
 	}
 	b := &fpBuilder{c: c, account: in.Account, byARN: map[string]int{}, facts: map[string]*fs.Facts{}}
 	b.warn(in.Notes...)
+	b.gaps = append(b.gaps, in.gaps...)
 
 	for _, r := range in.Tagged {
 		b.addManaged(r)
@@ -112,19 +146,29 @@ func (c *Client) FootprintReport(ctx context.Context, in FootprintInput) *footpr
 	})
 	rep.Resources = b.res
 	rep.Warnings = b.warnings
-	return rep
+	return rep, b.gaps
 }
 
 // GatherFootprint runs the scans FootprintReport builds on, for regions: the
 // spawn:managed tag scan and the control plane in each region, and the
 // account-wide IAM and S3 rows. A scan that fails becomes a note, as in
 // `spawn footprint`, which calls this.
+//
+// Which notes are FootprintGaps (spawn#1684): the tagged scan (instances,
+// which keep their security groups and profile, and the volumes, placement
+// groups and Elastic IPs spawn deletes) and the IAM role and instance profile
+// listings (a kept role keeps its policies, a kept profile its roles). The
+// control plane's notes (Lambda, log groups, EventBridge, Scheduler, DynamoDB)
+// and the bucket listing are not: those kinds are never deleted by a plan or
+// depend on nothing, and nothing in a plan depends on them.
 func (c *Client) GatherFootprint(ctx context.Context, regions []string) FootprintInput {
 	in := FootprintInput{Regions: regions}
 	for _, r := range regions {
 		tagged, _, err := c.DiscoverManagedResources(ctx, DiscoverOptions{Region: r})
 		if err != nil {
-			in.Notes = append(in.Notes, fmt.Sprintf("%s: tagged scan: %v", r, err))
+			w := fmt.Sprintf("%s: tagged scan: %v", r, err)
+			in.Notes = append(in.Notes, w)
+			in.gaps = append(in.gaps, FootprintGap{Region: r, Warning: w})
 		} else {
 			in.Tagged = append(in.Tagged, tagged...)
 		}
@@ -134,9 +178,10 @@ func (c *Client) GatherFootprint(ctx context.Context, regions []string) Footprin
 			in.Notes = append(in.Notes, fmt.Sprintf("%s: %s", r, n))
 		}
 	}
-	g, gnotes := c.ScanGlobalFootprint(ctx)
+	g, gnotes, gaps := c.scanGlobalFootprint(ctx)
 	in.Global = g
 	in.Notes = append(in.Notes, gnotes...)
+	in.gaps = append(in.gaps, gaps...)
 	return in
 }
 
@@ -145,9 +190,18 @@ func (c *Client) GatherFootprint(ctx context.Context, regions []string) Footprin
 // account-idle sweep (spawn#1654) plans with it, so the plan it reports is the
 // one a human would hand `spawn teardown --plan`.
 func (c *Client) AccountFootprint(ctx context.Context, account string, regions []string, now time.Time) *footprint.Report {
+	rep, _ := c.AccountFootprintWithGaps(ctx, account, regions, now)
+	return rep
+}
+
+// AccountFootprintWithGaps is AccountFootprint and the listings it could not
+// complete that leave the plan a blind spot (FootprintGap). The account-idle
+// sweep holds a scope any of them covers rather than planning it
+// (spawn#1684).
+func (c *Client) AccountFootprintWithGaps(ctx context.Context, account string, regions []string, now time.Time) (*footprint.Report, []FootprintGap) {
 	in := c.GatherFootprint(ctx, regions)
 	in.Account, in.Now = account, now
-	return c.FootprintReport(ctx, in)
+	return c.footprintReport(ctx, in)
 }
 
 type fpBuilder struct {
@@ -157,12 +211,22 @@ type fpBuilder struct {
 	byARN    map[string]int
 	facts    map[string]*fs.Facts
 	warnings []string
+	gaps     []FootprintGap
 	// What the IAM and bucket passes need beyond the resource itself.
 	profileRoles map[string][]string // profile ARN -> role ARNs
 	bucketRegion map[string]string
 }
 
+// warn records a failure that leaves no blind spot in a plan: see
+// FootprintGap for which those are.
 func (b *fpBuilder) warn(ws ...string) { b.warnings = append(b.warnings, ws...) }
+
+// gap records a failed listing whose rows can keep a resource from deletion
+// (FootprintGap): a warning, and a gap in region's plan and the global one.
+func (b *fpBuilder) gap(region, w string) {
+	b.warn(w)
+	b.gaps = append(b.gaps, FootprintGap{Region: region, Warning: w})
+}
 
 // add records r unless its ARN is already in, in which case only the tags
 // the first sighting lacked are taken. It returns the resource's Facts.
@@ -296,7 +360,10 @@ func (b *fpBuilder) scanSporeTagged(ctx context.Context, region string) {
 	for p.HasMorePages() {
 		page, err := p.NextPage(ctx)
 		if err != nil {
-			b.warn(fmt.Sprintf("%s: %s tag scan: %v", region, libtags.ManagedBy, err))
+			// A gap: another tool's instances keep the security groups
+			// and profile they use, and this is how spawn's resources that
+			// carry only the new tag are found.
+			b.gap(region, fmt.Sprintf("%s: %s tag scan: %v", region, libtags.ManagedBy, err))
 			return
 		}
 		for _, m := range page.ResourceTagMappingList {
@@ -372,6 +439,8 @@ func (b *fpBuilder) scanPolicies(ctx context.Context) {
 	for p.HasMorePages() {
 		page, err := p.NextPage(ctx)
 		if err != nil {
+			// Not a gap: a managed policy depends on nothing, so one left
+			// out keeps nothing; it is only not planned itself.
 			b.warn(fmt.Sprintf("iam policies under %s: %v (listing them needs iam:ListPolicies)", instancerole.SporedPolicyPath, err))
 			return
 		}
@@ -379,6 +448,10 @@ func (b *fpBuilder) scanPolicies(ctx context.Context) {
 			arn := aws.ToString(pol.Arn)
 			tags, err := listPolicyTags(ctx, ic, arn)
 			if err != nil {
+				// Untagged, not the pages read before the failure: one
+				// could carry managed-by=spawn and a later one the
+				// permanent tag. Untagged is legacy-name, never deleted.
+				tags = map[string]string{}
 				b.warn(fmt.Sprintf("iam policy %s: tags: %v (reading them needs iam:ListPolicyTags)", arn, err))
 			}
 			f := b.add(footprint.Resource{ARN: arn, Type: fs.TypeManagedPolicy, Region: fs.RegionGlobal,
@@ -414,12 +487,22 @@ var failedStackStatus = map[string]bool{
 // scanStacks adds the CloudFormation stacks named like spore.host's (the
 // bot, the cross-account reaper role, the member events, the scheduler
 // role, calque's and lagotto's).
+//
+// DescribeStacks with no StackName lists every stack, and CloudFormation
+// authorizes that as cloudformation:ListStacks as well as DescribeStacks
+// (the Service Authorization Reference's DescribeStacks operation); a
+// principal holding only DescribeStacks is denied the whole call
+// (spawn#1684). ListStacks has no resource-level ARN, and an unnamed
+// DescribeStacks is not authorized against a stack ARN, so both are
+// Resource '*'.
 func (b *fpBuilder) scanStacks(ctx context.Context, region string) {
 	p := cloudformation.NewDescribeStacksPaginator(cloudformation.NewFromConfig(b.c.regionalConfig(region)), &cloudformation.DescribeStacksInput{})
 	for p.HasMorePages() {
 		page, err := p.NextPage(ctx)
 		if err != nil {
-			b.warn(fmt.Sprintf("%s: cloudformation stacks: %v (listing them needs cloudformation:DescribeStacks)", region, err))
+			// A gap: a stack owns what it made, and one mid-operation is a
+			// deploy under way.
+			b.gap(region, fmt.Sprintf("%s: cloudformation stacks: %v (listing them needs cloudformation:DescribeStacks and cloudformation:ListStacks)", region, err))
 			return
 		}
 		for _, st := range page.Stacks {
@@ -455,6 +538,8 @@ func (b *fpBuilder) scanTopics(ctx context.Context, region string) {
 	for p.HasMorePages() {
 		page, err := p.NextPage(ctx)
 		if err != nil {
+			// Not a gap, nor a topic's tags below: a plan never deletes a
+			// topic, and nothing in one depends on a topic.
 			b.warn(fmt.Sprintf("%s: sns topics: %v (listing them needs sns:ListTopics)", region, err))
 			return
 		}
@@ -495,6 +580,9 @@ func (b *fpBuilder) scanCalque(ctx context.Context, region string) {
 	for qp.HasMorePages() {
 		page, err := qp.NextPage(ctx)
 		if err != nil {
+			// Not a gap, nor the group and AMIs below: calque's resources
+			// are foreign, never deleted, and none of them depends on
+			// anything a plan deletes.
 			b.warn(fmt.Sprintf("%s: calque queues: %v (listing them needs sqs:ListQueues)", region, err))
 			break
 		}
@@ -589,6 +677,8 @@ func (b *fpBuilder) enrichEC2(ctx context.Context, regions []string) {
 				Filters: []ec2types.Filter{{Name: aws.String("group-id"), Values: chunk}},
 			})
 			if err != nil {
+				// Not a gap: a group left named by its id matches no
+				// spawn-* pattern, so it is kept.
 				b.warn(fmt.Sprintf("%s: security group names: %v", region, err))
 				break
 			}
@@ -625,7 +715,9 @@ func (b *fpBuilder) enrichEC2(ctx context.Context, regions []string) {
 				}
 			}
 			if err != nil {
-				b.warn(fmt.Sprintf("%s: network interfaces: %v (reading them needs ec2:DescribeNetworkInterfaces)", region, err))
+				// A gap: the groups are classed active, which
+				// footprint.Deletable does not keep.
+				b.gap(region, fmt.Sprintf("%s: network interfaces: %v (reading them needs ec2:DescribeNetworkInterfaces)", region, err))
 			}
 		}
 
@@ -645,6 +737,8 @@ func (b *fpBuilder) enrichEC2(ctx context.Context, regions []string) {
 				Filters: []ec2types.Filter{{Name: aws.String("key-pair-id"), Values: kpIDs}},
 			})
 			if err != nil {
+				// Not a gap: names only. Whether a key is the user's comes
+				// from its tags, read above.
 				b.warn(fmt.Sprintf("%s: key pair names: %v", region, err))
 			} else {
 				for _, k := range out.KeyPairs {
@@ -677,7 +771,9 @@ func (b *fpBuilder) enrichEC2(ctx context.Context, regions []string) {
 			for p.HasMorePages() {
 				page, err := p.NextPage(ctx)
 				if err != nil {
-					b.warn(fmt.Sprintf("%s: instance dependencies: %v", region, err))
+					// A gap: without these links a kept instance no longer
+					// keeps its security groups and profile.
+					b.gap(region, fmt.Sprintf("%s: instance dependencies: %v", region, err))
 					break
 				}
 				for _, rv := range page.Reservations {
@@ -759,6 +855,10 @@ func (b *fpBuilder) enrichIAM(ctx context.Context) {
 			for p.HasMorePages() {
 				page, err := p.NextPage(ctx)
 				if err != nil {
+					// Not a gap: the role is left untagged (not with the
+					// pages read before the failure), so legacy-name,
+					// never deleted; and a kept role keeps its policies.
+					tags = map[string]string{}
 					b.warn(fmt.Sprintf("iam role %s: tags: %v (reading them needs iam:ListRoleTags)", r.Name, err))
 					break
 				}
@@ -772,7 +872,9 @@ func (b *fpBuilder) enrichIAM(ctx context.Context) {
 		for p.HasMorePages() {
 			page, err := p.NextPage(ctx)
 			if err != nil {
-				b.warn(fmt.Sprintf("iam role %s: attached policies: %v", r.Name, err))
+				// A gap: without these links a kept role no longer keeps
+				// the policies attached to it.
+				b.gap(fs.RegionGlobal, fmt.Sprintf("iam role %s: attached policies: %v", r.Name, err))
 				break
 			}
 			for _, ap := range page.AttachedPolicies {
@@ -788,6 +890,8 @@ func (b *fpBuilder) enrichIAM(ctx context.Context) {
 			for p.HasMorePages() {
 				page, err := p.NextPage(ctx)
 				if err != nil {
+					// Not a gap: left untagged, as a role's tags above.
+					tags = map[string]string{}
 					b.warn(fmt.Sprintf("iam instance profile %s: tags: %v (reading them needs iam:ListInstanceProfileTags)", r.Name, err))
 					break
 				}
@@ -835,6 +939,7 @@ func (b *fpBuilder) enrichBuckets(ctx context.Context) {
 					r.Tags[aws.ToString(t.Key)] = aws.ToString(t.Value)
 				}
 			} else if !strings.Contains(err.Error(), "NoSuchTagSet") {
+				// Not a gap: left untagged, so legacy-name, never deleted.
 				b.warn(fmt.Sprintf("s3 bucket %s: tags: %v", r.Name, err))
 			}
 		}
@@ -919,6 +1024,7 @@ func (b *fpBuilder) enrichControlPlaneTags(ctx context.Context) {
 			continue
 		}
 		if err != nil {
+			// Not a gap: untagged, and these kinds have no pattern.
 			b.warn(fmt.Sprintf("%s %s: tags: %v", r.Type, r.Name, err))
 		}
 		if tags == nil {
@@ -958,8 +1064,19 @@ func (b *fpBuilder) markInUse(ctx context.Context, scanned []string) {
 		u, err = poolqueue.WorkersInUse(ctx, ec2s)
 	}
 	if err != nil {
+		// A gap: the profiles, roles and pool queues are classed active,
+		// which footprint.Deletable does not keep. In the global plan, and
+		// the plan of each region holding one of the queues.
 		why := "the instances that may use it could not all be read: " + err.Error()
-		b.warn("instances in every enabled region: " + err.Error())
+		w := "instances in every enabled region: " + err.Error()
+		b.gap(fs.RegionGlobal, w)
+		gapped := map[string]bool{}
+		for _, i := range queues {
+			if r := b.res[i].Region; !gapped[r] {
+				gapped[r] = true
+				b.gaps = append(b.gaps, FootprintGap{Region: r, Warning: w})
+			}
+		}
 		for _, i := range append(append(profiles, roles...), queues...) {
 			if f := b.facts[b.res[i].ARN]; f.InUse == "" {
 				f.InUse = why
