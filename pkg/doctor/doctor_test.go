@@ -21,6 +21,8 @@ type mockProber struct {
 	vpcErr          error
 	bpaDetail       string
 	bpaErr          error
+	boundaryErr     error
+	lifecycleErr    error
 	ssmErr          error
 	reaperErr       error
 	sweepRoleErr    error
@@ -47,6 +49,12 @@ func (m mockProber) SporedRolePresent(context.Context) (string, error) {
 }
 func (m mockProber) VPCAndSubnet(context.Context) (string, error) {
 	return "vpc-abc / 3 subnets", m.vpcErr
+}
+func (m mockProber) PermissionsBoundary(context.Context) (string, error) {
+	return "arn:aws:iam::1:policy/spore-host/spawn-instance-boundary (schema v1, current)", m.boundaryErr
+}
+func (m mockProber) UserLifecyclePolicy(context.Context) (string, error) {
+	return "arn:aws:iam::1:policy/spore-host/spawn-user-lifecycle, attached to role r", m.lifecycleErr
 }
 func (m mockProber) BlockPublicAccess(context.Context) (string, error) {
 	if m.bpaDetail == "" && m.bpaErr == nil {

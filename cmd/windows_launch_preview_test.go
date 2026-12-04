@@ -22,6 +22,7 @@ import (
 // The refusal must come from ensureAMIAndPreflight — the path both a real launch
 // and --dry-run take — not merely exist as a function.
 func TestWindowsWithoutAnAMIIsRefusedBeforeLaunch(t *testing.T) {
+	withSetUpAccount(t) // the dry run's account readiness (#1699)
 	env := testutil.SubstrateServer(t)
 	seedAL2023AMIParams(t, env)
 	client := spawnaws.NewClientFromConfig(env.AWSConfig)
@@ -88,6 +89,7 @@ func runWindowsAwareDryRun(t *testing.T, targetOS, format string) string {
 }
 
 func TestWindowsDryRunSaysTheRateExcludesTheLicence(t *testing.T) {
+	withSetUpAccount(t) // the dry run's account readiness (#1699)
 	out := runWindowsAwareDryRun(t, "windows", "")
 	if !strings.Contains(out, "Rate:") {
 		t.Fatalf("the preview printed no rate, so this test proves nothing:\n%s", out)
@@ -103,6 +105,7 @@ func TestWindowsDryRunSaysTheRateExcludesTheLicence(t *testing.T) {
 }
 
 func TestWindowsDryRunJSONMarksTheRateALowerBound(t *testing.T) {
+	withSetUpAccount(t) // the dry run's account readiness (#1699)
 	var p launchPlan
 	if err := json.Unmarshal([]byte(runWindowsAwareDryRun(t, "windows", "json")), &p); err != nil {
 		t.Fatal(err)
@@ -194,6 +197,7 @@ func TestEstimateTargetOSHonoursOSFlag(t *testing.T) {
 // refuses it, but only after IAM, security group, key and FSx exist, so the CLI
 // must refuse it in preflight — and the preview must report the same refusal.
 func TestWindowsCostLimitIsRefusedInPreflight(t *testing.T) {
+	withSetUpAccount(t) // the dry run's account readiness (#1699)
 	env := testutil.SubstrateServer(t)
 	seedAL2023AMIParams(t, env)
 	client := spawnaws.NewClientFromConfig(env.AWSConfig)

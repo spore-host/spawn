@@ -69,6 +69,83 @@ type Check struct {
 	// get past (VPC Block Public Access, #1691): not a Fail, since a launch
 	// that avoids it can work, but the report must not say it is ready.
 	BlocksDefaultLaunch bool `json:"blocks_default_launch,omitempty"`
+	// SetupAccount marks a finding about what `spawn setup-account`
+	// provisions (#1699): the permissions boundary, the user lifecycle
+	// policy. Only an administrator can fix it.
+	SetupAccount bool `json:"setup_account,omitempty"`
+	// Blocker is what the verdict says about this check when it keeps the
+	// report from being ready (a Fail, or BlocksDefaultLaunch): a phrase,
+	// not the fix. Empty: the fix's first clause.
+	Blocker string `json:"-"`
+}
+
+// Blocker is a check that keeps the report from being ready to launch, as
+// the verdict and the JSON's blockers[] name it (#1699).
+type Blocker struct {
+	Check        string `json:"check"`
+	Reason       string `json:"reason"`
+	SetupAccount bool   `json:"setup_account,omitempty"`
+}
+
+// Blockers are the checks that keep the report from being ready, in report
+// order: every Fail, and every Warn that blocks a default launch.
+func (r *Report) Blockers() []Blocker {
+	var out []Blocker
+	for _, c := range r.Checks {
+		if c.Status != Fail && !c.BlocksDefaultLaunch {
+			continue
+		}
+		reason := c.Blocker
+		if reason == "" {
+			reason = firstClause(c.Fix)
+		}
+		if reason == "" {
+			reason = c.Name + " failed"
+		}
+		out = append(out, Blocker{Check: c.Name, Reason: reason, SetupAccount: c.SetupAccount})
+	}
+	return out
+}
+
+// The verdicts (#1699).
+const (
+	VerdictReady        = "Ready to launch"
+	VerdictSetupMissing = "Account setup missing: run 'spawn setup-account' (administrator)"
+)
+
+// Verdict is the report's one summary line: ready, the account's setup
+// missing (when every blocker is what `spawn setup-account` provisions), or
+// not ready with the first blocker and its check.
+func (r *Report) Verdict() string {
+	b := r.Blockers()
+	if len(b) == 0 {
+		return VerdictReady
+	}
+	setup := true
+	for _, x := range b {
+		setup = setup && x.SetupAccount
+	}
+	if setup {
+		return VerdictSetupMissing
+	}
+	return fmt.Sprintf("Not ready: %s (%s)", b[0].Reason, b[0].Check)
+}
+
+// firstClause is s up to its first ": " or sentence end, for a verdict.
+func firstClause(s string) string {
+	s = strings.TrimSpace(oneLineText(s))
+	cut := len(s)
+	for _, sep := range []string{": ", ". ", "; "} {
+		if i := strings.Index(s, sep); i >= 0 && i < cut {
+			cut = i
+		}
+	}
+	return strings.TrimSuffix(s[:cut], ".")
+}
+
+// oneLineText folds s onto one line.
+func oneLineText(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 // Report is the full set of checks plus a derived summary.
@@ -140,6 +217,16 @@ type Prober interface {
 	EC2LaunchPermission(ctx context.Context) error // DryRun RunInstances
 	IAMInstanceProfileAccess(ctx context.Context) error
 	SporedRolePresent(ctx context.Context) (detail string, err error)
+	// PermissionsBoundary reports the account's spawn-instance boundary
+	// (#1699): present and current. An error wrapping ErrBoundaryMissing
+	// blocks a default launch; one wrapping ErrSetupMissing (out of date) is
+	// account setup; any other is a read that failed.
+	PermissionsBoundary(ctx context.Context) (detail string, err error)
+	// UserLifecyclePolicy reports the account's user lifecycle policy
+	// (#1699): present, and attached to the caller where it can tell. An
+	// error wrapping ErrSetupMissing is account setup; it never blocks a
+	// launch (a refused lease mark is silent, #1676).
+	UserLifecyclePolicy(ctx context.Context) (detail string, err error)
 	VPCAndSubnet(ctx context.Context) (detail string, err error)
 	// BlockPublicAccess reports whether the region's VPC Block Public Access
 	// lets a default launch (a public IP in the default VPC) reach S3 and EC2
@@ -177,6 +264,16 @@ type Prober interface {
 // ErrMustRemove is wrapped by a probe that found something spawn must never
 // have created where it is: a Fail, not a Warn.
 var ErrMustRemove = errors.New("must be removed")
+
+// ErrSetupMissing is wrapped by a probe that found something `spawn
+// setup-account` provisions missing or out of date (#1699).
+var ErrSetupMissing = errors.New("account setup missing")
+
+// ErrBoundaryMissing is wrapped by a PermissionsBoundary probe when the
+// boundary does not exist: a launch that creates or updates a role is then
+// refused, unless the caller may create IAM policies. It blocks a default
+// launch, and is account setup.
+var ErrBoundaryMissing = fmt.Errorf("the spawn permissions boundary is missing (%w)", ErrSetupMissing)
 
 // ErrBlocksDefaultLaunch is wrapped by a probe that found something a
 // default launch cannot get past, though a launch that avoids it can work:
@@ -229,7 +326,8 @@ func Run(ctx context.Context, p Prober) *Report {
 		// missing here fails the test (Nitro fleet was, #1161).
 		for _, name := range []string{
 			"account", "region", "EC2 describe permission", "EC2 launch permission",
-			"IAM instance-profile permission", "spored role", "VPC & subnet", "VPC Block Public Access",
+			"IAM instance-profile permission", "spored role", "permissions boundary", "user lifecycle policy",
+			"VPC & subnet", "VPC Block Public Access",
 			"Session Manager", "sweep cross-account role", "TTL reaper backstop", "idle teardown", "Route 53 (DNS)", "Nitro fleet",
 		} {
 			add(name, Skip, "", "requires valid credentials")
@@ -275,6 +373,27 @@ func Run(ctx context.Context, p Prober) *Report {
 		add("spored role", Pass, detail, "")
 	}
 
+	// What `spawn setup-account` provisions (#1699). The boundary caps every
+	// role spawn creates: without it a launch that creates or updates one is
+	// refused (unless the caller may create IAM policies), so a missing
+	// boundary blocks a default launch. The user lifecycle policy only lets a
+	// launch mark the lease, which no launch depends on.
+	if detail, err := p.PermissionsBoundary(ctx); err != nil {
+		c := Check{Name: "permissions boundary", Status: Warn, Detail: detail, Fix: errText(err), SetupAccount: errors.Is(err, ErrSetupMissing)}
+		if errors.Is(err, ErrBoundaryMissing) {
+			c.BlocksDefaultLaunch, c.Blocker = true, "the spawn permissions boundary is missing"
+		}
+		r.Checks = append(r.Checks, c)
+	} else {
+		add("permissions boundary", Pass, detail, "")
+	}
+	if detail, err := p.UserLifecyclePolicy(ctx); err != nil {
+		r.Checks = append(r.Checks, Check{Name: "user lifecycle policy", Status: Warn, Detail: detail, Fix: errText(err),
+			SetupAccount: errors.Is(err, ErrSetupMissing)})
+	} else {
+		add("user lifecycle policy", Pass, detail, "")
+	}
+
 	// No default VPC is a Warn, not a Fail, when the region has subnets (#1161):
 	// launches that pass --subnet-id work, and doctor cannot know whether every
 	// launch will. With no subnet anywhere in the region nothing can launch, so
@@ -301,7 +420,11 @@ func Run(ctx context.Context, p Prober) *Report {
 			// for errors.Is.
 			fix = strings.TrimPrefix(fix, ErrBlocksDefaultLaunch.Error()+": ")
 		}
-		r.Checks = append(r.Checks, Check{Name: "VPC Block Public Access", Status: Warn, Detail: detail, Fix: fix, BlocksDefaultLaunch: blocks})
+		c := Check{Name: "VPC Block Public Access", Status: Warn, Detail: detail, Fix: fix, BlocksDefaultLaunch: blocks}
+		if blocks {
+			c.Blocker = "VPC Block Public Access (" + detail + ") blocks a launch with a public IP in the default VPC"
+		}
+		r.Checks = append(r.Checks, c)
 	} else {
 		add("VPC Block Public Access", Pass, detail, "")
 	}

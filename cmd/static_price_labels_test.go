@@ -110,6 +110,7 @@ func TestStaticPriceIsLabelledAtEveryDisplaySite(t *testing.T) {
 // truffle's own field names, so a script reading the plan can tell a stale
 // rate from a current one (#1502).
 func TestLaunchDryRunJSONCarriesThePriceOrigin(t *testing.T) {
+	withSetUpAccount(t) // the dry run's account readiness (#1699)
 	env := testutil.SubstrateServer(t)
 	seedAL2023AMIParams(t, env)
 	client := aws.NewClientFromConfig(env.AWSConfig)

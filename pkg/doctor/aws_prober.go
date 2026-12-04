@@ -258,6 +258,57 @@ func (p *awsProber) VPCAndSubnet(ctx context.Context) (string, error) {
 	return fmt.Sprintf("%s / %d subnet(s)", vpcID, len(subnets)), nil
 }
 
+// PermissionsBoundary checks the account's spawn-instance boundary, which
+// `spawn setup-account` provisions (#1699).
+func (p *awsProber) PermissionsBoundary(ctx context.Context) (string, error) {
+	s, err := p.client.PermissionsBoundaryStatus(ctx)
+	return boundaryVerdict(s, err)
+}
+
+// boundaryVerdict is the PermissionsBoundary probe's result. Pure.
+func boundaryVerdict(s aws.BoundaryStatus, err error) (string, error) {
+	switch {
+	case err != nil:
+		return "", fmt.Errorf("could not read it (%v). Every role spawn creates is capped with it, and without it a launch that "+
+			"creates or updates an instance role is refused", err)
+	case !s.Exists:
+		return "", fmt.Errorf("%w: %s does not exist, so a launch that creates or updates an instance role is refused unless these "+
+			"credentials may create IAM policies (an administrator's first launch creates it). An administrator runs "+
+			"`spawn setup-account` once per account", ErrBoundaryMissing, s.ARN)
+	case !s.Current():
+		return fmt.Sprintf("schema v%d", s.Schema), fmt.Errorf("%w: %s is schema v%d, older than this spawn's v%d, so roles are capped "+
+			"by the old boundary. An administrator runs `spawn setup-account` to update it", ErrSetupMissing, s.ARN, s.Schema, s.Want)
+	}
+	return fmt.Sprintf("%s (schema v%d, current)", s.ARN, s.Schema), nil
+}
+
+// UserLifecyclePolicy checks the account's user lifecycle policy, which
+// `spawn setup-account` provisions, and whether it reaches this identity
+// (#1699).
+func (p *awsProber) UserLifecyclePolicy(ctx context.Context) (string, error) {
+	s, err := p.client.UserLifecyclePolicyStatus(ctx)
+	return lifecyclePolicyVerdict(s, err)
+}
+
+// lifecyclePolicyVerdict is the UserLifecyclePolicy probe's result. Pure.
+// Launches never depend on the policy: without it the account's lease is
+// not marked, so the idle teardown never judges the account (spawn#1654).
+func lifecyclePolicyVerdict(s aws.LifecyclePolicyStatus, err error) (string, error) {
+	switch {
+	case err != nil:
+		return "", fmt.Errorf("could not read it (%v). Launches do not depend on it; it lets them mark the account's lifecycle lease", err)
+	case !s.Exists:
+		return "", fmt.Errorf("%w: %s does not exist. Launches still work, but none can mark the account's lifecycle lease, so the "+
+			"idle teardown never judges the account. An administrator runs `spawn setup-account`, which creates it", ErrSetupMissing, s.ARN)
+	case s.Attached == nil:
+		return fmt.Sprintf("%s exists; spawn could not tell whether it reaches this identity: %s", s.ARN, s.Unknown), nil
+	case !*s.Attached:
+		return "", fmt.Errorf("%w: %s exists but is not attached to %s or its groups, so this identity's launches cannot mark the "+
+			"lifecycle lease. An administrator attaches it (spawn setup-account prints how)", ErrSetupMissing, s.ARN, s.Principal)
+	}
+	return fmt.Sprintf("%s, attached to %s", s.ARN, s.Principal), nil
+}
+
 // BlockPublicAccess checks the region's VPC Block Public Access against a
 // default launch: a public IP in a default subnet of the default VPC (#1691).
 func (p *awsProber) BlockPublicAccess(ctx context.Context) (string, error) {

@@ -594,12 +594,15 @@ func TestExecuteInstallsTheAccountObserver(t *testing.T) {
 				return true
 			}
 			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok || sel.Sel.Name != "SetCLIAPIOptions" || len(call.Args) != 1 {
+			if !ok || sel.Sel.Name != "SetCLIAPIOptions" {
 				return true
 			}
-			if arg, ok := call.Args[0].(*ast.SelectorExpr); ok && arg.Sel.Name == "Middleware" {
-				if id, ok := arg.X.(*ast.Ident); ok && id.Name == "callerAccounts" {
-					found = true
+			// Beside the others Execute installs (the stuck hint, #1699).
+			for _, a := range call.Args {
+				if arg, ok := a.(*ast.SelectorExpr); ok && arg.Sel.Name == "Middleware" {
+					if id, ok := arg.X.(*ast.Ident); ok && id.Name == "callerAccounts" {
+						found = true
+					}
 				}
 			}
 			return true

@@ -1,0 +1,119 @@
+package stuckhint
+
+import (
+	"bytes"
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
+)
+
+// syncBuffer is a bytes.Buffer safe for the timer's goroutine.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// hangingEC2 is an AWS endpoint that never answers, until the test ends: a
+// blackholed endpoint as the SDK sees it.
+func hangingEC2(t *testing.T) (*httptest.Server, chan struct{}) {
+	t.Helper()
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() {
+		close(release)
+		srv.Close()
+	})
+	return srv, release
+}
+
+func clientWith(srv *httptest.Server, h *Hint) *ec2.Client {
+	return ec2.NewFromConfig(aws.Config{
+		Region: "us-east-1", BaseEndpoint: aws.String(srv.URL), HTTPClient: srv.Client(),
+		Credentials: credentials.NewStaticCredentialsProvider("AKID", "SECRET", ""),
+		APIOptions:  append([]func(*middlewareStack) error(nil), h.Middleware),
+	})
+}
+
+// #1699 acceptance: a call to an endpoint that never answers prints the hint,
+// naming the operation and region and pointing at spawn doctor, once the
+// threshold passes, and only once however many calls hang.
+func TestHintOnAHangingCall(t *testing.T) {
+	srv, _ := hangingEC2(t)
+	var out syncBuffer
+	h := New(&out, 50*time.Millisecond)
+	c := clientWith(srv, h)
+	for i := 0; i < 2; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		_, err := c.DescribeInstances(ctx, &ec2.DescribeInstancesInput{})
+		cancel()
+		if err == nil {
+			t.Fatal("a hanging call returned")
+		}
+	}
+	got := out.String()
+	if strings.Count(got, "still waiting on") != 1 {
+		t.Fatalf("printed %q, want the hint exactly once", got)
+	}
+	for _, want := range []string{"EC2 DescribeInstances in us-east-1", "if this hangs, run 'spawn doctor'"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("hint %q does not say %q", got, want)
+		}
+	}
+}
+
+// A call that answers in time prints nothing.
+func TestNoHintOnAQuickCall(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/xml")
+		_, _ = w.Write([]byte(`<DescribeInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><requestId>r</requestId><reservationSet/></DescribeInstancesResponse>`))
+	}))
+	t.Cleanup(srv.Close)
+	var out syncBuffer
+	h := New(&out, 200*time.Millisecond)
+	if _, err := clientWith(srv, h).DescribeInstances(context.Background(), &ec2.DescribeInstancesInput{}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond) // past the threshold: the stopped timer must not fire
+	if out.String() != "" {
+		t.Errorf("a quick call printed %q", out.String())
+	}
+}
+
+// The middleware adds itself once however often it is applied.
+func TestMiddlewareAddsItselfOnce(t *testing.T) {
+	h := New(&syncBuffer{}, time.Second)
+	stack := newStack()
+	for i := 0; i < 2; i++ {
+		if err := h.Middleware(stack); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(stack.Initialize.List()); n != 1 {
+		t.Errorf("%d initialize middlewares, want 1", n)
+	}
+}

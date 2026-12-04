@@ -11,6 +11,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **spawn now tells you when something is wrong, and points you at `spawn
+  doctor`** (#1699). A tester's `--dry-run` passed, the launch then retired
+  at boot, and `spawn list` sat silent until Ctrl-C. Nothing mentioned doctor.
+  - **A stuck hint.** An AWS call still waiting after 15 seconds prints, once,
+    `still waiting on <service> <operation> in <region>… if this hangs, run
+    'spawn doctor'`. This applies to every command. Uploads and copies, which
+    take as long as their data, are not counted: S3's, EBS's
+    `PutSnapshotBlock`, and Lambda's function and layer uploads. Inside
+    `spawn doctor` the hint says what a hang means instead of pointing at
+    doctor.
+  - **Errors point at doctor.** An error from an AWS call caused by your
+    credentials, permissions, the network or an endpoint (an expired token,
+    AccessDenied, a timeout, a DNS failure) now ends with a line pointing at
+    `spawn doctor`, even when a progress line already printed the error.
+  - **`spawn doctor` ends with one verdict line:** `Ready to launch`, `Not
+    ready: <first blocker> (<check>)`, or `Account setup missing: run 'spawn
+    setup-account' (administrator)`. `-o json` adds `verdict` and `blockers[]`
+    beside `ready_to_launch`. VPC Block Public Access and a missing
+    permissions boundary both count as blockers, as does a boundary your
+    credentials may not read, since a launch reads it first. When a check
+    fails, a short pointer to the IAM baseline stays above the verdict.
+  - **New doctor checks for what `spawn setup-account` provisions.**
+    - The permissions boundary: present, with the same document as this
+      spawn's. Without it, a launch that creates or updates an instance role is
+      refused, unless your credentials may create IAM policies, in which case
+      the launch creates it. So a missing boundary blocks only when spawn
+      simulates `iam:CreatePolicy` for you and it's denied. When spawn can't
+      tell, or can't read the boundary's document, it warns. The ARNs are
+      in your credentials' partition.
+    - The user lifecycle policy: present, and attached to your role, user or
+      group where spawn can tell. Launches work without it, and spore.host's
+      infra account doesn't use it.
+  - **`spawn launch --dry-run` checks account readiness:** credentials, region,
+    the permissions boundary, VPC Block Public Access, and the subnet and
+    endpoints. The boundary is checked only when the launch would create or
+    update a role; with `--instance-profile`, or on a nested spore, it isn't
+    needed. A dry run can no longer pass when the launch would be refused. It
+    says `Not ready: …` in doctor's form, and otherwise ends with what it
+    checked, what it can't prove (capacity, the launch's own IAM writes, SCPs
+    and network ACLs, the boot itself), and `Ready to launch`. For VPC Block
+    Public Access it says `Not ready` only in the case a launch is refused, the
+    untouched default VPC; anywhere else, and with `--no-public-ip`, what BPA
+    may block is a warning. A blocker that `--allow-block-public-access` or
+    `--allow-missing-endpoints` lets through is reported as `Not ready
+    (overridden): …`. `-o json` adds `readiness`.
+
 - **`--allow-block-public-access`**, on every command that launches (#1691).
   When spawn refuses a launch because VPC Block Public Access blocks it
   (Changed, below), the flag launches anyway and prints what BPA blocks. A

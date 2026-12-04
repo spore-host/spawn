@@ -5,6 +5,35 @@ Most AWS accounts can run `spawn launch` as soon as your credentials have the
 account settings outside IAM that stop a launch from working, what spawn does
 about each, and what to ask the account owner for.
 
+## Checking an account
+
+`spawn doctor` checks everything a first launch needs. It ends with one
+verdict line:
+
+- `Ready to launch`: the Quick Start should work as written.
+- `Not ready: <first blocker> (<check>)`: fix that first. The checks above
+  the verdict say how.
+- `Account setup missing: run 'spawn setup-account' (administrator)`: the only
+  thing in the way is what an administrator provisions once per account.
+
+`spawn setup-account` provisions two things. The **permissions boundary**
+(`spore-host/spawn-instance-boundary`) caps every role spawn creates. Without
+it, a launch that creates or updates an instance role is refused, unless your
+credentials may create IAM policies. The **user lifecycle policy**
+(`spore-host/spawn-user-lifecycle`) lets launches mark the account's lifecycle
+lease. Launches work without it, but the account is never idle-torn-down.
+
+`spawn launch --dry-run` makes the same account checks the launch depends on:
+credentials, region, the permissions boundary, VPC Block Public Access, and
+the subnet and endpoints. It says `Not ready: …` when the launch would be
+refused or retire at boot. It also lists what a dry run can't prove: capacity,
+the launch's own IAM writes, and SCPs and network ACLs.
+
+When an AWS call is still waiting after 15 seconds, spawn prints `still waiting
+on <operation> in <region>… if this hangs, run 'spawn doctor'`. An error about
+credentials, permissions, the network or an endpoint ends with the same
+pointer.
+
 ## VPC Block Public Access
 
 **VPC Block Public Access (BPA)** is an account setting, per region, that blocks

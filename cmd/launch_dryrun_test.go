@@ -221,6 +221,7 @@ func TestRunLaunchDryRun_InvalidFlagCombinationFailsClosed(t *testing.T) {
 // parseable JSON reflecting the resolved config (spawn#569's third test
 // requirement).
 func TestRunLaunchDryRun_JSONOutputIsValidAndParseable(t *testing.T) {
+	withSetUpAccount(t) // the dry run's account readiness (#1699)
 	env := testutil.SubstrateServer(t)
 	seedAL2023AMIParams(t, env)
 	client := spawnaws.NewClientFromConfig(env.AWSConfig)
@@ -266,6 +267,7 @@ func TestRunLaunchDryRun_JSONOutputIsValidAndParseable(t *testing.T) {
 // fails closed with the same error a real launch would give (resolveCustomUserData
 // is the exact function buildUserData calls) — "doubles as a linter".
 func TestRunLaunchDryRun_UserDataReflectsFlags(t *testing.T) {
+	withSetUpAccount(t) // the dry run's account readiness (#1699)
 	env := testutil.SubstrateServer(t)
 	seedAL2023AMIParams(t, env)
 	client := spawnaws.NewClientFromConfig(env.AWSConfig)
@@ -310,6 +312,7 @@ func TestRunLaunchDryRun_UserDataReflectsFlags(t *testing.T) {
 // config looks like. It asserts via DescribeInstances — the actual AWS
 // inventory — not by inspecting whether some internal function was "called".
 func TestRunLaunchDryRun_LaunchesNothing(t *testing.T) {
+	withSetUpAccount(t) // the dry run's account readiness (#1699)
 	env := testutil.SubstrateServer(t)
 	seedAL2023AMIParams(t, env)
 	client := spawnaws.NewClientFromConfig(env.AWSConfig)
