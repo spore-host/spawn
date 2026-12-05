@@ -63,19 +63,31 @@ import (
 // not the instance's (the blog post's private subnets reach the internet
 // through NAT gateways in excluded public subnets).
 //
-// The rule every refusal follows (#1691 third review): refuse only when the
-// launch is certain to be blocked, and warn otherwise, since a wrong refusal
-// breaks a launch that works today. Certain is: BPA's mode is block-ingress
-// or block-bidirectional, no exclusion in effect covers any subnet the
-// instance may land in, and each of those subnets' 0.0.0.0/0 route provably
-// goes to an internet gateway (igw-) with no other way out BPA allows (a NAT
-// gateway it lets through, or VPC endpoints serving every need). A route to
-// anything else (a transit gateway, a virtual private gateway, a peering
-// connection, a NAT gateway BPA blocks, none), a route or input spawn could
-// not read, or a launch that may land in an open subnet, is a warning. For
-// --no-public-ip the NAT route and the egress proxy are marked blocked only
-// when certain too (applyBlockPublicAccess). TestBPARefusesOnlyWhenCertain
-// walks the matrix.
+// When spawn refuses, and when it only warns (#1691 fourth review). A wrong
+// refusal breaks a launch that works today, and enterprise networks always
+// have another shape (endpoints reached over a transit gateway, RAM-shared
+// subnets, private NAT gateways, more specific routes), so spawn does not
+// try to prove a launch blocked in an arbitrary network. It refuses only
+// in the case the tester hit, the default VPC as AWS creates it, where
+// nothing but the internet gateway can get the instance out
+// (notPristine):
+//
+//   - a launch with a public IP into the default VPC: no subnet named, or
+//     one that is its AZ's default subnet;
+//   - a VPC this account owns (the subnets are not shared through AWS RAM);
+//   - BPA block-ingress or block-bidirectional, and no exclusion, in any
+//     state but delete-complete, on the VPC or a subnet in it;
+//   - route tables with only local routes and 0.0.0.0/0 to an internet
+//     gateway (no more specific route, prefix list, IPv6 route, or route to
+//     anything else);
+//   - no VPC endpoints at all.
+//
+// Everything else that BPA may block is warned about, with the same
+// explanation and remedies and how to check (BPACheck.Likely): every custom
+// VPC, every other subnet, and any read that fails. A --no-public-ip launch
+// is never refused for BPA: its subnet check decides as it did before, and
+// BPA only adds warnings, and facts to the check's own refusal.
+// TestBPARefusesOnlyInThePristineDefaultVPC holds this.
 
 // The BPA modes, as DescribeVpcBlockPublicAccessOptions reports them.
 const (
@@ -426,15 +438,27 @@ type BPATarget struct {
 	// NoDefaultSubnet: the launch names no subnet and the default VPC has no
 	// default subnet (in its AZ), so RunInstances fails whatever BPA says.
 	NoDefaultSubnet bool
+	// DefaultVPC: the instance lands in the default VPC's default subnets
+	// (it names no subnet, or names its AZ's default subnet, which only the
+	// default VPC has). Only then can a launch be refused.
+	DefaultVPC bool
 }
 
 // BPACheck is the verdict on a launch with a public IP (#1691).
 type BPACheck struct {
 	BPA    BlockPublicAccess
 	Target BPATarget
-	// Blocked: BPA blocks every way the instance has to S3, EC2 and the
-	// bootstrap hosts, so it would retire at boot.
+	// Blocked: the launch is refused. BPA blocks the instance's internet
+	// gateway, no exclusion opens it, and it lands in the default VPC as AWS
+	// creates it, where nothing else gets it to S3, EC2 and the bootstrap
+	// hosts, so it would retire at boot.
 	Blocked bool
+	// Likely: no exclusion in effect opens the instance's internet gateway,
+	// so BPA probably blocks it, but the network is not the untouched
+	// default VPC, so spawn cannot be sure: a warning, with the
+	// explanation, the remedies and how to check (Warning). Unknown says
+	// why spawn cannot be sure.
+	Likely bool
 	// Unknown is why spawn cannot tell whether BPA blocks the launch; "" when
 	// it can.
 	Unknown string
@@ -443,26 +467,17 @@ type BPACheck struct {
 	// By is the exclusion that opens the target, when BPA is on and does not
 	// block it.
 	By *BPAExclusion
-	// WayOut is how a pinned subnet's instance reaches S3 and EC2 when its
-	// internet gateway is blocked: a NAT gateway BPA lets through, or VPC
-	// endpoints (the --no-public-ip subnet check's verdict on it). "" when
-	// it does not, or was not needed.
-	WayOut string
-	// Route is why a pinned subnet has no such way out: its default route,
-	// and what its VPC endpoints do not serve. For the refusal.
-	Route string
 }
 
-// CheckPublicIPLaunch is the exclusion half of the verdict on an instance
-// with a public IP landing in t: whether an exclusion in effect opens its
-// internet gateway (S3 for the bootstrap, EC2 for spored, the bootstrap's
-// hosts outside AWS). Blocked here means only that none opens any subnet the
-// instance may land in; it is certain only once each subnet's own route is
-// shown to go to an internet gateway with no other way out BPA allows
-// (confirmBlocked, from CheckLaunchBlockPublicAccess). A launch that may land
-// in an open subnet or a blocked one is unknown, not blocked: refused only
-// when certain (#1691 third review). Pure.
-func CheckPublicIPLaunch(b BlockPublicAccess, t BPATarget) BPACheck {
+// exclusionVerdict is the exclusion half of the verdict on an instance with
+// a public IP landing in t: whether an exclusion in effect opens its internet
+// gateway (S3 for the bootstrap, EC2 for spored, the bootstrap's hosts
+// outside AWS). Blocked here means only that none opens any subnet the
+// instance may land in; CheckLaunchBlockPublicAccess keeps it a refusal only
+// in the untouched default VPC, and makes it Likely, a warning, anywhere
+// else. A launch that may land in an open subnet or a blocked one is
+// unknown. Pure.
+func exclusionVerdict(b BlockPublicAccess, t BPATarget) BPACheck {
 	c := BPACheck{BPA: b, Target: t}
 	switch {
 	case !b.On() || t.NoDefaultVPC || t.NoDefaultSubnet:
@@ -548,8 +563,10 @@ func (c BPACheck) Explain() string {
 		"or enforce the TTL through EC2, and the instance retires at boot (\"FATAL: no verified bootstrap body\"). It cannot reach " +
 		"EC2 to terminate itself either, so it shuts down, which stops it, and its volumes bill until it is terminated.\n" +
 		"(Making such an instance terminate instead is spawn#1695.)\n")
-	if c.Route != "" {
-		s.WriteString("Nothing else gets it out: " + c.Route + ".\n")
+	if c.Blocked {
+		fmt.Fprintf(&s, "Nothing else gets it out: %s is the default VPC as AWS creates it, with only local routes and 0.0.0.0/0 to "+
+			"its internet gateway, no VPC endpoints and no exclusion. This is the one case spawn refuses; in any other network it "+
+			"only warns.\n", orVPC(t.VPCID))
 	}
 	if notes := c.exclusionNotes(); len(notes) > 0 {
 		s.WriteString("\n" + strings.Join(notes, "\n") + "\n")
@@ -564,6 +581,45 @@ func (c BPACheck) Explain() string {
 	s.WriteString("\n" + proxyCaveat() + "\n")
 	fmt.Fprintf(&s, "%s to launch anyway. More: %s", capitalize(overrideAdvice()), BlockPublicAccessDocURL)
 	return s.String()
+}
+
+// Warning is the warning for a Likely check: what BPA probably blocks, why
+// spawn cannot be sure, how to check, and what to ask the account owner for
+// if it is blocked. Nothing to override: the launch goes ahead.
+func (c BPACheck) Warning() string {
+	b, t := c.BPA, c.Target
+	region := orRegionFlag(b.Region)
+	var s strings.Builder
+	fmt.Fprintf(&s, "VPC Block Public Access may block this launch: the instance would land in %s, which no exclusion in effect "+
+		"opens. spawn refuses only in the default VPC as AWS creates it, and here %s, so it cannot be sure. If nothing else gets the "+
+		"instance to S3 and EC2, it retires at boot.\n\n", t.where(), c.Unknown)
+	s.WriteString(b.intro() + "\n\n")
+	if notes := c.exclusionNotes(); len(notes) > 0 {
+		s.WriteString(strings.Join(notes, "\n") + "\n\n")
+	}
+	subnet := "<subnet-id>"
+	if len(t.Subnets) > 0 {
+		subnet = t.Subnets[0]
+	}
+	s.WriteString("To check: an instance with a public IP gets out only through something BPA does not block, such as a route to a " +
+		"NAT gateway (under block-ingress), or VPC endpoints for s3, ec2, ssm, ssmmessages and ec2messages:\n")
+	fmt.Fprintf(&s, "    aws ec2 describe-route-tables --region %s --filters Name=association.subnet-id,Values=%s\n", region, subnet)
+	fmt.Fprintf(&s, "    aws ec2 describe-vpc-endpoints --region %s --filters Name=vpc-id,Values=%s\n", region, orPlaceholder(t.VPCID, "<vpc-id>"))
+	fmt.Fprintf(&s, "    aws ec2 describe-vpc-block-public-access-exclusions --region %s --max-results 100\n", region)
+	s.WriteString("\nIf it is blocked, ask the account owner for one of:\n")
+	for _, r := range c.remedies() {
+		s.WriteString("  - " + r + "\n")
+	}
+	s.WriteString("\n" + proxyCaveat() + "\n")
+	fmt.Fprintf(&s, "More: %s", BlockPublicAccessDocURL)
+	return s.String()
+}
+
+func orPlaceholder(s, placeholder string) string {
+	if s == "" {
+		return placeholder
+	}
+	return s
 }
 
 // exclusionNotes are the exclusions on the target that do not open it, and
@@ -658,6 +714,10 @@ func (c BPACheck) Summary() string {
 		}
 		return fmt.Sprintf("%s in %s; the default VPC %s has no default subnet%s for a launch with no subnet, so pass %s (BPA is checked there)",
 			b.Mode, orRegion(b.Region), t.VPCID, in, useSubnet("<subnet-id>"))
+	case c.Likely:
+		return fmt.Sprintf("%s in %s; no exclusion opens %s, so it may block a launch with a public IP there, but spawn cannot be "+
+			"sure: %s. To check, see that subnet's route table and the VPC's endpoints and exclusions. %s",
+			b.settings(), orRegion(b.Region), t.where(), c.Unknown, BlockPublicAccessDocURL)
 	case c.Unknown != "":
 		return fmt.Sprintf("%s in %s; spawn cannot tell whether it blocks a launch: %s", b.Mode, orRegion(b.Region), c.Unknown)
 	case c.Blocked:
@@ -834,6 +894,8 @@ func resolveBPATarget(ctx context.Context, api bpaTargetAPI, cfg LaunchConfig) B
 			t.Unread = fmt.Sprintf("the VPC of subnet %s (not found)", cfg.SubnetID)
 		default:
 			t.VPCID = aws.ToString(out.Subnets[0].VpcId)
+			// Only the default VPC has default subnets.
+			t.DefaultVPC = aws.ToBool(out.Subnets[0].DefaultForAz)
 		}
 		return t
 	}
@@ -848,7 +910,7 @@ func resolveBPATarget(ctx context.Context, api bpaTargetAPI, cfg LaunchConfig) B
 		t.NoDefaultVPC = true
 		return t
 	}
-	t.VPCID = aws.ToString(vpcs.Vpcs[0].VpcId)
+	t.VPCID, t.DefaultVPC = aws.ToString(vpcs.Vpcs[0].VpcId), true
 	filters := []types.Filter{
 		{Name: aws.String("vpc-id"), Values: []string{t.VPCID}},
 		{Name: aws.String("default-for-az"), Values: []string{"true"}},
@@ -929,16 +991,12 @@ func (c *Client) BlockPublicAccess(ctx context.Context, region string) (BlockPub
 }
 
 // CheckLaunchBlockPublicAccess is the BPA verdict on a launch of cfg with a
-// public IP: where it lands, and whether BPA blocks it there. Blocked only
-// when certain (the rule above): when no exclusion opens the subnets the
-// instance may land in, each one's route is read, and the launch is refused
-// only if every one sends 0.0.0.0/0 to an internet gateway with no other way
-// out, as the --no-public-ip subnet check would count one (a NAT gateway BPA
-// lets through, or VPC endpoints): internet are needs only a NAT route meets
-// beyond what cfg names, and a cfg with no AMI leaves the image's aws CLI
-// need unknown. The error is a failed BPA read only, which leaves the
-// verdict unknown.
-func (c *Client) CheckLaunchBlockPublicAccess(ctx context.Context, cfg LaunchConfig, internet []string) (BPACheck, error) {
+// public IP: where it lands, and whether BPA blocks it there. Blocked, a
+// refusal, only in the untouched default VPC (notPristine); where no
+// exclusion opens the instance's internet gateway in any other network it
+// is Likely, a warning. The error is a failed BPA read only, which leaves
+// the verdict unknown.
+func (c *Client) CheckLaunchBlockPublicAccess(ctx context.Context, cfg LaunchConfig) (BPACheck, error) {
 	if cfg.Region == "" {
 		cfg.Region = c.cfg.Region
 	}
@@ -967,28 +1025,11 @@ func (c *Client) CheckLaunchBlockPublicAccess(ctx context.Context, cfg LaunchCon
 			bpaStore(&c.bpaTargets, key, t)
 		}
 	}
-	check := CheckPublicIPLaunch(b, t)
+	check := exclusionVerdict(b, t)
 	if check.Blocked {
-		// Certain only once every subnet the instance may land in is shown
-		// to route 0.0.0.0/0 to an internet gateway with no other way out.
-		cliNeed, amiKnown := "", cfg.AMI != ""
-		if amiKnown {
-			cliNeed = c.imageAWSCLINeed(ctx, cfg).need
+		if why := c.notPristine(ctx, b, t); why != "" {
+			check.Blocked, check.Likely, check.Unknown = false, true, why
 		}
-		var verdicts []subnetVerdict
-		for _, subnet := range t.Subnets {
-			n, err := c.DescribePrivateNetwork(ctx, cfg.Region, subnet)
-			need := ""
-			if err == nil && !n.hasWayOut() {
-				need = cliNeed
-			}
-			v := judgeSubnet(subnet, n, err, check.BPA, cfg, internet, need, amiKnown)
-			verdicts = append(verdicts, v)
-			if v.unknown != "" {
-				break // the verdict is unknown now, whatever the rest say
-			}
-		}
-		check = confirmBlocked(check, verdicts)
 	}
 	return check, nil
 }
@@ -999,164 +1040,173 @@ func multiEFAWithoutSubnet(cfg LaunchConfig) bool {
 	return cfg.SubnetID == "" && cfg.EFAEnabled && cfg.EFAInterfaces > 1 && cfg.AvailabilityZone != ""
 }
 
-// subnetVerdict is what one subnet's own network says about an instance
-// with a public IP in it that no exclusion opens: certainly blocked, served
-// anyway, or unknown.
-type subnetVerdict struct {
-	subnet  string
-	certain bool   // 0.0.0.0/0 goes to an internet gateway, and nothing BPA allows gets it out
-	route   string // why, when certain
-	wayOut  string // how it gets out anyway
-	unknown string // why spawn cannot tell
+// pristineNet is what notPristine reads of a VPC, three calls for all its
+// subnets: each subnet's owner and route table's other routes, and the
+// VPC's endpoints.
+type pristineNet struct {
+	owners      map[string]string   // subnet -> owner account
+	otherRoutes map[string][]string // subnet -> otherRoutes of its route table
+	endpoints   []string            // every VPC endpoint not deleted
 }
 
-// judgeSubnet decides for subnet, whose network is n (readErr when it could
-// not be read). Certain only when its 0.0.0.0/0 provably goes to an igw-
-// and neither a NAT gateway BPA lets through nor VPC endpoints serve every
-// need (CheckPrivateNetwork on the network BPA has marked); cliNeed is the
-// image's AWS CLI download need, and amiKnown false means the image could
-// not be judged (a rebuilt config), which leaves an endpoint-only way out
-// unknown rather than counted. Anything else (a route to a transit gateway,
-// a virtual private gateway, a peering connection, an instance, none, or an
-// unread one) is not BPA's path to judge: unknown at most. Pure.
-func judgeSubnet(subnet string, n PrivateNetwork, readErr error, b BlockPublicAccess, cfg LaunchConfig, needs []string, cliNeed string, amiKnown bool) subnetVerdict {
-	v := subnetVerdict{subnet: subnet}
-	if readErr != nil {
-		v.unknown = fmt.Sprintf("the route of subnet %s could not be read (ec2:DescribeRouteTables, ec2:DescribeVpcEndpoints: %v)", subnet, readErr)
-		return v
-	}
-	marked := n
-	notes := applyBlockPublicAccess(&marked, b)
-	marked.PublicSubnets, marked.EgressProxyBlocked = nil, "" // no proxy without --no-public-ip
-	if n.InternetGatewayID == "" {
-		switch {
-		case (n.NATGatewayID != "" || n.NATInstanceID != "") && marked.NATBlocked != "":
-			v.unknown = fmt.Sprintf("subnet %s sends 0.0.0.0/0 to %s, and %s", subnet, natTarget(n), marked.NATBlocked)
-		case len(notes) > 0:
-			v.unknown = strings.Join(notes, "; ")
-		case n.NATGatewayID != "" || (n.NATInstanceID != "" && n.NATInstanceProblem == ""):
-			v.wayOut = "subnet " + subnet + " leaves through " + natTarget(n)
-		case n.DefaultRoute != "":
-			v.unknown = fmt.Sprintf("subnet %s sends 0.0.0.0/0 to %s, not to an internet gateway, so BPA is not on that path; "+
-				"spawn cannot tell whether it reaches S3 and EC2", subnet, n.DefaultRoute)
-		default:
-			v.unknown = fmt.Sprintf("subnet %s's route table %s has no 0.0.0.0/0 route, so the instance reaches only what VPC endpoints "+
-				"serve; BPA is not on that path", subnet, orNone(n.RouteTableID))
+// pristineAPI is the slice of EC2 readPristine reads, all of which the
+// --no-public-ip subnet check already makes.
+type pristineAPI interface {
+	DescribeSubnets(ctx context.Context, in *ec2.DescribeSubnetsInput, optFns ...func(*ec2.Options)) (*ec2.DescribeSubnetsOutput, error)
+	DescribeRouteTables(ctx context.Context, in *ec2.DescribeRouteTablesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeRouteTablesOutput, error)
+	DescribeVpcEndpoints(ctx context.Context, in *ec2.DescribeVpcEndpointsInput, optFns ...func(*ec2.Options)) (*ec2.DescribeVpcEndpointsOutput, error)
+}
+
+// readPristine reads what notPristine judges of vpcID's subnets
+// (ec2:DescribeSubnets, ec2:DescribeRouteTables, ec2:DescribeVpcEndpoints).
+func readPristine(ctx context.Context, api pristineAPI, vpcID string, subnets []string) (pristineNet, error) {
+	p := pristineNet{owners: map[string]string{}, otherRoutes: map[string][]string{}}
+	vpc := []types.Filter{{Name: aws.String("vpc-id"), Values: []string{vpcID}}}
+	sp := ec2.NewDescribeSubnetsPaginator(api, &ec2.DescribeSubnetsInput{Filters: vpc})
+	for sp.HasMorePages() {
+		page, err := sp.NextPage(ctx)
+		if err != nil {
+			return p, fmt.Errorf("ec2:DescribeSubnets: %w", err)
 		}
-		return v
-	}
-	all := append([]string(nil), needs...)
-	if cliNeed != "" {
-		all = append(all, cliNeed)
-	}
-	pc := CheckPrivateNetwork(marked, cfg, all)
-	switch {
-	case pc.OK() && !amiKnown:
-		v.unknown = fmt.Sprintf("subnet %s's VPC endpoints serve S3 and EC2, but spawn could not check the image for an aws CLI, "+
-			"which it would download through the blocked internet gateway", subnet)
-	case pc.OK():
-		v.wayOut = strings.Join(pc.Met, "; ")
-	case len(notes) > 0:
-		v.unknown = strings.Join(notes, "; ")
-	default:
-		v.certain, v.route = true, routeNote(marked, pc)
-	}
-	return v
-}
-
-// natTarget names a network's NAT gateway or NAT instance.
-func natTarget(n PrivateNetwork) string {
-	if n.NATGatewayID != "" {
-		return "NAT gateway " + n.NATGatewayID
-	}
-	return "NAT instance " + n.NATInstanceID
-}
-
-// confirmBlocked settles a check CheckPublicIPLaunch found Blocked (no
-// exclusion opens any subnet the instance may land in) with each subnet's
-// own verdict: blocked only when every one is certain (#1691 third review).
-// One that gets out anyway, beside one that does not, is unknown (EC2
-// picks); every one getting out passes. With no subnets to judge it is
-// unknown. Pure.
-func confirmBlocked(check BPACheck, verdicts []subnetVerdict) BPACheck {
-	if !check.Blocked {
-		return check
-	}
-	if len(verdicts) == 0 {
-		check.Blocked = false
-		check.Unknown = "spawn could not list the subnets the instance may land in, so it cannot show their routes go to an internet gateway BPA blocks"
-		return check
-	}
-	var unknown, ways, served, blocked []string
-	for _, v := range verdicts {
-		switch {
-		case v.unknown != "":
-			unknown = append(unknown, v.unknown)
-		case v.certain:
-			blocked = append(blocked, v.subnet)
-		default:
-			ways = append(ways, v.wayOut)
-			served = append(served, v.subnet)
+		for _, sn := range page.Subnets {
+			p.owners[aws.ToString(sn.SubnetId)] = aws.ToString(sn.OwnerId)
 		}
 	}
-	switch {
-	case len(unknown) > 0:
-		check.Blocked = false
-		check.Unknown = strings.Join(unknown, "; ")
-	case len(blocked) == 0:
-		check.Blocked = false
-		check.WayOut = strings.Join(ways, "; ")
-	case len(served) > 0:
-		check.Blocked = false
-		check.Unknown = fmt.Sprintf("BPA blocks %s, but %s gets out (%s), and EC2 picks among them: launch into it (%s)",
-			strings.Join(blocked, ", "), strings.Join(served, ", "), strings.Join(ways, "; "), useSubnet(served[0]))
-	default:
-		check.Route = verdicts[0].route
+	var tables []types.RouteTable
+	rp := ec2.NewDescribeRouteTablesPaginator(api, &ec2.DescribeRouteTablesInput{Filters: vpc})
+	for rp.HasMorePages() {
+		page, err := rp.NextPage(ctx)
+		if err != nil {
+			return p, fmt.Errorf("ec2:DescribeRouteTables: %w", err)
+		}
+		tables = append(tables, page.RouteTables...)
 	}
-	return check
+	for _, sn := range subnets {
+		if rt := subnetRouteTable(tables, sn); rt != nil {
+			p.otherRoutes[sn] = otherRoutes(*rt)
+		} else {
+			p.otherRoutes[sn] = []string{"no route table"}
+		}
+	}
+	ep := ec2.NewDescribeVpcEndpointsPaginator(api, &ec2.DescribeVpcEndpointsInput{Filters: vpc})
+	for ep.HasMorePages() {
+		page, err := ep.NextPage(ctx)
+		if err != nil {
+			return p, fmt.Errorf("ec2:DescribeVpcEndpoints: %w", err)
+		}
+		for _, e := range page.VpcEndpoints {
+			if !strings.EqualFold(string(e.State), "deleted") {
+				p.endpoints = append(p.endpoints, aws.ToString(e.VpcEndpointId))
+			}
+		}
+	}
+	return p, nil
 }
 
-// routeNote says why a pinned subnet has no way out but its blocked internet
-// gateway: its default route, and what its VPC endpoints do not serve.
-func routeNote(n PrivateNetwork, pc PrivateCheck) string {
-	var parts []string
-	switch {
-	case n.NATBlocked != "" && n.NATGatewayID != "":
-		parts = append(parts, fmt.Sprintf("subnet %s's route table %s sends 0.0.0.0/0 to NAT gateway %s, but %s",
-			n.SubnetID, orNone(n.RouteTableID), n.NATGatewayID, n.NATBlocked))
-	case n.NATBlocked != "":
-		parts = append(parts, fmt.Sprintf("subnet %s's route table %s sends 0.0.0.0/0 to %s, but %s",
-			n.SubnetID, orNone(n.RouteTableID), n.DefaultRoute, n.NATBlocked))
-	case n.DefaultRoute != "":
-		parts = append(parts, fmt.Sprintf("subnet %s's route table %s sends 0.0.0.0/0 to %s", n.SubnetID, orNone(n.RouteTableID), n.DefaultRoute))
-	default:
-		parts = append(parts, fmt.Sprintf("subnet %s's route table %s has no 0.0.0.0/0 route", n.SubnetID, orNone(n.RouteTableID)))
+// bpaCallerAccount is the caller's account, which owns the VPC in the
+// refusal case. A seam for tests.
+var bpaCallerAccount = func(ctx context.Context, c *Client) (string, error) { return c.GetAccountID(ctx) }
+
+// notPristine is why t is not the default VPC as AWS creates it, the one
+// case a launch is refused in (the rule above), or "" when it is. Anything
+// spawn cannot read is a reason: it then cannot be sure.
+func (c *Client) notPristine(ctx context.Context, b BlockPublicAccess, t BPATarget) string {
+	if why := pristineReason(b, t, "", nil, pristineNet{}, nil, false); why != "" {
+		return why // settled without reading the network
 	}
-	var missing []string
-	for _, m := range pc.Missing {
-		missing = append(missing, strings.SplitN(m, ":", 2)[0])
-	}
-	if len(missing) > 0 {
-		parts = append(parts, "and no VPC endpoint serves "+strings.Join(missing, ", "))
-	}
-	return strings.Join(parts, ", ")
+	caller, callerErr := bpaCallerAccount(ctx, c)
+	p, readErr := c.pristineNetwork(ctx, t.Region, t.VPCID, t.Subnets)
+	return pristineReason(b, t, caller, callerErr, p, readErr, true)
 }
 
-// PreflightBlockPublicAccess checks, before anything is created, that VPC
-// Block Public Access lets a launch with a public IP reach S3 and EC2 (#1691).
-// It refuses one BPA blocks, wrapping ErrBlockPublicAccess, unless
-// cfg.AllowBlockPublicAccess, which prints the refusal instead. internet are
-// needs only a NAT route meets beyond what cfg names, for a pinned subnet's
-// other ways out (CheckLaunchBlockPublicAccess). A failed read
-// is unknown, not blocked: it is warned about and the launch goes on. A
-// --no-public-ip launch is checked by [Client.PreflightNoPublicIP], with its
-// subnet's network. A line this client has already written is not written
-// again.
-func (c *Client) PreflightBlockPublicAccess(ctx context.Context, cfg *LaunchConfig, internet []string, out io.Writer) (BPACheck, error) {
+// pristineNetwork is readPristine, cached for bpaCacheTTL; a failed read is
+// not.
+func (c *Client) pristineNetwork(ctx context.Context, region, vpcID string, subnets []string) (pristineNet, error) {
+	if region == "" {
+		region = c.cfg.Region
+	}
+	key := region + "|" + vpcID + "|" + strings.Join(subnets, ",")
+	if v, ok := bpaLoad(&c.bpaTargets, "pristine|"+key); ok {
+		return v.(pristineNet), nil
+	}
+	p, err := readPristine(ctx, c.regionalEC2(region), vpcID, subnets)
+	if err == nil {
+		bpaStore(&c.bpaTargets, "pristine|"+key, p)
+	}
+	return p, err
+}
+
+// pristineReason judges t, where no exclusion in effect opens the
+// instance's internet gateway, against the rule above: the target read, and
+// the default VPC's default subnets; no exclusion in any state but
+// delete-complete on its VPC or a subnet in it (or a subnet whose VPC could
+// not be read); then, when read, the caller's account, each subnet's owner
+// and route table, and the VPC's endpoints. "" when every condition holds.
+// Pure.
+func pristineReason(b BlockPublicAccess, t BPATarget, caller string, callerErr error, p pristineNet, readErr error, read bool) string {
+	switch {
+	case t.VPCID == "" || len(t.Subnets) == 0:
+		return "spawn could not read " + orUnread(t.Unread)
+	case !t.DefaultVPC && t.Pinned:
+		return fmt.Sprintf("subnet %s is not a default subnet of the default VPC", t.Subnets[0])
+	case !t.DefaultVPC:
+		return orVPC(t.VPCID) + " is not the default VPC"
+	}
+	in := map[string]bool{}
+	for _, sn := range t.Subnets {
+		in[sn] = true
+	}
+	for _, e := range b.Exclusions {
+		if types.VpcBlockPublicAccessExclusionState(e.State) == types.VpcBlockPublicAccessExclusionStateDeleteComplete {
+			continue
+		}
+		touches := (e.VPCID != "" && e.VPCID == t.VPCID) ||
+			(e.SubnetID != "" && (in[e.SubnetID] || e.SubnetVPCID == t.VPCID || e.SubnetVPCID == ""))
+		if touches {
+			return fmt.Sprintf("exclusion %s (%s, %s) is on %s", e.ID, e.Mode, e.State, e.resource())
+		}
+	}
+	if !read {
+		return ""
+	}
+	switch {
+	case callerErr != nil:
+		return fmt.Sprintf("spawn could not read this account's ID (%v)", callerErr)
+	case readErr != nil:
+		return fmt.Sprintf("spawn could not read %s's subnets, route tables and endpoints (%v)", orVPC(t.VPCID), readErr)
+	}
+	for _, sn := range t.Subnets {
+		switch owner := p.owners[sn]; {
+		case owner == "":
+			return fmt.Sprintf("spawn could not read who owns subnet %s", sn)
+		case owner != caller:
+			return fmt.Sprintf("subnet %s is owned by account %s and shared with this one (%s)", sn, owner, caller)
+		}
+		if others := p.otherRoutes[sn]; len(others) > 0 {
+			return fmt.Sprintf("subnet %s's route table has more than local routes and 0.0.0.0/0 to an internet gateway (%s)",
+				sn, strings.Join(others, "; "))
+		}
+	}
+	if len(p.endpoints) > 0 {
+		return fmt.Sprintf("%s has VPC endpoints (%s)", orVPC(t.VPCID), strings.Join(p.endpoints, ", "))
+	}
+	return ""
+}
+
+// PreflightBlockPublicAccess checks, before anything is created, whether VPC
+// Block Public Access blocks a launch with a public IP from reaching S3 and
+// EC2 (#1691). It refuses, wrapping ErrBlockPublicAccess, only in the
+// untouched default VPC (CheckLaunchBlockPublicAccess), unless
+// cfg.AllowBlockPublicAccess, which prints the refusal instead. Anywhere
+// else what BPA may block is warned about, with the explanation and how to
+// check, and the launch goes on; so is a failed read. A --no-public-ip
+// launch is checked by [Client.PreflightNoPublicIP], which only warns about
+// BPA. A line this client has already written is not written again.
+func (c *Client) PreflightBlockPublicAccess(ctx context.Context, cfg *LaunchConfig, out io.Writer) (BPACheck, error) {
 	if cfg.NoPublicIP {
 		return BPACheck{}, nil
 	}
-	check, err := c.CheckLaunchBlockPublicAccess(ctx, *cfg, internet)
+	check, err := c.CheckLaunchBlockPublicAccess(ctx, *cfg)
 	region := cfg.Region
 	if region == "" {
 		region = c.cfg.Region
@@ -1166,39 +1216,68 @@ func (c *Client) PreflightBlockPublicAccess(ctx context.Context, cfg *LaunchConf
 	case err != nil:
 		c.reportPreflightOnce(out, "⚠️  could not check VPC Block Public Access in %s (%v). If it blocks this launch, the instance "+
 			"cannot reach S3 or EC2 and retires at boot. More: %s\n", region, err, BlockPublicAccessDocURL)
-	case check.Unknown != "":
-		c.reportPreflightOnce(out, "⚠️  VPC Block Public Access is %s in %s, and %s. If it blocks this launch, the instance "+
-			"cannot reach S3 or EC2 and retires at boot. More: %s\n", check.BPA.Mode, region, check.Unknown, BlockPublicAccessDocURL)
 	case check.Blocked && cfg.AllowBlockPublicAccess:
 		c.reportPreflightOnce(out, "⚠️  %v%s\nLaunching anyway (%s): the instance will likely retire at boot.\n",
 			ErrBlockPublicAccess, check.Explain(), BlockPublicAccessOverride)
 	case check.Blocked:
 		return check, fmt.Errorf("%w%s", ErrBlockPublicAccess, check.Explain())
+	case check.Likely:
+		c.reportPreflightOnce(out, "⚠️  %s\n", check.Warning())
+	case check.Unknown != "":
+		c.reportPreflightOnce(out, "⚠️  VPC Block Public Access is %s in %s, and %s. If it blocks this launch, the instance "+
+			"cannot reach S3 or EC2 and retires at boot. More: %s\n", check.BPA.Mode, region, check.Unknown, BlockPublicAccessDocURL)
 	case check.BPA.On() && (check.Target.NoDefaultVPC || check.Target.NoDefaultSubnet):
 		c.reportPreflightOnce(out, "⚠️  VPC Block Public Access: %s\n", check.Summary())
-	case check.WayOut != "":
-		c.reportPreflightOnce(out, "✓ VPC Block Public Access is %s in %s and blocks the internet gateway of subnet %s, but it is "+
-			"served without one: %s\n", check.BPA.Mode, region, strings.Join(check.Target.Subnets, ", "), check.WayOut)
 	case check.BPA.On():
 		c.reportPreflightOnce(out, "✓ VPC Block Public Access: %s\n", check.Summary())
 	}
 	return check, nil
 }
 
-// applyBlockPublicAccess marks what BPA blocks of n's ways out for a
-// --no-public-ip launch (#1691): its NAT gateway or NAT instance
-// (NATBlocked), and the egress proxy (EgressProxyBlocked), each of which
-// reaches the internet through an internet gateway. VPC endpoints are not
-// blocked. Where only some of the VPC's public subnets are excluded,
-// PublicSubnets is narrowed to them, so an egress proxy is placed, or
-// reused, only where it can reach the internet. Returns what spawn cannot
-// tell, for a warning. Pure.
-func applyBlockPublicAccess(n *PrivateNetwork, b BlockPublicAccess) (unknown []string) {
+// bpaBlocks is what VPC Block Public Access may block of a subnet's ways
+// out for an instance with no public IP (#1691): its NAT gateway or NAT
+// instance (nat), and the egress proxy (proxy), each of which reaches the
+// internet through an internet gateway, and why. "" for one it does not
+// block. Facts for warnings and messages only: the subnet check never
+// counts them (#1691 fourth review).
+type bpaBlocks struct {
+	nat, proxy string
+	// natGateway, natInstance and natSubnet are the NAT the route goes to
+	// and the subnet BPA judges it by; vpc and publicSubnet are for the
+	// proxy's exclusion command.
+	natGateway, natInstance, natSubnet, vpc, publicSubnet string
+}
+
+// reliedOn are the reasons, among b, for ways out check counted on: the NAT
+// route when it met everything, the egress proxy when a need went through
+// it.
+func (b bpaBlocks) reliedOn(check PrivateCheck) []string {
+	var out []string
+	if b.nat != "" && check.Network.hasWayOut() {
+		out = append(out, b.nat)
+	}
+	if b.proxy != "" && len(check.ViaEgressProxy) > 0 {
+		out = append(out, b.proxy)
+	}
+	return out
+}
+
+// applyBlockPublicAccess is what BPA may block of n's ways out for a
+// --no-public-ip launch (bpaBlocks), and what spawn cannot tell, for a
+// warning. Where only some of the VPC's public subnets are excluded,
+// n.PublicSubnets is narrowed to them, so an egress proxy is placed, or
+// reused, only where it can reach the internet: that only helps, and never
+// refuses. Pure but for that narrowing.
+func applyBlockPublicAccess(n *PrivateNetwork, b BlockPublicAccess) (blocks bpaBlocks, unknown []string) {
+	blocks.vpc = n.VPCID
+	if len(n.PublicSubnets) > 0 {
+		blocks.publicSubnet = n.PublicSubnets[0].SubnetID
+	}
 	if !b.On() {
-		return nil
+		return blocks, nil
 	}
 	if !b.knownMode() {
-		return []string{fmt.Sprintf("VPC Block Public Access in %s is %q, a mode spawn does not know the effect of", orRegion(b.Region), b.Mode)}
+		return blocks, []string{fmt.Sprintf("VPC Block Public Access in %s is %q, a mode spawn does not know the effect of", orRegion(b.Region), b.Mode)}
 	}
 	mode := b.settings()
 	switch {
@@ -1206,23 +1285,25 @@ func applyBlockPublicAccess(n *PrivateNetwork, b BlockPublicAccess) (unknown []s
 		// The NAT gateway's own subnet is what BPA judges
 		// (ec2:DescribeNatGateways); when it could not be read, its VPC
 		// alone, and what a subnet of that VPC could change.
+		blocks.natGateway, blocks.natSubnet = n.NATGatewayID, n.NATGatewaySubnetID
 		switch {
 		case b.natGatewayOpen(n.VPCID, n.NATGatewaySubnetID):
 		case n.NATGatewaySubnetID == "" && b.subnetExclusionCould(n.VPCID, natOpen):
 			unknown = append(unknown, fmt.Sprintf("VPC Block Public Access is %s in %s: NAT gateway %s reaches the internet only if "+
 				"its subnet has an exclusion, and spawn could not read which subnet it is in (ec2:DescribeNatGateways)", mode, orRegion(b.Region), n.NATGatewayID))
 		default:
-			n.NATBlocked = fmt.Sprintf("VPC Block Public Access (%s) blocks NAT gateway traffic through the internet gateway, "+
+			blocks.nat = fmt.Sprintf("VPC Block Public Access (%s) blocks NAT gateway traffic through the internet gateway, "+
 				"and no exclusion covers %s", mode, natGatewayScope(*n))
 		}
 	case n.NATInstanceID != "" && n.NATInstanceProblem == "":
+		blocks.natInstance, blocks.natSubnet = n.NATInstanceID, n.NATInstanceSubnetID
 		switch {
 		case b.internetGatewayOpen(n.VPCID, n.NATInstanceSubnetID):
 		case n.NATInstanceSubnetID == "" && b.subnetExclusionCould(n.VPCID, igwOpen):
 			unknown = append(unknown, fmt.Sprintf("VPC Block Public Access is %s in %s: NAT instance %s reaches the internet only if "+
 				"its subnet has an allow-bidirectional exclusion, and spawn could not tell which subnet it is in", mode, orRegion(b.Region), n.NATInstanceID))
 		default:
-			n.NATBlocked = fmt.Sprintf("VPC Block Public Access (%s) blocks the NAT instance's traffic through the internet gateway: "+
+			blocks.nat = fmt.Sprintf("VPC Block Public Access (%s) blocks the NAT instance's traffic through the internet gateway: "+
 				"it needs an allow-bidirectional exclusion on %s", mode, natInstanceScope(*n))
 		}
 	}
@@ -1242,11 +1323,11 @@ func applyBlockPublicAccess(n *PrivateNetwork, b BlockPublicAccess) (unknown []s
 		case len(open) > 0:
 			n.PublicSubnets = open
 		default:
-			n.EgressProxyBlocked = fmt.Sprintf("VPC Block Public Access (%s) blocks the spawn egress proxy, which reaches the "+
+			blocks.proxy = fmt.Sprintf("VPC Block Public Access (%s) blocks the spawn egress proxy, which reaches the "+
 				"internet through the internet gateway: no allow-bidirectional exclusion covers %s or its public subnets", mode, orVPC(n.VPCID))
 		}
 	}
-	return unknown
+	return blocks, unknown
 }
 
 // natGatewayScope names what an exclusion for a NAT gateway would cover.
@@ -1265,72 +1346,57 @@ func natInstanceScope(n PrivateNetwork) string {
 	return "its subnet or " + orVPC(n.VPCID)
 }
 
-// blockedWaysOut names what BPA blocks of n, for a message.
-func blockedWaysOut(n PrivateNetwork) string {
-	var out []string
-	switch {
-	case n.NATBlocked != "" && n.NATGatewayID != "":
-		out = append(out, "NAT gateway "+n.NATGatewayID)
-	case n.NATBlocked != "":
-		out = append(out, "NAT instance "+n.NATInstanceID)
-	}
-	if n.EgressProxyBlocked != "" {
-		out = append(out, "the spawn egress proxy")
-	}
-	return strings.Join(out, " and ")
-}
-
 // privateRemedies are the account-side ways out for a --no-public-ip launch
-// whose NAT route or egress proxy BPA blocks.
-func privateRemedies(n PrivateNetwork, b BlockPublicAccess) string {
+// whose NAT route or egress proxy BPA may block.
+func privateRemedies(n bpaBlocks, b BlockPublicAccess) string {
 	region := orRegionFlag(b.Region)
 	var s strings.Builder
 	s.WriteString(b.intro() + "\n")
-	s.WriteString("Ask the account owner for one of these. An exclusion weakens the control the account owner chose, for one VPC or subnet only:\n")
+	s.WriteString("If it does, ask the account owner for one of these. An exclusion weakens the control the account owner chose, for one VPC or subnet only:\n")
 	switch {
 	case !b.exclusionsAllowed():
 		s.WriteString("  - an exclusion, which an AWS Organizations declarative policy does not allow here: the organization's administrator has to allow exclusions first\n")
-	case n.NATBlocked != "" && n.NATGatewayID != "":
-		subnet := n.NATGatewaySubnetID
+	case n.nat != "" && n.natGateway != "":
+		subnet := n.natSubnet
 		if subnet == "" {
 			subnet = "<nat-gateway-subnet-id>"
 		}
 		fmt.Fprintf(&s, "  - an allow-egress exclusion for the subnet NAT gateway %s is in (or for %s):\n      %s\n",
-			n.NATGatewayID, orVPC(n.VPCID), exclusionCommand(region, subnet, BPAExclusionAllowEgress))
-	case n.NATBlocked != "":
-		subnet := n.NATInstanceSubnetID
+			n.natGateway, orVPC(n.vpc), exclusionCommand(region, subnet, BPAExclusionAllowEgress))
+	case n.nat != "":
+		subnet := n.natSubnet
 		if subnet == "" {
 			subnet = "<nat-instance-subnet-id>"
 		}
 		fmt.Fprintf(&s, "  - an allow-bidirectional exclusion for NAT instance %s's subnet:\n      %s\n",
-			n.NATInstanceID, exclusionCommand(region, subnet, BPAExclusionAllowBidirectional))
+			n.natInstance, exclusionCommand(region, subnet, BPAExclusionAllowBidirectional))
 	}
-	if n.EgressProxyBlocked != "" && b.exclusionsAllowed() {
-		subnet := "<public-subnet-id>"
-		if len(n.PublicSubnets) > 0 {
-			subnet = n.PublicSubnets[0].SubnetID
+	if n.proxy != "" && b.exclusionsAllowed() {
+		subnet := n.publicSubnet
+		if subnet == "" {
+			subnet = "<public-subnet-id>"
 		}
 		fmt.Fprintf(&s, "  - for the egress proxy, an allow-bidirectional exclusion for a public subnet of %s (allow-egress is not enough "+
-			"for an instance with a public IP):\n      %s\n", orVPC(n.VPCID), exclusionCommand(region, subnet, BPAExclusionAllowBidirectional))
+			"for an instance with a public IP):\n      %s\n", orVPC(n.vpc), exclusionCommand(region, subnet, BPAExclusionAllowBidirectional))
 	}
-	if b.Mode == BPAModeBlockIngress && n.NATGatewayID == "" {
+	if b.Mode == BPAModeBlockIngress && n.natGateway == "" {
 		s.WriteString("  - a route to a NAT gateway: block-ingress lets NAT gateway traffic through\n")
 	}
-	s.WriteString("  - VPC endpoints for what the list names: endpoint traffic does not use the internet gateway, so BPA does not block it\n")
+	s.WriteString("  - VPC endpoints for s3 (gateway), ec2, ssm, ssmmessages and ec2messages: endpoint traffic does not use the internet gateway, so BPA does not block it\n")
 	fmt.Fprintf(&s, "More: %s", BlockPublicAccessDocURL)
 	return s.String()
 }
 
 // EgressProxyBlockPublicAccess applies VPC Block Public Access to n, the
 // network an egress proxy is about to be placed in outside a launch
-// (`spawn egress-proxy upgrade`, #1691 third review), as a --no-public-ip
-// launch's subnet check does: PublicSubnets is narrowed to those an
+// (`spawn egress-proxy upgrade`, #1691), as a --no-public-ip launch's
+// subnet check does: PublicSubnets is narrowed to those an
 // allow-bidirectional exclusion opens, so the proxy is placed, or reused,
-// only where it reaches the internet. When none does, the proxy certainly
-// cannot (it has a public IP in a subnet that routes to the internet
-// gateway), and it is refused, wrapping ErrBlockPublicAccess, unless allow,
-// which prints why instead. A failed read, or what spawn cannot tell, is
-// warned about on out and leaves n as it was.
+// only where it reaches the internet. When none does, it is refused,
+// wrapping ErrBlockPublicAccess (unless allow, which prints why instead),
+// only in the untouched default VPC (#1691 fourth review: the same case a
+// launch is refused in); anywhere else it is warned about. A failed read,
+// or what spawn cannot tell, is warned about on out and leaves n as it was.
 func (c *Client) EgressProxyBlockPublicAccess(ctx context.Context, region string, n *PrivateNetwork, allow bool, out io.Writer) error {
 	b, err := c.BlockPublicAccess(ctx, region)
 	if err != nil {
@@ -1340,65 +1406,94 @@ func (c *Client) EgressProxyBlockPublicAccess(ctx context.Context, region string
 	}
 	marked := *n
 	// Only the proxy is placed here: the subnet's own NAT route is not used.
-	marked.NATGatewayID, marked.NATInstanceID, marked.NATGatewaySubnetID, marked.NATInstanceSubnetID = "", "", "", ""
-	for _, u := range applyBlockPublicAccess(&marked, b) {
+	marked.NATGatewayID, marked.NATInstanceID = "", ""
+	blocks, unknown := applyBlockPublicAccess(&marked, b)
+	for _, u := range unknown {
 		fmt.Fprintf(out, "⚠️  %s. More: %s\n", u, BlockPublicAccessDocURL)
 	}
 	n.PublicSubnets = marked.PublicSubnets
-	if marked.EgressProxyBlocked == "" {
+	if blocks.proxy == "" {
 		return nil
 	}
-	if allow {
-		fmt.Fprintf(out, "⚠️  %s; going ahead (%s): the proxy will not reach the internet. More: %s\n",
-			marked.EgressProxyBlocked, BlockPublicAccessOverride, BlockPublicAccessDocURL)
-		return nil
+	var subnets []string
+	for _, ps := range n.PublicSubnets {
+		subnets = append(subnets, ps.SubnetID)
 	}
-	var s strings.Builder
-	if b.exclusionsAllowed() {
-		subnet := "<public-subnet-id>"
-		if len(marked.PublicSubnets) > 0 {
-			subnet = marked.PublicSubnets[0].SubnetID
-		}
-		fmt.Fprintf(&s, "Ask the account owner for an allow-bidirectional exclusion for a public subnet of %s (allow-egress is not "+
-			"enough for an instance with a public IP). It weakens the control the account owner chose, for that subnet only:\n    %s\n",
-			orVPC(n.VPCID), exclusionCommand(orRegionFlag(region), subnet, BPAExclusionAllowBidirectional))
+	t := BPATarget{Region: region, VPCID: n.VPCID, Subnets: subnets}
+	var why string
+	if def, err := c.isDefaultVPC(ctx, region, n.VPCID); err != nil {
+		why = fmt.Sprintf("spawn could not read whether %s is the default VPC (%v)", orVPC(n.VPCID), err)
 	} else {
-		s.WriteString("An AWS Organizations declarative policy does not allow exclusions here: the organization's administrator has to allow them first.\n")
+		t.DefaultVPC = def
+		why = c.notPristine(ctx, b, t)
 	}
-	fmt.Fprintf(&s, "To go ahead anyway, %s. More: %s", overrideAdvice(), BlockPublicAccessDocURL)
-	return fmt.Errorf("%w: %s.\n%s\n%s", ErrBlockPublicAccess, marked.EgressProxyBlocked, b.intro(), s.String())
+	remedy := egressProxyRemedy(b, region, n.VPCID, blocks.publicSubnet)
+	switch {
+	case why != "":
+		fmt.Fprintf(out, "⚠️  VPC Block Public Access may block the new egress proxy: %s. spawn refuses only in an untouched default "+
+			"VPC, and %s, so it cannot be sure: if nothing else gets the proxy out, it will not reach the internet. To check, see the "+
+			"exclusions (aws ec2 describe-vpc-block-public-access-exclusions --region %s --max-results 100) and the public subnets' "+
+			"route tables.\n%s\n", blocks.proxy, why, orRegionFlag(region), remedy)
+		return nil
+	case allow:
+		fmt.Fprintf(out, "⚠️  %s; going ahead (%s): the proxy will not reach the internet. More: %s\n",
+			blocks.proxy, BlockPublicAccessOverride, BlockPublicAccessDocURL)
+		return nil
+	}
+	return fmt.Errorf("%w: %s, in the default VPC %s as AWS creates it, where nothing else gets the proxy out.\n%s\n%s\nTo go ahead anyway, %s",
+		ErrBlockPublicAccess, blocks.proxy, n.VPCID, b.intro(), remedy, overrideAdvice())
 }
 
-// reportBlockPublicAccess reads cfg's region's BPA settings and marks what
-// they block of n (applyBlockPublicAccess), warning on out about what spawn
-// cannot tell, and about a failed read, which leaves n as it is. With
-// cfg.AllowBlockPublicAccess nothing is marked: what BPA blocks is warned
-// about instead. Returns the settings read.
-func (c *Client) reportBlockPublicAccess(ctx context.Context, cfg LaunchConfig, n *PrivateNetwork, out io.Writer) BlockPublicAccess {
+// isDefaultVPC reports whether vpcID is region's default VPC
+// (ec2:DescribeVpcs).
+func (c *Client) isDefaultVPC(ctx context.Context, region, vpcID string) (bool, error) {
+	if vpcID == "" {
+		return false, errors.New("no VPC")
+	}
+	out, err := c.regionalEC2(region).DescribeVpcs(ctx, &ec2.DescribeVpcsInput{VpcIds: []string{vpcID}})
+	if err != nil {
+		return false, fmt.Errorf("ec2:DescribeVpcs: %w", err)
+	}
+	for _, v := range out.Vpcs {
+		if aws.ToString(v.VpcId) == vpcID {
+			return aws.ToBool(v.IsDefault), nil
+		}
+	}
+	return false, fmt.Errorf("%s not found", vpcID)
+}
+
+// egressProxyRemedy is what to ask the account owner for when BPA blocks
+// the egress proxy in vpc.
+func egressProxyRemedy(b BlockPublicAccess, region, vpc, subnet string) string {
+	if !b.exclusionsAllowed() {
+		return "An AWS Organizations declarative policy does not allow exclusions here: the organization's administrator has to allow them first. More: " +
+			BlockPublicAccessDocURL
+	}
+	if subnet == "" {
+		subnet = "<public-subnet-id>"
+	}
+	return fmt.Sprintf("Ask the account owner for an allow-bidirectional exclusion for a public subnet of %s (allow-egress is not "+
+		"enough for an instance with a public IP). It weakens the control the account owner chose, for that subnet only:\n    %s\nMore: %s",
+		orVPC(vpc), exclusionCommand(orRegionFlag(region), subnet, BPAExclusionAllowBidirectional), BlockPublicAccessDocURL)
+}
+
+// reportBlockPublicAccess reads cfg's region's BPA settings and works out
+// what they may block of n (applyBlockPublicAccess), narrowing the proxy's
+// subnets, and warning on out about what spawn cannot tell and about a
+// failed read, which leaves n as it is. Returns the settings read and what
+// they may block, for the caller's warnings and messages.
+func (c *Client) reportBlockPublicAccess(ctx context.Context, cfg LaunchConfig, n *PrivateNetwork, out io.Writer) (BlockPublicAccess, bpaBlocks) {
 	b, err := c.BlockPublicAccess(ctx, cfg.Region)
 	if err != nil {
 		if n.hasWayOut() || cfg.BootstrapEgress == BootstrapEgressProxy {
-			c.reportPreflightOnce(out, "⚠️  --no-public-ip: could not check VPC Block Public Access in %s (%v). If it is on, it blocks "+
+			c.reportPreflightOnce(out, "⚠️  --no-public-ip: could not check VPC Block Public Access in %s (%v). If it is on, it may block "+
 				"NAT and egress proxy traffic through the internet gateway. More: %s\n", orRegion(cfg.Region), err, BlockPublicAccessDocURL)
 		}
-		return b
+		return b, bpaBlocks{}
 	}
-	marked := *n
-	for _, u := range applyBlockPublicAccess(&marked, b) {
+	blocks, unknown := applyBlockPublicAccess(n, b)
+	for _, u := range unknown {
 		c.reportPreflightOnce(out, "⚠️  --no-public-ip: %s. More: %s\n", u, BlockPublicAccessDocURL)
 	}
-	if !cfg.AllowBlockPublicAccess {
-		*n = marked
-		return b
-	}
-	// The override trusts the NAT route and the proxy BPA blocks, but where
-	// only some public subnets are excluded the proxy still goes in one of
-	// those: that narrowing costs nothing and gets it out (#1691 review).
-	n.PublicSubnets = marked.PublicSubnets
-	for _, why := range []string{marked.NATBlocked, marked.EgressProxyBlocked} {
-		if why != "" {
-			c.reportPreflightOnce(out, "⚠️  --no-public-ip: %s; launching anyway (%s). More: %s\n", why, BlockPublicAccessOverride, BlockPublicAccessDocURL)
-		}
-	}
-	return b
+	return b, blocks
 }

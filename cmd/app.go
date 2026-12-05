@@ -359,7 +359,7 @@ func runAppLaunch(cmd *cobra.Command, args []string) error {
 	// profile and the security group below, which a refusal at Launch would
 	// leave behind. An app launches into the default VPC with a public IP.
 	if err := preflightBlockPublicAccess(ctx, client, &spawnclient.LaunchConfig{Region: region, InstanceType: instanceType,
-		AllowBlockPublicAccess: allowBlockPublicAccess}, nil, os.Stderr); err != nil {
+		AllowBlockPublicAccess: allowBlockPublicAccess}, os.Stderr); err != nil {
 		return err
 	}
 

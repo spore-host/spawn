@@ -44,7 +44,7 @@ spawn app launch <app-name> [flags]
 
 | Flag | Short | Type | Default | Description |
 |------|-------|------|---------|-------------|
-| `--allow-block-public-access` |  | bool |  | Launch even when VPC Block Public Access blocks the way the instance reaches S3 and EC2: its public IP's internet gateway (or, for spawn launch --no-public-ip, a NAT route or the egress proxy). Before anything is created spawn reads the region's BPA mode and exclusions and refuses such a launch, which would retire at boot; new Isengard and Merlon accounts are created with block-ingress. What BPA blocks is still printed. See https://github.com/spore-host/spawn/blob/main/docs/account-prerequisites.md#vpc-block-public-access |
+| `--allow-block-public-access` |  | bool |  | Launch even when spawn refuses because VPC Block Public Access blocks the instance's public IP: before anything is created spawn reads the region's BPA mode and exclusions, and refuses a launch with a public IP into the default VPC as AWS creates it when no exclusion opens it, since the instance would retire at boot (new Isengard and Merlon accounts are created with block-ingress). Anywhere else, and for --no-public-ip, spawn only warns, and this flag changes nothing. What BPA blocks is still printed. See https://github.com/spore-host/spawn/blob/main/docs/account-prerequisites.md#vpc-block-public-access |
 | `--app-version` |  | string |  | App container image tag to launch (default: catalog default; see 'spawn app list') |
 | `--health-path` |  | string |  | HTTP path probed for web-app readiness (default "/") |
 | `--idle-timeout` |  | string |  | Stop when DCV has no clients for this duration (default: catalog default) |

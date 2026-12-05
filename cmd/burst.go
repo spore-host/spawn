@@ -150,7 +150,7 @@ func runBurst(cmd *cobra.Command, args []string) error {
 	// VPC Block Public Access (#1691): before the registry table and the
 	// instance profile, which a refusal at Launch would leave behind.
 	if err := preflightBlockPublicAccess(ctx, awsClient, &spawnaws.LaunchConfig{Region: launchParams.Region, InstanceType: launchParams.InstanceType,
-		AMI: launchParams.AMI, SubnetID: launchParams.SubnetID, AllowBlockPublicAccess: allowBlockPublicAccess}, nil, os.Stderr); err != nil {
+		AMI: launchParams.AMI, SubnetID: launchParams.SubnetID, AllowBlockPublicAccess: allowBlockPublicAccess}, os.Stderr); err != nil {
 		return err
 	}
 

@@ -86,6 +86,11 @@ type fakeEC2 struct {
 type fakeSubnet struct {
 	id, vpc, az string
 	free        int
+	// owner is the subnet's OwnerId; "" is the caller's, 123456789012.
+	// nonDefault marks a subnet of the default VPC that is not its AZ's
+	// default subnet; every other default-VPC subnet is (#1691).
+	owner      string
+	nonDefault bool
 }
 
 func (f *fakeEC2) actions() []string {
@@ -202,8 +207,16 @@ func (f *fakeEC2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if v, ok := want["availability-zone"]; ok && v != sn.az {
 				continue
 			}
-			fmt.Fprintf(&b, `<item><subnetId>%s</subnetId><vpcId>%s</vpcId><availabilityZone>%s</availabilityZone><availableIpAddressCount>%d</availableIpAddressCount></item>`,
-				sn.id, sn.vpc, sn.az, sn.free)
+			isDefault := sn.vpc == f.defaultVPC && f.defaultVPC != "" && !sn.nonDefault
+			if v, ok := want["default-for-az"]; ok && v == "true" && !isDefault {
+				continue
+			}
+			owner := sn.owner
+			if owner == "" {
+				owner = "123456789012"
+			}
+			fmt.Fprintf(&b, `<item><subnetId>%s</subnetId><vpcId>%s</vpcId><availabilityZone>%s</availabilityZone><availableIpAddressCount>%d</availableIpAddressCount>`+
+				`<ownerId>%s</ownerId><defaultForAz>%v</defaultForAz></item>`, sn.id, sn.vpc, sn.az, sn.free, owner, isDefault)
 		}
 		b.WriteString(`</subnetSet></DescribeSubnetsResponse>`)
 		_, _ = w.Write(b.Bytes()) // nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, go.lang.security.injection.raw-html-format.raw-html-format -- test fixture: a fake EC2 Query API answering the SDK in XML, not HTML served to a browser
@@ -263,7 +276,10 @@ func (f *fakeEC2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "DescribeVpcs":
 		var b bytes.Buffer
 		b.WriteString(`<DescribeVpcsResponse ` + ns + `><requestId>r</requestId><vpcSet>`)
-		if f.defaultVPC != "" {
+		if id := form.Get("VpcId.1"); id != "" {
+			// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, go.lang.security.injection.raw-html-format.raw-html-format -- test fixture: a fake EC2 Query API answering the SDK in XML, not HTML served to a browser
+			fmt.Fprintf(&b, `<item><vpcId>%s</vpcId><isDefault>%v</isDefault></item>`, id, id == f.defaultVPC)
+		} else if f.defaultVPC != "" {
 			fmt.Fprintf(&b, `<item><vpcId>%s</vpcId><isDefault>true</isDefault></item>`, f.defaultVPC)
 		}
 		b.WriteString(`</vpcSet></DescribeVpcsResponse>`)

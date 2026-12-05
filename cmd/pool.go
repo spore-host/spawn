@@ -332,7 +332,7 @@ var poolCreateCmd = &cobra.Command{
 		// into the default VPC. Before the bucket, the queue and the
 		// per-run instance profile, which a refusal at Launch would leave.
 		if err := preflightBlockPublicAccess(ctx, awsClient, &aws.LaunchConfig{Region: region, InstanceType: poolInstanceType,
-			AllowBlockPublicAccess: allowBlockPublicAccess}, nil, os.Stderr); err != nil {
+			AllowBlockPublicAccess: allowBlockPublicAccess}, os.Stderr); err != nil {
 			return err
 		}
 		account, err := awsClient.GetAccountID(ctx)

@@ -135,7 +135,7 @@ func launchWithBatchQueue(ctx context.Context, plat *platform.Platform, auditLog
 
 	// VPC Block Public Access (#1691), before the queue upload, the key pair
 	// and the role, none of which Launch's own check would undo.
-	if err := preflightBlockPublicAccess(ctx, awsClient, launchConfig, nil, os.Stderr); err != nil {
+	if err := preflightBlockPublicAccess(ctx, awsClient, launchConfig, os.Stderr); err != nil {
 		return err
 	}
 

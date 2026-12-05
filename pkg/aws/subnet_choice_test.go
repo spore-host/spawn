@@ -13,11 +13,11 @@ import (
 // right answer.
 func subnetsInTwoVPCs() []fakeSubnet {
 	return []fakeSubnet{
-		{"subnet-0ccc", "vpc-a", "us-west-2a", 200},
-		{"subnet-0zzz", "vpc-a", "us-west-2a", 50},
-		{"subnet-0bbb", "vpc-a", "us-west-2a", 200},
-		{"subnet-0aaa", "vpc-a", "us-west-2b", 4000},
-		{"subnet-0000", "vpc-b", "us-west-2a", 4000},
+		{id: "subnet-0ccc", vpc: "vpc-a", az: "us-west-2a", free: 200},
+		{id: "subnet-0zzz", vpc: "vpc-a", az: "us-west-2a", free: 50},
+		{id: "subnet-0bbb", vpc: "vpc-a", az: "us-west-2a", free: 200},
+		{id: "subnet-0aaa", vpc: "vpc-a", az: "us-west-2b", free: 4000},
+		{id: "subnet-0000", vpc: "vpc-b", az: "us-west-2a", free: 4000},
 	}
 }
 
@@ -39,7 +39,7 @@ func TestSubnetInAZPicksMostFreeThenLowestID(t *testing.T) {
 		}
 	}
 	// A clear winner on free IPs beats a lower ID.
-	f := &fakeEC2{subnets: []fakeSubnet{{"subnet-01", "vpc-a", "us-west-2a", 10}, {"subnet-09", "vpc-a", "us-west-2a", 11}}}
+	f := &fakeEC2{subnets: []fakeSubnet{{id: "subnet-01", vpc: "vpc-a", az: "us-west-2a", free: 10}, {id: "subnet-09", vpc: "vpc-a", az: "us-west-2a", free: 11}}}
 	if got, err := newFakeEC2Client(t, f).GetSubnetForAZ(context.Background(), "us-west-2", "us-west-2a", "vpc-a"); err != nil || got != "subnet-09" {
 		t.Errorf("GetSubnetForAZ = %q, %v; want subnet-09 (more free IPs)", got, err)
 	}

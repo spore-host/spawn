@@ -524,7 +524,7 @@ func runLaunchPipeline(cmd *cobra.Command, args []string) error {
 // pipelineBPACheck is aws.Client.CheckLaunchBlockPublicAccess. A seam so
 // tests need no AWS.
 var pipelineBPACheck = func(ctx context.Context, client *spawnaws.Client, cfg spawnaws.LaunchConfig) (spawnaws.BPACheck, error) {
-	return client.CheckLaunchBlockPublicAccess(ctx, cfg, nil)
+	return client.CheckLaunchBlockPublicAccess(ctx, cfg)
 }
 
 // warnPipelineBlockPublicAccess warns, per stage region, image and EFA

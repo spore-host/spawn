@@ -261,7 +261,7 @@ func (p *awsProber) VPCAndSubnet(ctx context.Context) (string, error) {
 // BlockPublicAccess checks the region's VPC Block Public Access against a
 // default launch: a public IP in a default subnet of the default VPC (#1691).
 func (p *awsProber) BlockPublicAccess(ctx context.Context) (string, error) {
-	check, err := p.client.CheckLaunchBlockPublicAccess(ctx, aws.LaunchConfig{Region: p.cfg.Region}, nil)
+	check, err := p.client.CheckLaunchBlockPublicAccess(ctx, aws.LaunchConfig{Region: p.cfg.Region})
 	return bpaVerdict(check, err)
 }
 

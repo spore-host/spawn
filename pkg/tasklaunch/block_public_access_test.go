@@ -25,7 +25,7 @@ func (f *bpaAWS) CreateS3BucketIfNotExists(context.Context, string, string) erro
 	return nil
 }
 
-func (f *bpaAWS) PreflightBlockPublicAccess(_ context.Context, cfg *aws.LaunchConfig, _ []string, _ io.Writer) (aws.BPACheck, error) {
+func (f *bpaAWS) PreflightBlockPublicAccess(_ context.Context, cfg *aws.LaunchConfig, _ io.Writer) (aws.BPACheck, error) {
 	f.checked = append(f.checked, *cfg)
 	if cfg.AllowBlockPublicAccess {
 		return aws.BPACheck{}, nil

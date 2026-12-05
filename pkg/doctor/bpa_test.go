@@ -91,7 +91,8 @@ func TestBPAVerdict(t *testing.T) {
 	bpa := aws.BlockPublicAccess{Region: "us-east-1", Mode: aws.BPAModeBlockIngress, ExclusionsAllowed: "allowed"}
 	target := aws.BPATarget{Region: "us-east-1", VPCID: "vpc-def", Subnets: []string{"subnet-a"}}
 
-	blocked := aws.CheckPublicIPLaunch(bpa, target)
+	// Blocked is the untouched default VPC: the one case spawn refuses.
+	blocked := aws.BPACheck{BPA: bpa, Target: target, Blocked: true}
 	detail, err := bpaVerdict(blocked, nil)
 	if !errors.Is(err, ErrBlocksDefaultLaunch) || detail != "block-ingress in us-east-1" {
 		t.Fatalf("blocked: %q, %v", detail, err)
@@ -107,19 +108,26 @@ func TestBPAVerdict(t *testing.T) {
 		!strings.Contains(err.Error(), "ec2:DescribeVpcBlockPublicAccessOptions") {
 		t.Errorf("a failed read: %v, want a non-blocking warning naming the action", err)
 	}
-	unknown := aws.CheckPublicIPLaunch(aws.BlockPublicAccess{Region: "us-east-1", Mode: "block-everything"}, target)
+	unknown := aws.BPACheck{BPA: aws.BlockPublicAccess{Region: "us-east-1", Mode: "block-everything"}, Target: target,
+		Unknown: `its mode is "block-everything", which spawn does not know the effect of`}
 	if _, err := bpaVerdict(unknown, nil); err == nil || errors.Is(err, ErrBlocksDefaultLaunch) {
 		t.Errorf("an unknown mode: %v, want a non-blocking warning", err)
 	}
-	noDefault := aws.CheckPublicIPLaunch(bpa, aws.BPATarget{Region: "us-east-1", NoDefaultVPC: true})
+	// #1691 fourth review: a default VPC that is not as AWS creates it (a
+	// VPC endpoint here) is a warning that does not block.
+	likely := aws.BPACheck{BPA: bpa, Target: target, Likely: true, Unknown: "vpc-def has VPC endpoints (vpce-1)"}
+	if _, err := bpaVerdict(likely, nil); err == nil || errors.Is(err, ErrBlocksDefaultLaunch) || !strings.Contains(err.Error(), "cannot be sure") {
+		t.Errorf("not the untouched default VPC: %v, want a non-blocking warning", err)
+	}
+	noDefault := aws.BPACheck{BPA: bpa, Target: aws.BPATarget{Region: "us-east-1", NoDefaultVPC: true}}
 	if _, err := bpaVerdict(noDefault, nil); err == nil || errors.Is(err, ErrBlocksDefaultLaunch) || !strings.Contains(err.Error(), "no default VPC") {
 		t.Errorf("BPA on, no default VPC: %v", err)
 	}
-	noSubnet := aws.CheckPublicIPLaunch(bpa, aws.BPATarget{Region: "us-east-1", VPCID: "vpc-def", NoDefaultSubnet: true})
+	noSubnet := aws.BPACheck{BPA: bpa, Target: aws.BPATarget{Region: "us-east-1", VPCID: "vpc-def", NoDefaultSubnet: true}}
 	if _, err := bpaVerdict(noSubnet, nil); err == nil || errors.Is(err, ErrBlocksDefaultLaunch) || !strings.Contains(err.Error(), "no default subnet in the default VPC vpc-def") {
 		t.Errorf("BPA on, no default subnet: %v, want a warning that does not blame BPA for the missing subnet", err)
 	}
-	if detail, err := bpaVerdict(aws.CheckPublicIPLaunch(aws.BlockPublicAccess{Region: "us-east-1", Mode: aws.BPAModeOff}, target), nil); err != nil || detail != "off in us-east-1" {
+	if detail, err := bpaVerdict(aws.BPACheck{BPA: aws.BlockPublicAccess{Region: "us-east-1", Mode: aws.BPAModeOff}, Target: target}, nil); err != nil || detail != "off in us-east-1" {
 		t.Errorf("off: %q, %v", detail, err)
 	}
 }

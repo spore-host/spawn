@@ -29,7 +29,7 @@ func stubBlockPublicAccess(t *testing.T, err error) *[]aws.LaunchConfig {
 	t.Helper()
 	var seen []aws.LaunchConfig
 	prev := preflightBlockPublicAccessFor
-	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, cfg *aws.LaunchConfig, _ []string, _ io.Writer) (aws.BPACheck, error) {
+	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, cfg *aws.LaunchConfig, _ io.Writer) (aws.BPACheck, error) {
 		seen = append(seen, *cfg)
 		return aws.BPACheck{}, err
 	}
@@ -76,7 +76,7 @@ func TestBlockPublicAccessCheckRunsBeforeAnyMutatingCall(t *testing.T) {
 // subnet's network; this check leaves it alone.
 func TestBlockPublicAccessCheckLeavesNoPublicIPToTheSubnetCheck(t *testing.T) {
 	seen := stubBlockPublicAccess(t, errors.New("must not be asked"))
-	if err := preflightBlockPublicAccess(context.Background(), nil, &aws.LaunchConfig{NoPublicIP: true, SubnetID: "subnet-1"}, nil, io.Discard); err != nil {
+	if err := preflightBlockPublicAccess(context.Background(), nil, &aws.LaunchConfig{NoPublicIP: true, SubnetID: "subnet-1"}, io.Discard); err != nil {
 		t.Errorf("--no-public-ip: %v", err)
 	}
 	if len(*seen) != 0 {
@@ -89,7 +89,7 @@ func TestBlockPublicAccessCheckLeavesNoPublicIPToTheSubnetCheck(t *testing.T) {
 func TestSweepBlockPublicAccessNamesTheParameterSet(t *testing.T) {
 	var seen []string
 	prev := preflightBlockPublicAccessFor
-	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, cfg *aws.LaunchConfig, _ []string, _ io.Writer) (aws.BPACheck, error) {
+	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, cfg *aws.LaunchConfig, _ io.Writer) (aws.BPACheck, error) {
 		seen = append(seen, cfg.SubnetID)
 		if cfg.SubnetID == "subnet-blocked" {
 			return aws.BPACheck{}, aws.ErrBlockPublicAccess
@@ -254,7 +254,7 @@ func TestLaunchingCommandsCarryAllowBlockPublicAccess(t *testing.T) {
 func TestScheduleCreateChecksBlockPublicAccessAndSaysItMayGoStale(t *testing.T) {
 	var seen []bool
 	prevFor := preflightBlockPublicAccessFor
-	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, cfg *aws.LaunchConfig, _ []string, _ io.Writer) (aws.BPACheck, error) {
+	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, cfg *aws.LaunchConfig, _ io.Writer) (aws.BPACheck, error) {
 		seen = append(seen, cfg.AllowBlockPublicAccess)
 		return aws.BPACheck{BPA: aws.BlockPublicAccess{Region: "us-east-1", Mode: aws.BPAModeBlockIngress}}, nil
 	}
@@ -290,7 +290,7 @@ func TestScheduleCreateChecksBlockPublicAccessAndSaysItMayGoStale(t *testing.T) 
 func TestDetachedResumeRechecksBlockPublicAccess(t *testing.T) {
 	var seen []aws.LaunchConfig
 	prevFor := preflightBlockPublicAccessFor
-	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, cfg *aws.LaunchConfig, _ []string, _ io.Writer) (aws.BPACheck, error) {
+	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, cfg *aws.LaunchConfig, _ io.Writer) (aws.BPACheck, error) {
 		seen = append(seen, *cfg)
 		return aws.BPACheck{}, nil
 	}
@@ -324,7 +324,7 @@ func TestDetachedResumeRechecksBlockPublicAccess(t *testing.T) {
 func TestDetachedResumeHonoursTheLaunchsOverride(t *testing.T) {
 	var seen []bool
 	prevFor := preflightBlockPublicAccessFor
-	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, cfg *aws.LaunchConfig, _ []string, _ io.Writer) (aws.BPACheck, error) {
+	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, cfg *aws.LaunchConfig, _ io.Writer) (aws.BPACheck, error) {
 		seen = append(seen, cfg.AllowBlockPublicAccess)
 		return aws.BPACheck{}, nil
 	}
@@ -576,7 +576,7 @@ func TestPipelineStagesWarnOfBlockPublicAccess(t *testing.T) {
 // region where BPA is on, not once in all.
 func TestScheduleStaleWarningIsPerRegion(t *testing.T) {
 	prev := preflightBlockPublicAccessFor
-	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, cfg *aws.LaunchConfig, _ []string, _ io.Writer) (aws.BPACheck, error) {
+	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, cfg *aws.LaunchConfig, _ io.Writer) (aws.BPACheck, error) {
 		mode := aws.BPAModeBlockIngress
 		if cfg.Region == "eu-west-1" {
 			mode = aws.BPAModeOff
@@ -607,7 +607,7 @@ func TestServiceBPALinesGoToItsOutput(t *testing.T) {
 	f := &efaSubnetAWS{}
 	serveEFASubnetAWS(t, f)
 	prev := preflightBlockPublicAccessFor
-	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, _ *aws.LaunchConfig, _ []string, out io.Writer) (aws.BPACheck, error) {
+	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, _ *aws.LaunchConfig, out io.Writer) (aws.BPACheck, error) {
 		fmt.Fprintln(out, "BPA line")
 		return aws.BPACheck{}, aws.ErrBlockPublicAccess
 	}

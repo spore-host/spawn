@@ -15,24 +15,26 @@ import (
 // instance's connections through the internet gateway: a spore with a public
 // IP cannot reach S3, and retires at boot after the user has paid for it. So
 // every launch path reads the region's BPA settings before anything is
-// created and refuses a launch BPA blocks (aws.Client.PreflightBlockPublicAccess).
-// A --no-public-ip launch's NAT route and egress proxy are checked by its
-// subnet check (aws.Client.PreflightNoPublicIP), which has the subnet's
-// network in hand. aws.Client.Launch checks again, from the client's cache.
+// created (aws.Client.PreflightBlockPublicAccess). It refuses only a launch
+// into the default VPC as AWS creates it, and warns about what BPA may block
+// anywhere else. A --no-public-ip launch's NAT route and egress proxy are
+// warned about by its subnet check (aws.Client.PreflightNoPublicIP), which
+// has the subnet's network in hand. aws.Client.Launch checks again, from the
+// client's cache.
 
 // allowBlockPublicAccessFlag is the escape hatch every command that launches
 // registers (addAllowBlockPublicAccessFlag), bound to allowBlockPublicAccess:
-// aws.Client.Launch refuses a launch BPA blocks on every path, so every path
-// needs a way past it. internal/iamcoverage holds every command whose code
+// aws.Client.Launch refuses a launch BPA blocks in the untouched default VPC
+// on every path, so every path needs a way past it. internal/iamcoverage holds every command whose code
 // reaches the BPA read to registering it.
 const allowBlockPublicAccessFlag = "allow-block-public-access"
 
 // allowBlockPublicAccessUsage is the flag's help.
-const allowBlockPublicAccessUsage = "Launch even when VPC Block Public Access blocks the way the instance reaches S3 and EC2: " +
-	"its public IP's internet gateway (or, for spawn launch --no-public-ip, a NAT route or the egress proxy). " +
-	"Before anything is created spawn reads the region's BPA mode and exclusions and refuses such a launch, which would retire at boot; " +
-	"new Isengard and Merlon accounts are created with block-ingress. What BPA blocks is still printed. " +
-	"See " + aws.BlockPublicAccessDocURL
+const allowBlockPublicAccessUsage = "Launch even when spawn refuses because VPC Block Public Access blocks the instance's public IP: " +
+	"before anything is created spawn reads the region's BPA mode and exclusions, and refuses a launch with a public IP into the " +
+	"default VPC as AWS creates it when no exclusion opens it, since the instance would retire at boot (new Isengard and Merlon " +
+	"accounts are created with block-ingress). Anywhere else, and for --no-public-ip, spawn only warns, and this flag changes nothing. " +
+	"What BPA blocks is still printed. See " + aws.BlockPublicAccessDocURL
 
 // addAllowBlockPublicAccessFlag registers --allow-block-public-access on c.
 func addAllowBlockPublicAccessFlag(c *cobra.Command) {
@@ -41,20 +43,19 @@ func addAllowBlockPublicAccessFlag(c *cobra.Command) {
 
 // preflightBlockPublicAccessFor runs aws.Client.PreflightBlockPublicAccess. A
 // package-level seam so tests need no AWS.
-var preflightBlockPublicAccessFor = func(ctx context.Context, awsClient *aws.Client, config *aws.LaunchConfig, internet []string, out io.Writer) (aws.BPACheck, error) {
-	return awsClient.PreflightBlockPublicAccess(ctx, config, internet, out)
+var preflightBlockPublicAccessFor = func(ctx context.Context, awsClient *aws.Client, config *aws.LaunchConfig, out io.Writer) (aws.BPACheck, error) {
+	return awsClient.PreflightBlockPublicAccess(ctx, config, out)
 }
 
 // preflightBlockPublicAccess refuses a launch with a public IP that VPC Block
-// Public Access would block, unless --allow-block-public-access. A failed
-// read is warned about, not refused. internet are the launch's needs only a
-// NAT route meets beyond what the config names (noPublicIPInternetNeeds), for
-// a pinned subnet whose own route or endpoints may get it past BPA.
-func preflightBlockPublicAccess(ctx context.Context, awsClient *aws.Client, config *aws.LaunchConfig, internet []string, out io.Writer) error {
+// Public Access blocks in the untouched default VPC, unless
+// --allow-block-public-access, and warns about what it may block anywhere
+// else. A failed read is warned about, not refused.
+func preflightBlockPublicAccess(ctx context.Context, awsClient *aws.Client, config *aws.LaunchConfig, out io.Writer) error {
 	if config.NoPublicIP {
 		return nil
 	}
-	_, err := preflightBlockPublicAccessFor(ctx, awsClient, config, internet, out)
+	_, err := preflightBlockPublicAccessFor(ctx, awsClient, config, out)
 	return err
 }
 
@@ -72,7 +73,7 @@ func preflightSweepBlockPublicAccess(ctx context.Context, awsClient *aws.Client,
 		if indexes != nil {
 			idx = indexes[i]
 		}
-		if _, err := preflightBlockPublicAccessFor(ctx, awsClient, cfg, nil, out); err != nil {
+		if _, err := preflightBlockPublicAccessFor(ctx, awsClient, cfg, out); err != nil {
 			return fmt.Errorf("parameter set %d: %w", idx, err)
 		}
 	}
@@ -87,7 +88,7 @@ func scheduleBlockPublicAccessCheck(ctx context.Context, client *aws.Client, out
 	warned := map[string]bool{}
 	return func(cfg *aws.LaunchConfig) error {
 		cfg.AllowBlockPublicAccess = cfg.AllowBlockPublicAccess || allowBlockPublicAccess
-		check, err := preflightBlockPublicAccessFor(ctx, client, cfg, nil, out)
+		check, err := preflightBlockPublicAccessFor(ctx, client, cfg, out)
 		if err != nil {
 			return err
 		}
@@ -107,6 +108,6 @@ func scheduleBlockPublicAccessCheck(ctx context.Context, client *aws.Client, out
 // orchestrator launches it without the check.
 func detachedBlockPublicAccessCheck(ctx context.Context, client *aws.Client, out io.Writer) func(cfg *aws.LaunchConfig) error {
 	return func(cfg *aws.LaunchConfig) error {
-		return preflightBlockPublicAccess(ctx, client, cfg, nil, out)
+		return preflightBlockPublicAccess(ctx, client, cfg, out)
 	}
 }

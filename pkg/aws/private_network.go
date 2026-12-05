@@ -211,11 +211,6 @@ type PrivateNetwork struct {
 	RouteTableID string
 	// NATGatewayID is the NAT gateway the route table sends 0.0.0.0/0 to.
 	NATGatewayID string
-	// InternetGatewayID is the internet gateway (igw-) the route table sends
-	// 0.0.0.0/0 to, or "": the path VPC Block Public Access judges for an
-	// instance with a public IP (#1691). A virtual private gateway (vgw-),
-	// which the same GatewayId field can name, is not one.
-	InternetGatewayID string
 	// NATGatewaySubnetID is the NAT gateway's own subnet, which VPC Block
 	// Public Access judges its traffic by (#1691), read with
 	// ec2:DescribeNatGateways. "" when there is no NAT gateway or it could
@@ -242,13 +237,6 @@ type PrivateNetwork struct {
 	// a public IPv4 address, routed to an internet gateway: where its traffic
 	// leaves. "" when there is none, or no working NAT instance.
 	NATInstanceSubnetID string
-	// NATBlocked is why VPC Block Public Access blocks the route table's NAT
-	// gateway or NAT instance, so it is no way out after all (#1691);
-	// EgressProxyBlocked is why it blocks an egress proxy in the VPC. Both
-	// reach the internet through an internet gateway. Set by
-	// [Client.PreflightNoPublicIP] from the region's BPA settings; "" when BPA
-	// blocks neither, or was not read.
-	NATBlocked, EgressProxyBlocked string
 }
 
 // PublicSubnet is a subnet routed to an internet gateway.
@@ -314,35 +302,7 @@ func (c PrivateCheck) requireEgressProxy(cfg LaunchConfig) error {
 // hasWayOut reports whether n's route table sends 0.0.0.0/0 to a NAT gateway
 // or a working NAT instance: everything is met, internet needs included.
 func (n PrivateNetwork) hasWayOut() bool {
-	return n.NATBlocked == "" && (n.NATGatewayID != "" || (n.NATInstanceID != "" && n.NATInstanceProblem == ""))
-}
-
-// blockedByBPA reports whether VPC Block Public Access blocks one of n's ways
-// out (#1691).
-func (n PrivateNetwork) blockedByBPA() bool {
-	return n.NATBlocked != "" || n.EgressProxyBlocked != ""
-}
-
-// blockedByBPA is the check's network with only the BPA blocks a missing need
-// counted on (#1691): the NAT route, which every need without an endpoint
-// does, and the egress proxy only when a need it would have served is
-// missing because BPA blocks it. A refusal names BPA only for those.
-func (c PrivateCheck) blockedByBPA() PrivateNetwork {
-	n := c.Network
-	if c.OK() {
-		n.NATBlocked, n.EgressProxyBlocked = "", ""
-		return n
-	}
-	if n.EgressProxyBlocked != "" {
-		counted := false
-		for _, m := range c.Missing {
-			counted = counted || strings.Contains(m, n.EgressProxyBlocked)
-		}
-		if !counted {
-			n.EgressProxyBlocked = ""
-		}
-	}
-	return n
+	return n.NATGatewayID != "" || (n.NATInstanceID != "" && n.NATInstanceProblem == "")
 }
 
 // OK reports whether nothing is missing.
@@ -353,11 +313,11 @@ func (c PrivateCheck) OK() bool { return len(c.Missing) == 0 }
 // (the CLI adds the MPI bootstrap's EFA installer download). Pure.
 func CheckPrivateNetwork(n PrivateNetwork, cfg LaunchConfig, internet []string) PrivateCheck {
 	out := PrivateCheck{Network: n}
-	if n.NATGatewayID != "" && n.NATBlocked == "" {
+	if n.NATGatewayID != "" {
 		out.Met = append(out.Met, fmt.Sprintf("everything, through NAT gateway %s on route table %s", n.NATGatewayID, n.RouteTableID))
 		return out
 	}
-	if n.NATInstanceID != "" && n.NATInstanceProblem == "" && n.NATBlocked == "" {
+	if n.NATInstanceID != "" && n.NATInstanceProblem == "" {
 		out.Met = append(out.Met, fmt.Sprintf("everything, through NAT instance %s on route table %s", n.NATInstanceID, n.RouteTableID))
 		out.Warnings = append(out.Warnings, fmt.Sprintf("NAT instance %s is running, has its source/destination check off, has a public IPv4 "+
 			"address and sits in a subnet routed to an internet gateway, but spawn cannot see its own IP forwarding and iptables (masquerade) "+
@@ -366,10 +326,6 @@ func CheckPrivateNetwork(n PrivateNetwork, cfg LaunchConfig, internet []string) 
 	}
 	noNAT := "no NAT route in " + orNone(n.RouteTableID)
 	switch {
-	case n.NATBlocked != "" && n.NATGatewayID != "":
-		noNAT = "no usable NAT route in " + orNone(n.RouteTableID) + " (0.0.0.0/0 goes to NAT gateway " + n.NATGatewayID + ", but " + n.NATBlocked + ")"
-	case n.NATBlocked != "":
-		noNAT = "no usable NAT route in " + orNone(n.RouteTableID) + " (0.0.0.0/0 goes to " + n.DefaultRoute + ", but " + n.NATBlocked + ")"
 	case n.NATInstanceProblem != "":
 		noNAT += " (0.0.0.0/0 goes to " + n.DefaultRoute + ", which is not a working NAT instance: " + n.NATInstanceProblem + ")"
 	case n.DefaultRoute != "":
@@ -408,9 +364,6 @@ func CheckPrivateNetwork(n PrivateNetwork, cfg LaunchConfig, internet []string) 
 		// the list the proxy enforces, never assumed for a kind of need.
 		viaProxy := linux && egressproxy.Allowed(InternetNeedHost(need))
 		switch {
-		case viaProxy && n.EgressProxyBlocked != "":
-			out.Missing = append(out.Missing, fmt.Sprintf("internet: %s, which no VPC endpoint serves; %s, and %s",
-				need, noNAT, n.EgressProxyBlocked))
 		case viaProxy && proxy && len(n.PublicSubnets) > 0:
 			out.Met = append(out.Met, fmt.Sprintf("internet: %s, through the spawn egress proxy in %s", need, orVPC(n.VPCID)))
 			out.ViaEgressProxy = append(out.ViaEgressProxy, need)
@@ -549,17 +502,19 @@ type privateNetworkAPI interface {
 // subnet: read-only (ec2:DescribeSubnets, ec2:DescribeRouteTables,
 // ec2:DescribeVpcEndpoints, ec2:DescribeInstances for a default route to an
 // instance, and ec2:DescribeNatGateways for one to a NAT gateway), and
-// cached on the client per region and subnet.
+// cached on the client per region and subnet for bpaCacheTTL, as the BPA
+// settings are, so a long-lived caller sees a route or endpoint change
+// within a minute (#1691). A failed read is not cached.
 func (c *Client) DescribePrivateNetwork(ctx context.Context, region, subnetID string) (PrivateNetwork, error) {
 	key := region + "|" + subnetID
-	if v, ok := c.privateNets.Load(key); ok {
+	if v, ok := bpaLoad(&c.privateNets, key); ok {
 		return v.(PrivateNetwork), nil
 	}
 	n, err := describePrivateNetwork(ctx, c.regionalEC2(region), region, subnetID)
 	if err != nil {
 		return PrivateNetwork{}, err
 	}
-	c.privateNets.Store(key, n)
+	bpaStore(&c.privateNets, key, n)
 	return n, nil
 }
 
@@ -592,9 +547,6 @@ func describePrivateNetwork(ctx context.Context, api privateNetworkAPI, region, 
 	n.RouteTableID = aws.ToString(rt.RouteTableId)
 	route := defaultRoute(*rt)
 	n.NATGatewayID, n.DefaultRoute = route.nat, route.desc
-	if strings.HasPrefix(route.gateway, "igw-") {
-		n.InternetGatewayID = route.gateway
-	}
 	if n.NATGatewayID != "" {
 		n.NATGatewaySubnetID = natGatewaySubnet(ctx, api, n.NATGatewayID)
 	}
@@ -663,6 +615,54 @@ func describePrivateNetwork(ctx context.Context, api privateNetworkAPI, region, 
 		}
 	}
 	return n, nil
+}
+
+// otherRoutes are rt's routes besides local ones and one active 0.0.0.0/0
+// to an internet gateway, each as "destination -> target (state)": what
+// makes a route table other than the default VPC's as AWS creates it
+// (#1691). A more specific CIDR, a prefix list, IPv6, or a route to a NAT
+// gateway, transit gateway, virtual private gateway, peering connection,
+// interface, instance or any other target, is one. Pure.
+func otherRoutes(rt types.RouteTable) []string {
+	var out []string
+	igw := false
+	for _, r := range rt.Routes {
+		gw := aws.ToString(r.GatewayId)
+		if gw == "local" {
+			continue
+		}
+		dest := aws.ToString(r.DestinationCidrBlock)
+		if dest == "" {
+			dest = aws.ToString(r.DestinationIpv6CidrBlock)
+		}
+		if dest == "" {
+			dest = aws.ToString(r.DestinationPrefixListId)
+		}
+		active := r.State == "" || r.State == types.RouteStateActive
+		if dest == "0.0.0.0/0" && strings.HasPrefix(gw, "igw-") && active && !igw {
+			igw = true
+			continue
+		}
+		target := gw
+		for _, t := range []*string{r.NatGatewayId, r.TransitGatewayId, r.VpcPeeringConnectionId, r.NetworkInterfaceId,
+			r.InstanceId, r.EgressOnlyInternetGatewayId, r.CarrierGatewayId, r.LocalGatewayId, r.CoreNetworkArn} {
+			if target == "" {
+				target = aws.ToString(t)
+			}
+		}
+		if target == "" {
+			target = "an unnamed target"
+		}
+		entry := dest + " -> " + target
+		if !active {
+			entry += " (" + string(r.State) + ")"
+		}
+		out = append(out, entry)
+	}
+	if !igw {
+		out = append(out, "no active 0.0.0.0/0 route to an internet gateway")
+	}
+	return out
 }
 
 // natGatewaySubnet is the subnet NAT gateway id is in, or "" when it cannot
@@ -968,10 +968,12 @@ func (c *Client) PreflightNoPublicIP(ctx context.Context, cfg *LaunchConfig, int
 	}
 	// VPC Block Public Access (#1691): the NAT route and the egress proxy
 	// reach the internet through an internet gateway, which BPA can block.
-	// VPC endpoints it does not. Marked on n before the check, so a blocked
-	// NAT route is no way out; a failed read leaves n as it is, with a
-	// warning.
-	bpa := c.reportBlockPublicAccess(ctx, *cfg, &n, out)
+	// It never changes the check (#1691 fourth review): spawn cannot tell
+	// for an arbitrary network whether BPA blocks it, so what BPA may block
+	// is warned about, or added to the refusal's message. Only the egress
+	// proxy's subnets are narrowed to those an exclusion opens, which only
+	// helps.
+	bpa, blocks := c.reportBlockPublicAccess(ctx, *cfg, &n, out)
 	// The AWS CLI download is a need only where nothing else reaches the
 	// internet, and only for an image that may have no aws CLI: an image read
 	// is spent only then (#1515 phase 7).
@@ -989,6 +991,12 @@ func (c *Client) PreflightNoPublicIP(ctx context.Context, cfg *LaunchConfig, int
 		c.reportPreflightOnce(out, "⚠️  --no-public-ip: %s\n", w)
 	}
 	if check.OK() {
+		for _, why := range blocks.reliedOn(check) {
+			c.reportPreflightOnce(out, "⚠️  --no-public-ip: VPC Block Public Access may block this launch: %s, and the subnet check "+
+				"counted on it. spawn refuses only in an untouched default VPC, so it cannot be sure; if it is blocked, the instance "+
+				"cannot reach S3 or EC2 and retires at boot. To check, see the exclusions: aws ec2 describe-vpc-block-public-access-exclusions "+
+				"--region %s --max-results 100\n%s\n", why, orRegionFlag(cfg.Region), privateRemedies(blocks, bpa))
+		}
 		return check, nil
 	}
 	list := "  - " + strings.Join(check.Missing, "\n  - ")
@@ -1006,11 +1014,10 @@ func (c *Client) PreflightNoPublicIP(ctx context.Context, cfg *LaunchConfig, int
 		"Without these spored cannot enforce the TTL or cost limit, and `spawn connect` has nothing to reach. %s, "+
 		"or pass --allow-missing-endpoints to launch anyway",
 		ErrPrivateNetworkIncomplete, n.SubnetID, n.VPCID, n.AvailabilityZone, list, remedy)
-	if blocked := check.blockedByBPA(); blocked.blockedByBPA() {
-		// What BPA blocks of what this launch counted on, and what to ask
-		// the account owner for (#1691).
-		err = fmt.Errorf("%w\n\n%w: it blocks %s.\n%s\nOr %s to launch anyway",
-			err, ErrBlockPublicAccess, blockedWaysOut(blocked), privateRemedies(blocked, bpa), overrideAdvice())
+	if blocks.proxy != "" && (cfg.BootstrapEgress == BootstrapEgressProxy || check.proxyWouldServe()) {
+		// A fact for the message, not a reason for the refusal: the remedy
+		// it names may meet BPA too (#1691 fourth review).
+		err = fmt.Errorf("%w\n\nVPC Block Public Access may also block the egress proxy: %s.\n%s", err, blocks.proxy, privateRemedies(blocks, bpa))
 	}
 	return check, err
 }

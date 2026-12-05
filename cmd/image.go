@@ -216,7 +216,7 @@ func runImageImport(cmd *cobra.Command, args []string) error {
 	// minute import. Checked first, so a refusal costs nothing.
 	if !imageImportNoWarm {
 		if err := preflightBlockPublicAccess(ctx, awsClient, &aws.LaunchConfig{Region: imageImportRegion, InstanceType: imageImportWarmType,
-			TargetOS: "windows", AllowBlockPublicAccess: allowBlockPublicAccess}, nil, os.Stderr); err != nil {
+			TargetOS: "windows", AllowBlockPublicAccess: allowBlockPublicAccess}, os.Stderr); err != nil {
 			return err
 		}
 	}

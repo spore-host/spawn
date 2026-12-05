@@ -56,38 +56,53 @@ FATAL: no verified bootstrap body for spawn ...
   `resume`, `egress-proxy upgrade` and the Go library's `Launch`. A detached
   sweep is checked at `--detach`, and a detached resume before it hands the
   members to the orchestrator.
+- **When spawn refuses.** Only in the case where it can't be wrong: a launch
+  with a public IP into the default VPC as AWS creates it. All of these hold:
+  - the launch names no subnet, or names a default subnet of the default VPC;
+  - your account owns the VPC (its subnets aren't shared with you through AWS
+    RAM);
+  - BPA is `block-ingress` or `block-bidirectional`, and there's no exclusion,
+    in any state but `delete-complete`, on the VPC or a subnet in it;
+  - the subnets' route tables have only local routes and 0.0.0.0/0 to the
+    internet gateway;
+  - the VPC has no VPC endpoints.
+
+  There, nothing but the internet gateway can get the instance to S3 and EC2,
+  so it would retire at boot. The refusal names the VPC and subnets, explains
+  why, and gives the exact commands to ask for. `--allow-block-public-access`
+  launches anyway.
+- **When spawn warns.** Everywhere else. Your own VPC, a subnet you name that
+  isn't a default subnet, a shared subnet, an exclusion that isn't in effect
+  yet, a route table with any other route, or a VPC with endpoints can all give
+  the instance a way out that spawn can't judge: a transit gateway to central
+  endpoints, a private NAT gateway, a route to a firewall. So spawn warns that
+  BPA may block the launch, says why it can't be sure, shows how to check
+  (the subnet's route table, the VPC's endpoints and the exclusions), gives the
+  same remedies, and launches. So does any read that fails.
+- **`--no-public-ip` is never refused for BPA.** Its subnet check decides as it
+  always did. When BPA may block the NAT route or egress proxy the launch
+  counts on, spawn warns. When the subnet check refuses for its own reasons,
+  the message also says what BPA may block. `--allow-block-public-access`
+  changes nothing here.
 - **`spawn pipeline launch` warns but doesn't refuse.** Its stages launch
   later, into the default VPC, so it warns about each stage region where BPA
-  would block them.
-- **How it decides.** spawn refuses a launch only when it's certain BPA
-  blocks it, and warns otherwise. It reads the region's mode and exclusions
-  and works out which subnets the instance may land in. If no exclusion opens
-  them, it reads each subnet's route. It refuses only if every one of them
-  sends 0.0.0.0/0 to an internet gateway, with no other way out that BPA
-  allows. A subnet that sends 0.0.0.0/0 to a NAT gateway BPA lets through, or
-  whose VPC endpoints serve everything the instance needs, works even with a
-  public IP. A route to a transit gateway, a virtual private gateway or a
-  peering connection doesn't go through the internet gateway, so spawn warns
-  instead of refusing. It also warns when EC2 may pick a subnet that an
-  exclusion opens.
-- **What the refusal says.** It names the VPC and subnet, explains why the
-  instance can't reach S3 or EC2, and gives the exact commands to ask for. You
-  don't pay for a boot that retires.
+  may block them.
 - **`spawn schedule create` checks when you create the schedule.** Its runs
   come later and aren't checked again, so it warns you that the check can go
   stale.
-- **`spawn doctor` checks the default VPC.** While BPA blocks a default launch,
-  it warns, gives the same remedies, and doesn't print "Ready to launch".
+- **`spawn doctor` checks the default VPC.** In the refusal case it warns, gives
+  the same remedies, and doesn't print "Ready to launch". Anywhere else it
+  warns without blocking.
 - **spawn never changes BPA.** It only reads the settings. It doesn't create an
   exclusion or anything else.
 - **A read that fails doesn't stop a launch.** If your credentials can't read
-  the settings, or a subnet's route, spawn warns and launches. The reads need
-  `ec2:DescribeVpcBlockPublicAccessOptions` and
-  `ec2:DescribeVpcBlockPublicAccessExclusions`. The route read also needs
-  `ec2:DescribeRouteTables`, `ec2:DescribeVpcEndpoints` and
-  `ec2:DescribeNatGateways`. The IAM baseline grants all five. spawn
-  re-reads the settings after a minute, so a long-running caller notices a
-  new exclusion.
+  the settings, a subnet's route table or the VPC's endpoints, spawn warns and
+  launches. The reads need `ec2:DescribeVpcBlockPublicAccessOptions`,
+  `ec2:DescribeVpcBlockPublicAccessExclusions`, `ec2:DescribeSubnets`,
+  `ec2:DescribeRouteTables` and `ec2:DescribeVpcEndpoints`, and for a NAT
+  gateway's own subnet `ec2:DescribeNatGateways`. The IAM baseline grants
+  them. spawn re-reads the settings and the network after a minute, so a
+  long-running caller notices a new exclusion or route.
 
 To check a region yourself:
 
@@ -137,7 +152,8 @@ asks them to build something, so ask for the narrowest one that works.
 
    For a subnet exclusion, launch with `--subnet-id` set to that subnet. The
    exclusion takes effect a few minutes after it's created, once its state is
-   `create-complete`; spawn refuses the launch until then. If the settings are
+   `create-complete`; until then spawn warns that BPA may still block the
+   launch. If the settings are
    managed by a declarative policy that doesn't allow exclusions, the
    organization's administrator has to allow them first.
 

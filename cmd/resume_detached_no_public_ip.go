@@ -224,7 +224,7 @@ func recheckDetachedBlockPublicAccess(ctx context.Context, rec *sweep.SweepRecor
 	for _, c := range checks {
 		cfg := c.cfg
 		cfg.AllowBlockPublicAccess = allow
-		if err := preflightBlockPublicAccess(ctx, client, &cfg, nil, out); err != nil {
+		if err := preflightBlockPublicAccess(ctx, client, &cfg, out); err != nil {
 			return fmt.Errorf("parameter set %d: %w", c.index, err)
 		}
 	}
@@ -355,7 +355,6 @@ func recheckDetachedNoPublicIP(ctx context.Context, rec *sweep.SweepRecord, pf *
 	for _, c := range checks {
 		cfg := c.cfg
 		cfg.AllowMissingEndpoints = allow
-		cfg.AllowBlockPublicAccess = rec.AllowBlockPublicAccess || allowBlockPublicAccess // the launch's or resume's (#1691)
 		if _, err := preflightNoPublicIPFor(ctx, client, &cfg, nil, out); err != nil {
 			return fmt.Errorf("parameter set %d: %w", c.index, err)
 		}

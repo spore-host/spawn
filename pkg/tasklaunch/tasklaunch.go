@@ -82,7 +82,8 @@ type Deps struct {
 	Out, Warn, Verbose io.Writer
 
 	// AllowBlockPublicAccess launches a task even when VPC Block Public
-	// Access blocks its instance's way to S3 and EC2 (#1691):
+	// Access blocks its instance's public IP in the untouched default VPC,
+	// the one case spawn refuses (#1691):
 	// aws.LaunchConfig.AllowBlockPublicAccess, for every attempt.
 	AllowBlockPublicAccess bool
 }
@@ -295,16 +296,16 @@ func Launch(ctx context.Context, deps Deps, spec *taskproto.TaskSpec, region str
 // *aws.Client satisfies it; an AWS that does not (a test fake) is not
 // checked here, and the provisioner's launch checks it.
 type blockPublicAccessChecker interface {
-	PreflightBlockPublicAccess(ctx context.Context, cfg *aws.LaunchConfig, internet []string, out io.Writer) (aws.BPACheck, error)
+	PreflightBlockPublicAccess(ctx context.Context, cfg *aws.LaunchConfig, out io.Writer) (aws.BPACheck, error)
 }
 
 // *aws.Client must keep satisfying it, or no task would be checked.
 var _ blockPublicAccessChecker = (*aws.Client)(nil)
 
 // preflightBlockPublicAccess refuses, before Launch creates anything, a task
-// whose instance VPC Block Public Access would certainly block, unless
-// deps.AllowBlockPublicAccess (which prints it instead); a failed read or an
-// uncertain verdict is warned about on warn. The config is the one
+// whose instance VPC Block Public Access blocks in the untouched default VPC,
+// unless deps.AllowBlockPublicAccess (which prints it instead); what BPA may
+// block anywhere else, and a failed read, is warned about on warn. The config is the one
 // buildTaskLaunch will build, with no profile or storage yet, which the check
 // does not read. A spec it cannot build yet is left to that call to refuse.
 func preflightBlockPublicAccess(ctx context.Context, deps Deps, spec *taskproto.TaskSpec, sized *taskproto.SizeResult, region, resultsPrefix string, warn io.Writer) error {
@@ -317,7 +318,7 @@ func preflightBlockPublicAccess(ctx context.Context, deps Deps, spec *taskproto.
 		return nil
 	}
 	cfg.AllowBlockPublicAccess = deps.AllowBlockPublicAccess
-	_, err = checker.PreflightBlockPublicAccess(ctx, &cfg, nil, warn)
+	_, err = checker.PreflightBlockPublicAccess(ctx, &cfg, warn)
 	return err
 }
 

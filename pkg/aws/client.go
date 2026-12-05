@@ -255,11 +255,11 @@ type LaunchConfig struct {
 	// missing services are still listed. Without NoPublicIP it is refused.
 	AllowMissingEndpoints bool
 	// AllowBlockPublicAccess launches even when VPC Block Public Access
-	// blocks the way the instance reaches S3 and EC2 (#1691): its public IP's
-	// internet gateway, or a NoPublicIP launch's NAT route or egress proxy.
-	// What BPA blocks is still printed. Without it such a launch is refused
-	// before anything is created ([Client.PreflightBlockPublicAccess],
-	// [Client.PreflightNoPublicIP]).
+	// blocks the instance's public IP in the default VPC as AWS creates it,
+	// the one case a launch is refused for BPA (#1691,
+	// [Client.PreflightBlockPublicAccess]); what BPA blocks is still printed.
+	// Anywhere else, and for a NoPublicIP launch, BPA is only warned about,
+	// and this changes nothing.
 	AllowBlockPublicAccess bool
 	// BootstrapEgress is how a NoPublicIP launch reaches the few hosts outside
 	// AWS its bootstrap fetches from when the subnet has no NAT route (#1515):
@@ -761,7 +761,7 @@ func (c *Client) prepareLaunch(ctx context.Context, launchConfig LaunchConfig) (
 	// retire at boot. The CLI has checked already (a cache hit there); an SDK
 	// caller gets it here. A --no-public-ip launch was checked above, with its
 	// subnet's network.
-	if _, err := c.PreflightBlockPublicAccess(ctx, &launchConfig, nil, os.Stderr); err != nil {
+	if _, err := c.PreflightBlockPublicAccess(ctx, &launchConfig, os.Stderr); err != nil {
 		return nil, err
 	}
 
