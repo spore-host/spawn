@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"strings"
 	"syscall"
 
@@ -90,9 +91,16 @@ func Classify(err error) Class {
 			return Endpoint
 		}
 	}
+	// A name that does not resolve is an endpoint problem only when the
+	// endpoint is not AWS's own (one configured, or a host outside AWS's
+	// domains): a standard AWS host that does not resolve means the machine
+	// cannot reach DNS, a network problem (#1699 final review).
 	var dns *net.DNSError
 	if errors.As(err, &dns) {
-		return Endpoint
+		if customEndpoint() || !awsHost(dns.Name) {
+			return Endpoint
+		}
+		return Network
 	}
 	var netErr net.Error
 	var send *smithyhttp.RequestSendError
@@ -113,5 +121,44 @@ func Pointer(c Class) string {
 	if c == None {
 		return ""
 	}
-	return "This looks like a " + string(c) + " problem reaching AWS: run 'spawn doctor' to check your credentials, region, permissions and network."
+	article := "a "
+	if c == Endpoint {
+		article = "an "
+	}
+	return "This looks like " + article + string(c) + " problem reaching AWS: run 'spawn doctor' to check your credentials, region, permissions and network."
+}
+
+// lookupEnv is os.LookupEnv; a seam for tests.
+var lookupEnv = os.LookupEnv
+
+// environ is os.Environ; a seam for tests.
+var environ = os.Environ
+
+// customEndpoint reports whether an AWS endpoint is configured in the
+// environment (AWS_ENDPOINT_URL, or a service's AWS_ENDPOINT_URL_<SERVICE>).
+func customEndpoint() bool {
+	if v, ok := lookupEnv("AWS_ENDPOINT_URL"); ok && v != "" {
+		return true
+	}
+	for _, kv := range environ() {
+		if k, v, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "AWS_ENDPOINT_URL_") && v != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// awsDomains are the DNS suffixes of AWS's own service endpoints, in every
+// partition.
+var awsDomains = []string{".amazonaws.com", ".amazonaws.com.cn", ".api.aws", ".c2s.ic.gov", ".sc2s.sgov.gov", ".cloud.adc-e.uk", ".csp.hci.ic.gov"}
+
+// awsHost reports whether host is an AWS service endpoint's.
+func awsHost(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	for _, d := range awsDomains {
+		if strings.HasSuffix(host, d) {
+			return true
+		}
+	}
+	return false
 }

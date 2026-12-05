@@ -442,7 +442,9 @@ field LaunchSettingsVolume.SnapshotID string
 field LifecyclePolicyStatus.ARN string
 field LifecyclePolicyStatus.Account string
 field LifecyclePolicyStatus.Attached *bool
+field LifecyclePolicyStatus.CanMark *bool
 field LifecyclePolicyStatus.Exists bool
+field LifecyclePolicyStatus.MarkUnknown string
 field LifecyclePolicyStatus.Principal string
 field LifecyclePolicyStatus.Unknown string
 field ManagedResource.ARN string
@@ -476,6 +478,7 @@ field PrivateCheck.BPAWarnings []string
 field PrivateCheck.Met []string
 field PrivateCheck.Missing []string
 field PrivateCheck.Network PrivateNetwork
+field PrivateCheck.Unread string
 field PrivateCheck.ViaEgressProxy []string
 field PrivateCheck.Warnings []string
 field PrivateEndpoint.AvailabilityZones []string

@@ -315,3 +315,47 @@ func TestDryRunPrivateSurfacesBPAWarnings(t *testing.T) {
 		}
 	}
 }
+
+// #1699 final review, finding 1: with --allow-missing-endpoints a subnet the
+// preflight could not read is not a pass: nothing was checked, and the
+// override let a refusal through, so the dry run is "Not ready
+// (overridden)". The preflight says so (PrivateCheck.Unread).
+func TestDryRunUnreadSubnetIsNeverAPass(t *testing.T) {
+	prevP := dryRunPrivateFor
+	t.Cleanup(func() { dryRunPrivateFor = prevP })
+	dryRunPrivateFor = func(context.Context, *aws.Client, *aws.LaunchConfig) (aws.PrivateCheck, error) {
+		return aws.PrivateCheck{Unread: "could not check subnet subnet-1: UnauthorizedOperation"}, nil
+	}
+	r := &launchReadiness{}
+	finishReadiness(context.Background(), nil, &aws.LaunchConfig{Region: "us-east-1", NoPublicIP: true, SubnetID: "subnet-1", AllowMissingEndpoints: true}, r)
+	var out bytes.Buffer
+	renderReadiness(&out, r)
+	if r.Ready || !strings.HasPrefix(r.Overridden, "Not ready (overridden): spawn could not check the subnet") ||
+		strings.Contains(out.String(), "✓ subnet & endpoints") || strings.Contains(out.String(), "Ready to launch") ||
+		!strings.Contains(out.String(), "UnauthorizedOperation (--allow-missing-endpoints)") {
+		t.Errorf("an unread subnet: ready %v\n%s", r.Ready, out.String())
+	}
+}
+
+// #1699 final review, finding 6: BPA on with no default VPC or no default
+// subnet for a launch with no subnet is a warning, as the preflight's is.
+func TestDryRunBPAWithNoDefaultSubnetWarns(t *testing.T) {
+	prev := dryRunBPAFor
+	t.Cleanup(func() { dryRunBPAFor = prev })
+	bpa := aws.BlockPublicAccess{Region: "us-east-1", Mode: aws.BPAModeBlockIngress}
+	for name, target := range map[string]aws.BPATarget{
+		"no default VPC":    {Region: "us-east-1", NoDefaultVPC: true},
+		"no default subnet": {Region: "us-east-1", VPCID: "vpc-def", NoDefaultSubnet: true, AvailabilityZone: "us-east-1f"},
+	} {
+		dryRunBPAFor = func(context.Context, *aws.Client, aws.LaunchConfig) (aws.BPACheck, error) {
+			return aws.BPACheck{BPA: bpa, Target: target}, nil
+		}
+		r := &launchReadiness{}
+		finishReadiness(context.Background(), nil, &aws.LaunchConfig{Region: "us-east-1"}, r)
+		var out bytes.Buffer
+		renderReadiness(&out, r)
+		if !strings.Contains(out.String(), "⚠ VPC Block Public Access:") || strings.Contains(out.String(), "✓ VPC Block Public Access") {
+			t.Errorf("%s:\n%s", name, out.String())
+		}
+	}
+}

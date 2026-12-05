@@ -21,11 +21,14 @@ verdict line:
 it, a launch that creates or updates an instance role is refused, unless your
 credentials may create IAM policies, in which case the launch creates it.
 Doctor treats a missing boundary as a blocker only when it can show your
-credentials may not create it, using IAM's policy simulator. A boundary your
-credentials may not read is a blocker too, because a launch reads it first.
-The **user lifecycle policy**
+credentials may not create it, using IAM's policy simulator on your user, or
+on your role with its path (`iam:GetRole`), so IAM Identity Center roles
+work. A boundary your credentials may not read is a blocker too, because a
+launch reads it first. The **user lifecycle policy**
 (`spore-host/spawn-user-lifecycle`) lets launches mark the account's lifecycle
 lease. Launches work without it, but the account is never idle-torn-down.
+Doctor asks the simulator whether your launches can mark the lease, so
+AdministratorAccess, an inline policy or a permission set counts too.
 
 `spawn launch --dry-run` makes the same account checks the launch depends on:
 credentials, region, the permissions boundary (unless `--instance-profile`

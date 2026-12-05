@@ -24,7 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Errors point at doctor.** An error from an AWS call caused by your
     credentials, permissions, the network or an endpoint (an expired token,
     AccessDenied, a timeout, a DNS failure) now ends with a line pointing at
-    `spawn doctor`, even when a progress line already printed the error.
+    `spawn doctor`, even when a progress line already printed the error. An
+    AWS host name that won't resolve counts as a network problem, unless
+    you've configured an endpoint (`AWS_ENDPOINT_URL`).
   - **`spawn doctor` ends with one verdict line:** `Ready to launch`, `Not
     ready: <first blocker> (<check>)`, or `Account setup missing: run 'spawn
     setup-account' (administrator)`. `-o json` adds `verdict` and `blockers[]`
@@ -37,11 +39,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       spawn's. Without it, a launch that creates or updates an instance role is
       refused, unless your credentials may create IAM policies, in which case
       the launch creates it. So a missing boundary blocks only when spawn
-      simulates `iam:CreatePolicy` for you and it's denied. When spawn can't
-      tell, or can't read the boundary's document, it warns. The ARNs are
-      in your credentials' partition.
-    - The user lifecycle policy: present, and attached to your role, user or
-      group where spawn can tell. Launches work without it, and spore.host's
+      simulates `iam:CreatePolicy` for you and it's denied. It simulates your
+      user, or your role with its path, read with `iam:GetRole`, so IAM
+      Identity Center roles work. The account's root user may always create
+      it. When spawn can't tell, or can't read the boundary's document, it
+      warns. The ARNs are in your credentials' partition.
+    - The user lifecycle policy: present, and whether your launches can mark
+      the account's lifecycle lease. spawn simulates the lease actions, so
+      AdministratorAccess, an inline policy or a permission set counts as well
+      as the policy itself. When it can't simulate them, it says what else
+      could grant them. Launches work without the policy, and spore.host's
       infra account doesn't use it.
   - **`spawn launch --dry-run` checks account readiness:** credentials, region,
     the permissions boundary, VPC Block Public Access, and the subnet and
@@ -53,9 +60,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     and network ACLs, the boot itself), and `Ready to launch`. For VPC Block
     Public Access it says `Not ready` only in the case a launch is refused, the
     untouched default VPC; anywhere else, and with `--no-public-ip`, what BPA
-    may block is a warning. A blocker that `--allow-block-public-access` or
+    may block is a warning, as is BPA with no default VPC or subnet to land
+    in. A blocker that `--allow-block-public-access` or
     `--allow-missing-endpoints` lets through is reported as `Not ready
-    (overridden): …`. `-o json` adds `readiness`.
+    (overridden): …`, and so is a subnet spawn couldn't read: that's never a
+    pass. `-o json` adds `readiness`.
 
 - **`--allow-block-public-access`**, on every command that launches (#1691).
   When spawn refuses a launch because VPC Block Public Access blocks it

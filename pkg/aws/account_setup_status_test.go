@@ -9,6 +9,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
+
+	"github.com/spore-host/spawn/pkg/lifecyclemark"
 )
 
 // fakeSetupIAM answers the account-setup reads (#1699).
@@ -27,6 +29,23 @@ type fakeSetupIAM struct {
 	simulate  string
 	simErr    error
 	simSource string
+	// simulateFor answers a simulation of that action instead of simulate;
+	// simActions records the actions each simulation asked about.
+	simulateFor map[string]string
+	simActions  [][]string
+	// roles answers GetRole with that ARN, by role name; absent is
+	// AccessDenied. getRoleCalls counts the calls.
+	roles        map[string]string
+	getRoleCalls int
+}
+
+func (f *fakeSetupIAM) GetRole(_ context.Context, in *iam.GetRoleInput, _ ...func(*iam.Options)) (*iam.GetRoleOutput, error) {
+	f.getRoleCalls++
+	a, ok := f.roles[aws.ToString(in.RoleName)]
+	if !ok {
+		return nil, errors.New("AccessDenied")
+	}
+	return &iam.GetRoleOutput{Role: &iamtypes.Role{Arn: aws.String(a), RoleName: in.RoleName}}, nil
 }
 
 func (f *fakeSetupIAM) GetPolicyVersion(_ context.Context, in *iam.GetPolicyVersionInput, _ ...func(*iam.Options)) (*iam.GetPolicyVersionOutput, error) {
@@ -39,10 +58,19 @@ func (f *fakeSetupIAM) GetPolicyVersion(_ context.Context, in *iam.GetPolicyVers
 
 func (f *fakeSetupIAM) SimulatePrincipalPolicy(_ context.Context, in *iam.SimulatePrincipalPolicyInput, _ ...func(*iam.Options)) (*iam.SimulatePrincipalPolicyOutput, error) {
 	f.simSource = aws.ToString(in.PolicySourceArn)
+	f.simActions = append(f.simActions, in.ActionNames)
 	if f.simErr != nil {
 		return nil, f.simErr
 	}
-	return &iam.SimulatePrincipalPolicyOutput{EvaluationResults: []iamtypes.EvaluationResult{{EvalDecision: iamtypes.PolicyEvaluationDecisionType(f.simulate)}}}, nil
+	var out []iamtypes.EvaluationResult
+	for _, a := range in.ActionNames {
+		d := f.simulate
+		if v, ok := f.simulateFor[a]; ok {
+			d = v
+		}
+		out = append(out, iamtypes.EvaluationResult{EvalActionName: aws.String(a), EvalDecision: iamtypes.PolicyEvaluationDecisionType(d)})
+	}
+	return &iam.SimulatePrincipalPolicyOutput{EvaluationResults: out}, nil
 }
 
 func (f *fakeSetupIAM) GetPolicy(_ context.Context, in *iam.GetPolicyInput, _ ...func(*iam.Options)) (*iam.GetPolicyOutput, error) {
@@ -127,7 +155,9 @@ func TestBoundaryCreatable(t *testing.T) {
 		{"implicitly denied", &fakeSetupIAM{simulate: "implicitDeny"}, role, boolp(false), "arn:aws:iam::111122223333:role/Dev"},
 		{"a user", &fakeSetupIAM{simulate: "explicitDeny"}, "arn:aws:iam::111122223333:user/team/dev", boolp(false), "arn:aws:iam::111122223333:user/team/dev"},
 		{"the simulation refused", &fakeSetupIAM{simErr: errors.New("AccessDenied")}, role, nil, "arn:aws:iam::111122223333:role/Dev"},
-		{"root", &fakeSetupIAM{simulate: "allowed"}, "arn:aws:iam::111122223333:root", nil, ""},
+		// #1699 final review, finding 7: the root user may create it, and
+		// the simulator cannot simulate root.
+		{"root", &fakeSetupIAM{simulate: "implicitDeny"}, "arn:aws:iam::111122223333:root", boolp(true), ""},
 	} {
 		got, why := boundaryCreatable(context.Background(), c.api, "111122223333", c.caller)
 		if (got == nil) != (c.want == nil) || (got != nil && *got != *c.want) || c.api.simSource != c.wantFrom {
@@ -168,7 +198,7 @@ func TestLifecyclePolicyStatus(t *testing.T) {
 		{name: "root", api: &fakeSetupIAM{policies: present}, caller: "arn:aws:iam::111122223333:root", exists: true},
 	}
 	for _, c := range cases {
-		s, err := lifecyclePolicyStatus(context.Background(), c.api, acct, c.caller)
+		s, err := lifecyclePolicyStatus(context.Background(), c.api, "us-east-1", acct, c.caller)
 		if s.Account != acct {
 			t.Errorf("%s: status names account %q", c.name, s.Account)
 		}
@@ -205,10 +235,10 @@ func TestAccountSetupReadsUseTheCallersPartition(t *testing.T) {
 	if got, _ := boundaryCreatable(context.Background(), api, acct, gov); got == nil || api.simSource != "arn:aws-us-gov:iam::"+acct+":role/Dev" {
 		t.Errorf("simulated %q, want the GovCloud role", api.simSource)
 	}
-	if got := principalSourceARN("aws-cn", acct, "arn:aws-cn:iam::"+acct+":user/dev"); got != "arn:aws-cn:iam::"+acct+":user/dev" {
+	if got, _ := principalSourceARN(context.Background(), &fakeSetupIAM{}, "aws-cn", acct, "arn:aws-cn:iam::"+acct+":user/dev"); got != "arn:aws-cn:iam::"+acct+":user/dev" {
 		t.Errorf("user source %q", got)
 	}
-	s, _ := lifecyclePolicyStatus(context.Background(), &fakeSetupIAM{}, acct, gov)
+	s, _ := lifecyclePolicyStatus(context.Background(), &fakeSetupIAM{}, "us-gov-west-1", acct, gov)
 	if s.ARN != "arn:aws-us-gov:iam::"+acct+":policy/spore-host/spawn-user-lifecycle" {
 		t.Errorf("lifecycle policy ARN %q", s.ARN)
 	}
@@ -238,4 +268,66 @@ type noVersionIAM struct{ fakeSetupIAM }
 
 func (f *noVersionIAM) GetPolicyVersion(context.Context, *iam.GetPolicyVersionInput, ...func(*iam.Options)) (*iam.GetPolicyVersionOutput, error) {
 	return &iam.GetPolicyVersionOutput{}, nil
+}
+
+// clearRoleARNs empties the per-process role ARN cache for a test.
+func clearRoleARNs(t *testing.T) {
+	t.Helper()
+	clear := func() { roleARNs.Range(func(k, _ any) bool { roleARNs.Delete(k); return true }) }
+	clear()
+	t.Cleanup(clear)
+}
+
+// #1699 final review, finding 2: a role's simulation runs against its ARN
+// with its path, read with iam:GetRole and cached per process: every IAM
+// Identity Center role is under /aws-reserved/sso.amazonaws.com/, and IAM
+// rejects a simulation of the path-less ARN, which left the missing
+// boundary's blocker unable to fire. A GetRole that fails falls back to the
+// path-less ARN, and says so if the simulation fails too.
+func TestSimulationUsesTheRolesPath(t *testing.T) {
+	clearRoleARNs(t)
+	const acct = "111122223333"
+	sso := "arn:aws:iam::" + acct + ":role/aws-reserved/sso.amazonaws.com/us-west-2/AWSReservedSSO_Dev_0123abcd"
+	caller := "arn:aws:sts::" + acct + ":assumed-role/AWSReservedSSO_Dev_0123abcd/me@example.com"
+	api := &fakeSetupIAM{simulate: "implicitDeny", roles: map[string]string{"AWSReservedSSO_Dev_0123abcd": sso}}
+	got, why := boundaryCreatable(context.Background(), api, acct, caller)
+	if got == nil || *got || api.simSource != sso {
+		t.Fatalf("simulated %q: %v (%s), want the SSO role's ARN, with its path, and a known answer", api.simSource, got, why)
+	}
+	if _, _ = boundaryCreatable(context.Background(), api, acct, caller); api.getRoleCalls != 1 {
+		t.Errorf("%d GetRole calls for two simulations, want 1 (cached)", api.getRoleCalls)
+	}
+	denied := &fakeSetupIAM{simErr: errors.New("NoSuchEntity: role path wrong")}
+	if got, why := boundaryCreatable(context.Background(), denied, acct, "arn:aws:sts::"+acct+":assumed-role/Other/me"); got != nil ||
+		!strings.Contains(why, "role/Other") || !strings.Contains(why, "its path could not be read") {
+		t.Errorf("GetRole and the simulation refused: %v (%s)", got, why)
+	}
+}
+
+// #1699 final review, finding 5: whether this identity's launches can mark
+// the lease is IAM's simulator's answer on the lease actions, against the
+// lifecycle table, whatever grants them; the root user can.
+func TestLifecycleStatusSimulatesTheLeaseActions(t *testing.T) {
+	clearRoleARNs(t)
+	const acct = "111122223333"
+	arn := userLifecyclePolicyARN("aws", acct)
+	role := "arn:aws:sts::" + acct + ":assumed-role/Admin/s"
+	api := &fakeSetupIAM{policies: map[string]*iamtypes.Policy{arn: {}}, simulate: "allowed", roles: map[string]string{"Admin": "arn:aws:iam::" + acct + ":role/Admin"}}
+	s, err := lifecyclePolicyStatus(context.Background(), api, "us-west-2", acct, role)
+	if err != nil || s.CanMark == nil || !*s.CanMark || s.Attached == nil || *s.Attached {
+		t.Errorf("AdministratorAccess, policy unattached: %+v, %v; want CanMark", s, err)
+	}
+	if len(api.simActions) != 1 || strings.Join(api.simActions[0], ",") != strings.Join(lifecyclemark.RequiredActions, ",") {
+		t.Errorf("simulated %v, want the lease actions", api.simActions)
+	}
+	partial := &fakeSetupIAM{simulate: "allowed", simulateFor: map[string]string{"dynamodb:CreateTable": "implicitDeny"}}
+	if s, _ := lifecyclePolicyStatus(context.Background(), partial, "us-west-2", acct, role); s.Exists || s.CanMark == nil || *s.CanMark {
+		t.Errorf("one lease action denied: %+v, want CanMark false", s)
+	}
+	if s, _ := lifecyclePolicyStatus(context.Background(), &fakeSetupIAM{simErr: errors.New("denied")}, "us-west-2", acct, role); s.CanMark != nil || s.MarkUnknown == "" {
+		t.Errorf("simulation refused: %+v, want unknown with a reason", s)
+	}
+	if s, _ := lifecyclePolicyStatus(context.Background(), &fakeSetupIAM{simulate: "implicitDeny"}, "us-west-2", acct, "arn:aws:iam::"+acct+":root"); s.CanMark == nil || !*s.CanMark {
+		t.Errorf("root: %+v, want CanMark", s)
+	}
 }

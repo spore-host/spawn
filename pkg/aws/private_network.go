@@ -278,6 +278,10 @@ type PrivateCheck struct {
 	// way out the check counted on (#1699). The check never counts them.
 	BPARead     bool
 	BPAWarnings []string
+	// Unread is why the subnet's network could not be read, when
+	// LaunchConfig.AllowMissingEndpoints let the launch go on without the
+	// check: nothing was checked, so the check is not a pass (#1699).
+	Unread string
 }
 
 // proxyWouldServe reports whether a missing need names the egress proxy as
@@ -965,7 +969,7 @@ func (c *Client) PreflightNoPublicIP(ctx context.Context, cfg *LaunchConfig, int
 	if err != nil {
 		if cfg.AllowMissingEndpoints {
 			c.reportPreflightOnce(out, "⚠️  --no-public-ip: could not check subnet %s (%v); launching anyway (--allow-missing-endpoints)\n", cfg.SubnetID, err)
-			return PrivateCheck{}, nil
+			return PrivateCheck{Unread: fmt.Sprintf("could not check subnet %s: %v", cfg.SubnetID, err)}, nil
 		}
 		return PrivateCheck{}, fmt.Errorf("--no-public-ip: could not check that subnet %s can serve a private-only instance "+
 			"(it reads ec2:DescribeSubnets, ec2:DescribeRouteTables, ec2:DescribeVpcEndpoints and, for a route to an instance, "+

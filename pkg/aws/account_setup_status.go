@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
+	"github.com/spore-host/libs/lifecycle"
 
 	"github.com/spore-host/spawn/pkg/lifecyclemark"
 )
@@ -39,6 +41,7 @@ type accountSetupIAM interface {
 	GetPolicy(ctx context.Context, in *iam.GetPolicyInput, optFns ...func(*iam.Options)) (*iam.GetPolicyOutput, error)
 	GetPolicyVersion(ctx context.Context, in *iam.GetPolicyVersionInput, optFns ...func(*iam.Options)) (*iam.GetPolicyVersionOutput, error)
 	SimulatePrincipalPolicy(ctx context.Context, in *iam.SimulatePrincipalPolicyInput, optFns ...func(*iam.Options)) (*iam.SimulatePrincipalPolicyOutput, error)
+	GetRole(ctx context.Context, in *iam.GetRoleInput, optFns ...func(*iam.Options)) (*iam.GetRoleOutput, error)
 	ListAttachedRolePolicies(ctx context.Context, in *iam.ListAttachedRolePoliciesInput, optFns ...func(*iam.Options)) (*iam.ListAttachedRolePoliciesOutput, error)
 	ListAttachedUserPolicies(ctx context.Context, in *iam.ListAttachedUserPoliciesInput, optFns ...func(*iam.Options)) (*iam.ListAttachedUserPoliciesOutput, error)
 	ListGroupsForUser(ctx context.Context, in *iam.ListGroupsForUserInput, optFns ...func(*iam.Options)) (*iam.ListGroupsForUserOutput, error)
@@ -118,39 +121,84 @@ func (c *Client) BoundaryCreatable(ctx context.Context) (*bool, string) {
 }
 
 func boundaryCreatable(ctx context.Context, api accountSetupIAM, account, principalARN string) (*bool, string) {
+	if isRootCaller(principalARN) {
+		// The account's root user may do anything IAM allows, and IAM's
+		// simulator cannot simulate it (#1699 final review).
+		allowed := true
+		return &allowed, ""
+	}
 	partition := callerPartition(principalARN)
-	source := principalSourceARN(partition, account, principalARN)
+	return simulateAllowed(ctx, api, partition, account, principalARN, []string{"iam:CreatePolicy"},
+		inPartition(spawnInstanceBoundaryARN(account), partition))
+}
+
+// isRootCaller reports whether an STS caller ARN is the account's root user
+// (arn:<p>:iam::<acct>:root).
+func isRootCaller(principalARN string) bool { return strings.HasSuffix(principalARN, ":root") }
+
+// simulateAllowed reports whether the caller principalARN may make every one
+// of actions on resource (iam:SimulatePrincipalPolicy against its
+// principalSourceARN): nil when spawn cannot tell, and why. IAM's policy
+// evaluation without SCPs.
+func simulateAllowed(ctx context.Context, api accountSetupIAM, partition, account, principalARN string, actions []string, resource string) (*bool, string) {
+	source, sourceErr := principalSourceARN(ctx, api, partition, account, principalARN)
 	if source == "" {
 		return nil, fmt.Sprintf("the caller %s is neither an IAM role nor an IAM user", principalARN)
 	}
 	out, err := api.SimulatePrincipalPolicy(ctx, &iam.SimulatePrincipalPolicyInput{
 		PolicySourceArn: aws.String(source),
-		ActionNames:     []string{"iam:CreatePolicy"},
-		ResourceArns:    []string{inPartition(spawnInstanceBoundaryARN(account), partition)},
+		ActionNames:     actions,
+		ResourceArns:    []string{resource},
 	})
-	if err != nil {
+	switch {
+	case err != nil && sourceErr != nil:
+		return nil, fmt.Sprintf("iam:SimulatePrincipalPolicy for %s: %v (its path could not be read: %v)", source, err, sourceErr)
+	case err != nil:
 		return nil, fmt.Sprintf("iam:SimulatePrincipalPolicy for %s: %v", source, err)
-	}
-	if len(out.EvaluationResults) == 0 {
+	case len(out.EvaluationResults) == 0:
 		return nil, "iam:SimulatePrincipalPolicy returned no result"
 	}
-	allowed := out.EvaluationResults[0].EvalDecision == "allowed"
+	allowed := true
+	for _, r := range out.EvaluationResults {
+		allowed = allowed && r.EvalDecision == "allowed"
+	}
 	return &allowed, ""
 }
 
+// roleARNs caches each role's ARN, path included, by partition, account and
+// name, for the life of the process: a role's path cannot change.
+var roleARNs sync.Map
+
 // principalSourceARN is the IAM ARN, in partition, a simulation of the STS
-// caller principalARN runs against: its role (without the role's path,
-// which the session ARN does not carry, so a role with one cannot be
-// simulated), or its user. "" for anything else.
-func principalSourceARN(partition, account, principalARN string) string {
+// caller principalARN runs against: its user (whose ARN carries its path),
+// or its role, with the role's path read with iam:GetRole and cached, since
+// the session ARN carries only the role's name and IAM rejects a simulation
+// of a role ARN without its path (every IAM Identity Center role is under
+// /aws-reserved/sso.amazonaws.com/; #1699 final review). When GetRole fails,
+// the role's ARN without a path, which is right for a role with none, and
+// the error. "" for anything else.
+func principalSourceARN(ctx context.Context, api accountSetupIAM, partition, account, principalARN string) (string, error) {
 	switch kind, name := callerPrincipal(principalARN); kind {
 	case "role":
-		return "arn:" + partition + ":iam::" + account + ":role/" + name
+		key := partition + "|" + account + "|" + name
+		if v, ok := roleARNs.Load(key); ok {
+			return v.(string), nil
+		}
+		out, err := api.GetRole(ctx, &iam.GetRoleInput{RoleName: aws.String(name)})
+		if err != nil || out.Role == nil || aws.ToString(out.Role.Arn) == "" {
+			if err == nil {
+				err = fmt.Errorf("iam:GetRole returned no ARN for %s", name)
+			}
+			return "arn:" + partition + ":iam::" + account + ":role/" + name, fmt.Errorf("iam:GetRole %s: %w", name, err)
+		}
+		roleARN := aws.ToString(out.Role.Arn)
+		roleARNs.Store(key, roleARN)
+		return roleARN, nil
 	case "user":
 		_, res, _ := strings.Cut(principalARN, ":user/")
-		return "arn:" + partition + ":iam::" + account + ":user/" + res
+		return "arn:" + partition + ":iam::" + account + ":user/" + res, nil
 	}
-	return ""
+	return "", nil
 }
 
 // LifecyclePolicyStatus is the user lifecycle policy as the account has it,
@@ -167,6 +215,14 @@ type LifecyclePolicyStatus struct {
 	// tell, and Unknown says why.
 	Attached *bool
 	Unknown  string
+	// CanMark says whether the caller's policies allow every action a
+	// launch's lease mark makes on the lifecycle table
+	// (iam:SimulatePrincipalPolicy of lifecyclemark.RequiredActions), however
+	// they are granted: this policy, AdministratorAccess, an inline policy
+	// or a permission set (#1699 final review). nil when spawn could not
+	// tell, and MarkUnknown says why.
+	CanMark     *bool
+	MarkUnknown string
 }
 
 // UserLifecyclePolicyStatus reads the account's user lifecycle policy
@@ -180,7 +236,7 @@ func (c *Client) UserLifecyclePolicyStatus(ctx context.Context) (LifecyclePolicy
 	if err != nil {
 		return LifecyclePolicyStatus{}, fmt.Errorf("resolve the caller: %w", err)
 	}
-	return lifecyclePolicyStatus(ctx, iam.NewFromConfig(c.cfg), acct, principal)
+	return lifecyclePolicyStatus(ctx, iam.NewFromConfig(c.cfg), c.cfg.Region, acct, principal)
 }
 
 // userLifecyclePolicyARN is the user lifecycle policy's ARN in account, in
@@ -189,16 +245,19 @@ func userLifecyclePolicyARN(partition, account string) string {
 	return "arn:" + partition + ":iam::" + account + ":policy/" + lifecyclemark.UserPolicy
 }
 
-func lifecyclePolicyStatus(ctx context.Context, api accountSetupIAM, account, principalARN string) (LifecyclePolicyStatus, error) {
-	s := LifecyclePolicyStatus{Account: account, ARN: userLifecyclePolicyARN(callerPartition(principalARN), account)}
+func lifecyclePolicyStatus(ctx context.Context, api accountSetupIAM, region, account, principalARN string) (LifecyclePolicyStatus, error) {
+	partition := callerPartition(principalARN)
+	s := LifecyclePolicyStatus{Account: account, ARN: userLifecyclePolicyARN(partition, account)}
 	_, err := api.GetPolicy(ctx, &iam.GetPolicyInput{PolicyArn: aws.String(s.ARN)})
 	switch {
 	case isNoSuchEntity(err):
+		s.CanMark, s.MarkUnknown = canMarkLease(ctx, api, partition, region, account, principalARN)
 		return s, nil
 	case err != nil:
 		return s, fmt.Errorf("iam:GetPolicy %s: %w", s.ARN, err)
 	}
 	s.Exists = true
+	s.CanMark, s.MarkUnknown = canMarkLease(ctx, api, partition, region, account, principalARN)
 	kind, name := callerPrincipal(principalARN)
 	s.Principal = strings.TrimSpace(kind + " " + name)
 	var attached bool
@@ -217,6 +276,21 @@ func lifecyclePolicyStatus(ctx context.Context, api accountSetupIAM, account, pr
 	}
 	s.Attached = &attached
 	return s, nil
+}
+
+// canMarkLease is whether the caller may make every action a lease mark
+// makes on region's lifecycle table: true for the root user; else IAM's
+// simulator.
+func canMarkLease(ctx context.Context, api accountSetupIAM, partition, region, account, principalARN string) (*bool, string) {
+	if isRootCaller(principalARN) {
+		allowed := true
+		return &allowed, ""
+	}
+	if region == "" {
+		region = "us-east-1"
+	}
+	table := "arn:" + partition + ":dynamodb:" + region + ":" + account + ":table/" + lifecycle.TableName
+	return simulateAllowed(ctx, api, partition, account, principalARN, lifecyclemark.RequiredActions, table)
 }
 
 // callerPrincipal is the IAM role or user an STS caller ARN names:

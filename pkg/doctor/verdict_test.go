@@ -294,3 +294,39 @@ func TestBoundaryReadRefusalBlocks(t *testing.T) {
 		}
 	}
 }
+
+// #1699 final review, finding 5: "cannot mark the lifecycle lease" is said
+// only when IAM's simulator denies a lease action; an identity whose
+// policies grant them some other way (AdministratorAccess, an inline policy,
+// a permission set) passes; when the simulator cannot say, the wording
+// names the other grants instead of asserting.
+func TestLifecycleVerdictFollowsTheSimulatedLeaseActions(t *testing.T) {
+	arn := "arn:aws:iam::1:policy/spore-host/spawn-user-lifecycle"
+	yes, no := true, false
+	base := func(exists bool, attached, canMark *bool) aws.LifecyclePolicyStatus {
+		return aws.LifecyclePolicyStatus{ARN: arn, Exists: exists, Principal: "role dev", Attached: attached, CanMark: canMark, MarkUnknown: "SimulatePrincipalPolicy: denied"}
+	}
+	if d, err := lifecyclePolicyVerdict(base(true, &no, &yes), nil); err != nil || !strings.Contains(d, "allow every lease action") {
+		t.Errorf("unattached, but the lease actions allowed: %q, %v; want a pass", d, err)
+	}
+	if _, err := lifecyclePolicyVerdict(base(true, &no, &no), nil); !errors.Is(err, ErrSetupMissing) ||
+		!strings.Contains(err.Error(), "no other policy grants the lease actions, so this identity's launches cannot mark") {
+		t.Errorf("unattached, the lease actions denied: %v", err)
+	}
+	if _, err := lifecyclePolicyVerdict(base(true, &no, nil), nil); !errors.Is(err, ErrSetupMissing) ||
+		!strings.Contains(err.Error(), "unless another policy grants the lease actions (spawn could not tell: SimulatePrincipalPolicy: denied)") {
+		t.Errorf("unattached, the simulation refused: %v, want the softened wording", err)
+	}
+	if _, err := lifecyclePolicyVerdict(base(true, &yes, &no), nil); err == nil || errors.Is(err, ErrSetupMissing) ||
+		!strings.Contains(err.Error(), "denies it some lease actions") {
+		t.Errorf("attached, but denied: %v", err)
+	}
+	if _, err := lifecyclePolicyVerdict(base(false, nil, &yes), nil); !errors.Is(err, ErrSetupMissing) ||
+		!strings.Contains(err.Error(), "its own launches mark the account's lifecycle lease") {
+		t.Errorf("missing, the lease actions allowed: %v", err)
+	}
+	if _, err := lifecyclePolicyVerdict(base(false, nil, nil), nil); !errors.Is(err, ErrSetupMissing) ||
+		!strings.Contains(err.Error(), "unless another policy grants the lease actions") {
+		t.Errorf("missing, the simulation refused: %v", err)
+	}
+}

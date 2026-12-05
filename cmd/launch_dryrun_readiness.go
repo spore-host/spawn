@@ -215,6 +215,11 @@ func finishReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchConfig, 
 		switch {
 		case err != nil:
 			r.Checks = append(r.Checks, readinessCheck{Name: "subnet & endpoints", Status: "warn", Detail: "could not check it: " + err.Error()})
+		case check.Unread != "":
+			// The read failed, which refuses a launch, and the override let
+			// it through unchecked (#1699 final review): never a pass.
+			r.overridden("subnet & endpoints", "spawn could not check the subnet, and the launch goes ahead unchecked",
+				check.Unread+" (--allow-missing-endpoints)")
 		case !check.OK():
 			r.overridden("subnet & endpoints", "the subnet cannot reach what a private instance needs; the instance will likely retire at boot",
 				"subnet "+cfg.SubnetID+" cannot reach: "+strings.Join(check.Missing, "; ")+" (--allow-missing-endpoints)")
@@ -230,6 +235,10 @@ func finishReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchConfig, 
 			r.overridden("VPC Block Public Access", "VPC Block Public Access blocks this launch; it will likely retire at boot",
 				check.Summary()+" (--allow-block-public-access)")
 		case check.Unknown != "":
+			r.Checks = append(r.Checks, readinessCheck{Name: "VPC Block Public Access", Status: "warn", Detail: check.Summary()})
+		case check.BPA.On() && (check.Target.NoDefaultVPC || check.Target.NoDefaultSubnet):
+			// As the preflight warns: a launch with no subnet has nowhere to
+			// land, and BPA is on wherever it goes (#1699 final review).
 			r.Checks = append(r.Checks, readinessCheck{Name: "VPC Block Public Access", Status: "warn", Detail: check.Summary()})
 		default:
 			r.Checks = append(r.Checks, readinessCheck{Name: "VPC Block Public Access", Status: "pass", Detail: check.Summary()})

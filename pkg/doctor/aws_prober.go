@@ -319,25 +319,61 @@ func (p *awsProber) UserLifecyclePolicy(ctx context.Context) (string, error) {
 // lifecyclePolicyVerdict is the UserLifecyclePolicy probe's result. Pure.
 // Launches never depend on the policy: without it the account's lease is
 // not marked, so the idle teardown never judges the account (spawn#1654).
+// Whether this identity's launches can mark the lease is IAM's simulator's
+// answer on the lease actions (CanMark), not the policy's attachment, which
+// AdministratorAccess, an inline policy or a permission set can stand in
+// for; when the simulator cannot say, the wording says what else could
+// grant them (#1699 final review).
 func lifecyclePolicyVerdict(s aws.LifecyclePolicyStatus, err error) (string, error) {
+	canMark := s.CanMark != nil && *s.CanMark
+	cannotMark := s.CanMark != nil && !*s.CanMark
+	unlessOther := fmt.Sprintf("unless another policy grants the lease actions (spawn could not tell: %s)", orUnknown(s.MarkUnknown))
 	switch {
 	case err != nil:
 		return "", fmt.Errorf("could not read it (%v). Launches do not depend on it; it lets them mark the account's lifecycle lease", err)
 	case s.Account == footprintspawn.InfraAccountID:
 		// setup-account does not create it there, on purpose (spawn#1672).
 		return "not used in spore.host's infra account", nil
+	case !s.Exists && canMark:
+		return "", fmt.Errorf("%w: %s does not exist. This identity's policies allow every lease action, so its own launches "+
+			"mark the account's lifecycle lease, but other users' launches need the policy. An administrator runs `spawn setup-account`, "+
+			"which creates it", ErrSetupMissing, s.ARN)
+	case !s.Exists && cannotMark:
+		return "", fmt.Errorf("%w: %s does not exist. Launches still work, but this identity's launches cannot mark the account's "+
+			"lifecycle lease, so the idle teardown never judges the account. An administrator runs `spawn setup-account`, which "+
+			"creates it", ErrSetupMissing, s.ARN)
 	case !s.Exists:
-		return "", fmt.Errorf("%w: %s does not exist. Launches still work, but none can mark the account's lifecycle lease, so the "+
-			"idle teardown never judges the account. An administrator runs `spawn setup-account`, which creates it", ErrSetupMissing, s.ARN)
-	case s.Attached == nil:
-		// Unknown, not attached (#1699 third review): a warning.
-		return s.ARN + " exists", fmt.Errorf("spawn could not tell whether it reaches this identity: %s. Without it this "+
-			"identity's launches cannot mark the lifecycle lease", s.Unknown)
-	case !*s.Attached:
-		return "", fmt.Errorf("%w: %s exists but is not attached to %s or its groups, so this identity's launches cannot mark the "+
-			"lifecycle lease. An administrator attaches it (spawn setup-account prints how)", ErrSetupMissing, s.ARN, s.Principal)
+		return "", fmt.Errorf("%w: %s does not exist. Launches still work, but %s they cannot mark the account's lifecycle "+
+			"lease, so the idle teardown never judges the account. An administrator runs `spawn setup-account`, which creates it",
+			ErrSetupMissing, s.ARN, unlessOther)
+	case canMark && s.Attached != nil && *s.Attached:
+		return fmt.Sprintf("%s, attached to %s", s.ARN, s.Principal), nil
+	case canMark:
+		return fmt.Sprintf("%s exists; this identity's policies allow every lease action, so its launches mark the lifecycle lease", s.ARN), nil
+	case cannotMark && s.Attached != nil && *s.Attached:
+		return "", fmt.Errorf("%s is attached to %s, but IAM's policy simulator denies it some lease actions (a permissions "+
+			"boundary or an explicit deny), so its launches cannot mark the lifecycle lease", s.ARN, s.Principal)
+	case cannotMark && s.Attached != nil:
+		return "", fmt.Errorf("%w: %s exists but is not attached to %s or its groups, and no other policy grants the lease "+
+			"actions, so this identity's launches cannot mark the lifecycle lease. An administrator attaches it (spawn "+
+			"setup-account prints how)", ErrSetupMissing, s.ARN, s.Principal)
+	case s.Attached != nil && *s.Attached:
+		return fmt.Sprintf("%s, attached to %s", s.ARN, s.Principal), nil
+	case s.Attached != nil:
+		return "", fmt.Errorf("%w: %s exists but is not attached to %s or its groups, so %s this identity's launches cannot "+
+			"mark the lifecycle lease. An administrator attaches it (spawn setup-account prints how)", ErrSetupMissing, s.ARN,
+			s.Principal, unlessOther)
 	}
-	return fmt.Sprintf("%s, attached to %s", s.ARN, s.Principal), nil
+	// Unknown, not attached (#1699 third review): a warning.
+	return s.ARN + " exists", fmt.Errorf("spawn could not tell whether it reaches this identity: %s. Without it, %s, this "+
+		"identity's launches cannot mark the lifecycle lease", orUnknown(s.Unknown), unlessOther)
+}
+
+func orUnknown(s string) string {
+	if s == "" {
+		return "unknown"
+	}
+	return s
 }
 
 // BlockPublicAccess checks the region's VPC Block Public Access against a
