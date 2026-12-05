@@ -12,12 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **spawn now tells you when something is wrong, and points you at `spawn
   doctor`** (#1699). A tester's `--dry-run` passed, the launch then retired
   at boot, and `spawn list` sat silent until Ctrl-C. Nothing mentioned doctor.
-  - **A stuck hint.** An AWS call still waiting after 15 seconds prints, once,
-    `still waiting on <service> <operation> in <region>… if this hangs, run
-    'spawn doctor'`. This applies to every command, and counts from when the
-    request is signed, so an SSO login or an MFA prompt isn't counted.
-    Uploads and copies, which
-    take as long as their data, are not counted: S3's, EBS's
+  - **A stuck hint.** An AWS operation still running after 15 seconds prints,
+    once, `still waiting on <service> <operation> in <region>… if this hangs,
+    run 'spawn doctor'`. This applies to every command. The clock starts when
+    the first attempt is signed, so an SSO login or an MFA prompt isn't
+    counted, and retries and their backoff are. Uploads and copies, which
+    take as long as their data, aren't counted: S3's, EBS's
     `PutSnapshotBlock`, and Lambda's function and layer uploads. Inside
     `spawn doctor` the hint says what a hang means instead of pointing at
     doctor.
@@ -28,52 +28,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     AWS host name that won't resolve counts as a network problem, unless
     you've configured an endpoint (`AWS_ENDPOINT_URL`). A deadline spawn
     itself set doesn't count as one.
-  - **`spawn doctor` ends with one verdict line:** `Ready to launch`, `Ready
-    to launch, unverified: <what> (<check>)` when a read failed or IAM's
-    simulator couldn't answer, `Not ready: <first blocker> (<check>)`, or
-    `Account setup missing: run 'spawn setup-account' (administrator)`. It
-    says `Not ready` only when it's certain the launch would be refused. `-o json` adds `verdict` and `blockers[]`
-    beside `ready_to_launch`. VPC Block Public Access and a missing
-    permissions boundary both count as blockers, as does a boundary your
-    credentials may not read, since a launch reads it first. When a check
-    fails, a short pointer to the IAM baseline stays above the verdict.
-  - **New doctor checks for what `spawn setup-account` provisions.**
+  - **`spawn doctor` ends with one verdict line:**
+    - `Ready to launch`;
+    - `Ready to launch, unverified: <what> (<check>)`, when a read failed or
+      IAM's policy simulator couldn't answer;
+    - `Not ready: <first blocker> (<check>)`;
+    - `Account setup missing: run 'spawn setup-account' (administrator)`.
+
+    It says `Not ready` only when the launch is certain to be refused: a
+    check fails only when your credentials are refused, and a throttle, a 5xx
+    or a timeout is a warning. A RunInstances probe refused for its instance
+    type but allowed for another warns, naming the type, since yours may be
+    allowed. The IAM probe reads spored's instance profile, as the launch
+    does. `-o json` adds `verdict` and `blockers[]` beside `ready_to_launch`.
+    When a check fails, a short pointer to the IAM baseline stays above the
+    verdict.
+  - **New doctor checks for what `spawn setup-account` provisions.** Both
+    are read at the ARNs the launch and setup-account use. Those are in the
+    aws partition only for now (#1701), so with credentials elsewhere doctor
+    reports them unverified.
     - The permissions boundary: present, with the same document as this
-      spawn's. Without it, a launch that creates or updates an instance role is
-      refused, unless your credentials may create IAM policies, in which case
-      the launch creates it. So a missing boundary blocks only when spawn
-      simulates `iam:CreatePolicy` for you and it's explicitly denied. An
-      implicit deny may be a conditional allow (MFA, a source IP, a tag) the
-      simulator can't evaluate, so it only warns. It simulates your user, or
-      your role with its path, read with `iam:GetRole`, so IAM Identity
-      Center roles work. Doctor reads the boundary at the same ARN the launch
-      does. Outside the aws partition it warns that launches there aren't
-      supported yet (#1701). The account's root user may always create
-      it. When spawn can't tell, or can't read the boundary's document, it
-      warns. The ARNs are in your credentials' partition.
+      spawn's. Without it, a launch that creates or updates an instance role
+      is refused, unless your credentials may create IAM policies, in which
+      case the launch creates it. So a missing boundary blocks only when IAM's
+      policy simulator says you may not create it: an explicit or implicit
+      deny, with no condition (MFA, a source IP, a tag) left unevaluated. When
+      a condition is, or the simulator can't answer, it warns. It simulates
+      your user, or your role with its path, read with `iam:GetRole`, so IAM
+      Identity Center roles work. The account's root user may always create
+      it. A boundary your credentials may not read blocks too, since the
+      launch reads it first.
     - The user lifecycle policy: present, and whether your launches can mark
-      the account's lifecycle lease. spawn simulates the lease actions, so
-      AdministratorAccess, an inline policy or a permission set counts as well
-      as the policy itself. When it can't simulate them, it says what else
-      could grant them. Launches work without the policy, and spore.host's
-      infra account doesn't use it.
+      the account's lifecycle lease. spawn simulates the lease actions, by
+      the same rules, so AdministratorAccess, an inline policy or a
+      permission set counts as well as the policy itself. Launches work
+      without it, and spore.host's infra account doesn't use it.
   - **`spawn launch --dry-run` checks account readiness:** credentials, region,
-    the permissions boundary, VPC Block Public Access, and the subnet and
-    endpoints. The boundary is checked only when the launch would create or
-    update a role; with `--instance-profile`, or on a nested spore, it isn't
-    needed. A dry run can no longer pass when the launch would be refused. It
-    says `Not ready: …` in doctor's form, and otherwise ends with what it
-    checked, what it can't prove (capacity, the launch's own IAM writes, SCPs
-    and network ACLs, the boot itself), and `Ready to launch`. For VPC Block
-    Public Access it says `Not ready` only in the case a launch is refused, the
-    untouched default VPC; anywhere else, and with `--no-public-ip`, what BPA
-    may block is a warning, as is BPA with no default VPC or subnet to land
-    in. A blocker that `--allow-block-public-access` or
-    `--allow-missing-endpoints` lets through is reported as `Not ready
-    (overridden): …`, and so is a subnet spawn couldn't read: that's never a
-    pass. Without the override, an unreadable subnet is `Not ready`, as the
-    launch refuses it. What the dry run couldn't verify ends it with `Ready
-    to launch, unverified: …`. `-o json` adds `readiness`.
+    the permissions boundary (only when the launch would create or update a
+    role, so not with `--instance-profile` or on a nested spore), VPC Block
+    Public Access, and the subnet and endpoints. It reads what the launch
+    reads, and agrees with doctor. A dry run can no longer pass when the
+    launch would be refused: it ends with doctor's `Not ready: …` or
+    `Account setup missing` line. Otherwise it ends with what it checked,
+    what it can't prove (capacity, the launch's own IAM writes, SCPs and
+    network ACLs, the boot itself), and `Ready to launch`, or `Ready to
+    launch, unverified: …`.
+    - VPC Block Public Access is `Not ready` only where a launch is refused,
+      the untouched default VPC. Anywhere else, and with `--no-public-ip`,
+      what it may block is a warning, as is BPA with no default VPC or subnet
+      to land in.
+    - A subnet spawn couldn't read is `Not ready` when your credentials are
+      refused, and unverified for a throttle, a 5xx or a timeout. With
+      `--allow-missing-endpoints` it's `Not ready (overridden)`, never a pass.
+    - A blocker that `--allow-block-public-access` or
+      `--allow-missing-endpoints` lets through is `Not ready (overridden): …`.
+    - `-o json` adds `readiness`.
 
 ## [0.171.0] - 2026-12-05
 

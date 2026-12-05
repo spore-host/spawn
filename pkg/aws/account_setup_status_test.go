@@ -155,7 +155,7 @@ func TestBoundaryCreatable(t *testing.T) {
 		// #1699 final review: only an explicit deny is certain; an implicit
 		// one may be a conditional allow without the request's context.
 		{"explicitly denied", &fakeSetupIAM{simulate: "explicitDeny"}, role, boolp(false), "arn:aws:iam::111122223333:role/Dev"},
-		{"implicitly denied", &fakeSetupIAM{simulate: "implicitDeny"}, role, nil, "arn:aws:iam::111122223333:role/Dev"},
+		{"implicitly denied", &fakeSetupIAM{simulate: "implicitDeny"}, role, boolp(false), "arn:aws:iam::111122223333:role/Dev"},
 		{"a user", &fakeSetupIAM{simulate: "explicitDeny"}, "arn:aws:iam::111122223333:user/team/dev", boolp(false), "arn:aws:iam::111122223333:user/team/dev"},
 		{"the simulation refused", &fakeSetupIAM{simErr: errors.New("AccessDenied")}, role, nil, "arn:aws:iam::111122223333:role/Dev"},
 		// #1699 final review, finding 7: the root user may create it, and
@@ -259,32 +259,43 @@ func TestAccountSetupReadsUseTheLaunchsARNs(t *testing.T) {
 	}
 }
 
-// #1699 final review, finding 2: spawn's simulations pass no request
-// context, so only an explicit deny is a certain "may not"; an implicit
-// deny, or a result missing context values (a condition on MFA, a source
-// IP, a tag), is unknown.
+// The simulator verdict (#1699 targeted check): a result missing context is
+// unknown whatever its decision, checked first; an explicit or implicit
+// deny with nothing missing is a certain false (nothing grants it); allowed
+// is true. Every action is needed, so one certain denial makes the whole
+// false, else one unknown makes it unknown.
 func TestSimulationVerdict(t *testing.T) {
 	res := func(decision string, missing ...string) iamtypes.EvaluationResult {
 		return iamtypes.EvaluationResult{EvalActionName: aws.String("iam:CreatePolicy"),
 			EvalDecision: iamtypes.PolicyEvaluationDecisionType(decision), MissingContextValues: missing}
 	}
+	type R = []iamtypes.EvaluationResult
 	for name, c := range map[string]struct {
-		results []iamtypes.EvaluationResult
+		results R
 		want    *bool
 		why     string
 	}{
-		"allowed":                      {[]iamtypes.EvaluationResult{res("allowed")}, boolp(true), ""},
-		"explicit deny":                {[]iamtypes.EvaluationResult{res("explicitDeny")}, boolp(false), ""},
-		"implicit deny":                {[]iamtypes.EvaluationResult{res("implicitDeny")}, nil, "implicitDeny without the request's context"},
-		"implicit deny, missing MFA":   {[]iamtypes.EvaluationResult{res("implicitDeny", "aws:MultiFactorAuthPresent")}, nil, "depends on aws:MultiFactorAuthPresent"},
-		"allowed but missing context":  {[]iamtypes.EvaluationResult{res("allowed", "aws:SourceIp")}, nil, "depends on aws:SourceIp"},
-		"one explicit deny among many": {[]iamtypes.EvaluationResult{res("implicitDeny"), res("explicitDeny")}, boolp(false), ""},
-		"no result":                    {nil, nil, "returned no result"},
+		"allowed":                              {R{res("allowed")}, boolp(true), ""},
+		"explicit deny":                        {R{res("explicitDeny")}, boolp(false), ""},
+		"implicit deny":                        {R{res("implicitDeny")}, boolp(false), ""},
+		"explicit deny, missing context":       {R{res("explicitDeny", "aws:SourceIp")}, nil, "explicitDeny, but depends on aws:SourceIp"},
+		"implicit deny, missing MFA":           {R{res("implicitDeny", "aws:MultiFactorAuthPresent")}, nil, "depends on aws:MultiFactorAuthPresent"},
+		"allowed, missing context":             {R{res("allowed", "aws:PrincipalTag/team")}, nil, "depends on aws:PrincipalTag/team"},
+		"a certain deny beside an unknown":     {R{res("allowed", "aws:SourceIp"), res("implicitDeny")}, boolp(false), ""},
+		"an unknown beside allowed":            {R{res("allowed"), res("explicitDeny", "aws:RequestTag/x")}, nil, "depends on aws:RequestTag/x"},
+		"every action allowed":                 {R{res("allowed"), res("allowed")}, boolp(true), ""},
+		"a decision the simulator never gives": {R{res("maybe")}, nil, `came back "maybe"`},
+		"no result":                            {nil, nil, "returned no result"},
 	} {
 		got, why := simulationVerdict(c.results)
 		if (got == nil) != (c.want == nil) || (got != nil && *got != *c.want) || !strings.Contains(why, c.why) {
 			t.Errorf("%s: %v (%q), want %v (%q)", name, got, why, c.want, c.why)
 		}
+	}
+	// A simulator error is unknown.
+	if got, why := simulateAllowed(context.Background(), &fakeSetupIAM{simErr: errors.New("Throttling")}, "aws", "1", "arn:aws:iam::1:user/u",
+		[]string{"iam:CreatePolicy"}, "arn:aws:iam::1:policy/x"); got != nil || !strings.Contains(why, "Throttling") {
+		t.Errorf("a simulator error: %v (%q), want unknown", got, why)
 	}
 }
 
@@ -360,13 +371,24 @@ func TestLifecycleStatusSimulatesTheLeaseActions(t *testing.T) {
 		t.Errorf("one lease action explicitly denied: %+v, want CanMark false", s)
 	}
 	implicit := &fakeSetupIAM{simulate: "allowed", simulateFor: map[string]string{"dynamodb:CreateTable": "implicitDeny"}}
-	if s, _ := lifecyclePolicyStatus(context.Background(), implicit, "us-west-2", acct, role); s.CanMark != nil || !strings.Contains(s.MarkUnknown, "dynamodb:CreateTable is implicitDeny") {
-		t.Errorf("one lease action implicitly denied: %+v, want unknown", s)
+	if s, _ := lifecyclePolicyStatus(context.Background(), implicit, "us-west-2", acct, role); s.CanMark == nil || *s.CanMark {
+		t.Errorf("one lease action implicitly denied: %+v, want a certain false", s)
 	}
 	if s, _ := lifecyclePolicyStatus(context.Background(), &fakeSetupIAM{simErr: errors.New("denied")}, "us-west-2", acct, role); s.CanMark != nil || s.MarkUnknown == "" {
 		t.Errorf("simulation refused: %+v, want unknown with a reason", s)
 	}
 	if s, _ := lifecyclePolicyStatus(context.Background(), &fakeSetupIAM{simulate: "implicitDeny"}, "us-west-2", acct, "arn:aws:iam::"+acct+":root"); s.CanMark == nil || !*s.CanMark {
 		t.Errorf("root: %+v, want CanMark", s)
+	}
+}
+
+// #1699 targeted check, finding 6: outside the aws partition the lifecycle
+// status reads nothing (setup-account's ARN is in the aws partition only),
+// and says which partition it is in.
+func TestLifecycleStatusOutsideTheAWSPartition(t *testing.T) {
+	api := &fakeSetupIAM{simulate: "allowed"}
+	s, err := lifecyclePolicyStatus(context.Background(), api, "cn-north-1", "111122223333", "arn:aws-cn:sts::111122223333:assumed-role/Dev/me")
+	if err != nil || s.Partition != "aws-cn" || s.Exists || s.CanMark != nil || len(api.simActions) != 0 || api.getRoleCalls != 0 {
+		t.Errorf("%+v, %v; want nothing read", s, err)
 	}
 }

@@ -40,7 +40,7 @@ func runLaunchDryRun(ctx context.Context, out io.Writer, awsClient *aws.Client, 
 	// rather than leave "auto" unresolved in the preview.
 	// Its VPC Block Public Access and subnet checks are account readiness
 	// (#1699): a refusal there is the dry run's "Not ready".
-	if err := ensureAMIAndPreflight(ctx, awsClient, config, progress.NewQuietProgress()); err != nil {
+	if err := ensureAMIAndPreflight(withDryRun(ctx), awsClient, config, progress.NewQuietProgress()); err != nil {
 		return preflightNotReady(err)
 	}
 

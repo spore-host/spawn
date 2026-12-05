@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"syscall"
 	"testing"
@@ -116,21 +117,26 @@ func TestDNSErrorIsEndpointOnlyForACustomEndpoint(t *testing.T) {
 	}
 }
 
-// #1699 final review, finding 4: context.DeadlineExceeded has net.Error's
-// methods, so inside an OperationError it looked like a network failure. It
-// is the caller's own deadline unless a request that never got through, or
-// a real network operation, is in the chain.
+// #1699 targeted check: context.DeadlineExceeded means the request
+// context's own deadline passed, the caller's timeout, so it is not classed,
+// whatever wraps it, a RequestSendError or a dial included. A network
+// timeout of the network's own (os.ErrDeadlineExceeded, "i/o timeout")
+// stays Network.
 func TestDeadlineIsNotTheNetwork(t *testing.T) {
 	op := func(err error) error {
 		return &smithy.OperationError{ServiceID: "EC2", OperationName: "DescribeInstances", Err: err}
 	}
-	if got := Classify(op(fmt.Errorf("wait: %w", context.DeadlineExceeded))); got != None {
-		t.Errorf("a deadline inside an operation: %q, want none", got)
+	for name, err := range map[string]error{
+		"inside an operation":     op(fmt.Errorf("wait: %w", context.DeadlineExceeded)),
+		"in a RequestSendError":   op(&smithyhttp.RequestSendError{Err: context.DeadlineExceeded}),
+		"in a dial":               op(&smithyhttp.RequestSendError{Err: &net.OpError{Op: "dial", Err: context.DeadlineExceeded}}),
+		"in a credentials lookup": op(fmt.Errorf("failed to refresh cached credentials: %w", context.DeadlineExceeded)),
+	} {
+		if got := Classify(err); got != None {
+			t.Errorf("the context's deadline %s: %q, want none", name, got)
+		}
 	}
-	if got := Classify(op(&smithyhttp.RequestSendError{Err: context.DeadlineExceeded})); got != Network {
-		t.Errorf("a request that never got through by the deadline: %q, want network", got)
-	}
-	if got := Classify(op(&net.OpError{Op: "dial", Err: context.DeadlineExceeded})); got != Network {
-		t.Errorf("a dial that hit the deadline: %q, want network", got)
+	if got := Classify(op(&smithyhttp.RequestSendError{Err: &net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}})); got != Network {
+		t.Errorf("a read timeout of the network's own: %q, want network", got)
 	}
 }

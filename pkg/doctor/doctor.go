@@ -9,6 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/spore-host/spawn/pkg/aws"
+	"github.com/spore-host/spawn/pkg/awsfault"
 )
 
 // Status is the outcome of a single check.
@@ -157,6 +160,33 @@ func ClientFailedReport(err error) *Report {
 	}}}
 }
 
+// addBoundary adds the permissions boundary's check from its probe's result.
+func (r *Report) addBoundary(detail string, err error) {
+	if err == nil {
+		r.Checks = append(r.Checks, Check{Name: "permissions boundary", Status: Pass, Detail: detail})
+		return
+	}
+	c := Check{Name: "permissions boundary", Status: Warn, Detail: detail, Fix: errText(err), SetupAccount: errors.Is(err, ErrSetupMissing),
+		Unverified: unverifiedReason(err)}
+	switch {
+	case errors.Is(err, ErrBoundaryMissing):
+		c.BlocksDefaultLaunch, c.Blocker = true, "the spawn permissions boundary is missing"
+	case errors.Is(err, ErrBoundaryUnreadable):
+		c.BlocksDefaultLaunch, c.Blocker = true, ErrBoundaryUnreadable.Error()
+	}
+	r.Checks = append(r.Checks, c)
+}
+
+// BoundaryVerdict is the verdict of a report whose only check is the
+// permissions boundary, judged from what PermissionsBoundaryStatus and
+// BoundaryCreatable read: what `spawn launch --dry-run` must agree with
+// (#1699 targeted check).
+func BoundaryVerdict(s aws.BoundaryStatus, err error, creatable *bool, why string) string {
+	r := &Report{}
+	r.addBoundary(boundaryVerdict(s, err, creatable, why))
+	return r.Verdict()
+}
+
 // The verdicts (#1699).
 const (
 	VerdictReady        = "Ready to launch"
@@ -302,6 +332,21 @@ type Prober interface {
 	NitroCoverage(ctx context.Context) (detail string, err error)
 }
 
+// ErrNoSubnet is wrapped by a VPCAndSubnet probe that found nowhere to
+// launch: no default VPC and no subnet, or a default VPC with no subnet. A
+// Fail: a launch there is refused whatever (#1699 targeted check).
+var ErrNoSubnet = errors.New("no usable VPC or subnet")
+
+// refused reports whether err is these credentials being refused (awsfault
+// Permissions or Credentials): certain, so a Fail.
+func refused(err error) bool {
+	switch awsfault.Classify(err) {
+	case awsfault.Permissions, awsfault.Credentials:
+		return true
+	}
+	return false
+}
+
 // ErrMustRemove is wrapped by a probe that found something spawn must never
 // have created where it is: a Fail, not a Warn.
 var ErrMustRemove = errors.New("must be removed")
@@ -407,12 +452,23 @@ func Run(ctx context.Context, p Prober) *Report {
 	}
 
 	// Permission probes.
+	// A Fail only when these credentials are refused (awsfault Permissions
+	// or Credentials), which refuses the launch too; any other failure (a
+	// throttle, a 5xx, a timeout, an instance-type restriction) is a
+	// warning, and unverified (#1699 targeted check).
 	checkErr := func(name string, err error, fix, blocker string) {
-		if err != nil {
+		switch {
+		case err == nil:
+			add(name, Pass, "", "")
+		case errors.Is(err, ErrInstanceTypeRestricted):
+			add(name, Warn, "", errText(err))
+			r.Checks[len(r.Checks)-1].Unverified = "the instance types these credentials may launch were not checked"
+		case refused(err):
 			add(name, Fail, "", fix+": "+errText(err))
 			r.Checks[len(r.Checks)-1].Blocker = blocker
-		} else {
-			add(name, Pass, "", "")
+		default:
+			add(name, Warn, "", "could not check it: "+errText(err))
+			r.Checks[len(r.Checks)-1].Unverified = name + " could not be checked"
 		}
 	}
 	checkErr("EC2 describe permission", p.EC2Describe(ctx), "grant ec2:Describe* (see the IAM baseline)",
@@ -433,22 +489,10 @@ func Run(ctx context.Context, p Prober) *Report {
 	// refused (unless the caller may create IAM policies), so a missing
 	// boundary blocks a default launch. The user lifecycle policy only lets a
 	// launch mark the lease, which no launch depends on.
-	if detail, err := p.PermissionsBoundary(ctx); err != nil {
-		c := Check{Name: "permissions boundary", Status: Warn, Detail: detail, Fix: errText(err), SetupAccount: errors.Is(err, ErrSetupMissing),
-			Unverified: unverifiedReason(err)}
-		switch {
-		case errors.Is(err, ErrBoundaryMissing):
-			c.BlocksDefaultLaunch, c.Blocker = true, "the spawn permissions boundary is missing"
-		case errors.Is(err, ErrBoundaryUnreadable):
-			c.BlocksDefaultLaunch, c.Blocker = true, ErrBoundaryUnreadable.Error()
-		}
-		r.Checks = append(r.Checks, c)
-	} else {
-		add("permissions boundary", Pass, detail, "")
-	}
+	r.addBoundary(p.PermissionsBoundary(ctx))
 	if detail, err := p.UserLifecyclePolicy(ctx); err != nil {
 		r.Checks = append(r.Checks, Check{Name: "user lifecycle policy", Status: Warn, Detail: detail, Fix: errText(err),
-			SetupAccount: errors.Is(err, ErrSetupMissing)})
+			SetupAccount: errors.Is(err, ErrSetupMissing), Unverified: unverifiedReason(err)})
 	} else {
 		add("user lifecycle policy", Pass, detail, "")
 	}
@@ -457,13 +501,20 @@ func Run(ctx context.Context, p Prober) *Report {
 	// launches that pass --subnet-id work, and doctor cannot know whether every
 	// launch will. With no subnet anywhere in the region nothing can launch, so
 	// that stays a Fail.
-	if detail, err := p.VPCAndSubnet(ctx); errors.Is(err, ErrNoDefaultVPC) {
+	switch detail, err := p.VPCAndSubnet(ctx); {
+	case err == nil:
+		add("VPC & subnet", Pass, detail, "")
+	case errors.Is(err, ErrNoDefaultVPC):
 		add("VPC & subnet", Warn, "", errText(err)+"; pass --subnet-id on every launch (placement.subnet_id in a TaskSpec), or create a default VPC (aws ec2 create-default-vpc)")
-	} else if err != nil {
+	case errors.Is(err, ErrNoSubnet):
 		add("VPC & subnet", Fail, "", "no usable VPC/subnet in this region; create a default VPC, or a subnet to pass with --subnet-id: "+errText(err))
 		r.Checks[len(r.Checks)-1].Blocker = "the region has no usable VPC or subnet"
-	} else {
-		add("VPC & subnet", Pass, detail, "")
+	case refused(err):
+		add("VPC & subnet", Fail, "", "grant ec2:DescribeVpcs and ec2:DescribeSubnets (see the IAM baseline): "+errText(err))
+		r.Checks[len(r.Checks)-1].Blocker = "these credentials may not describe the region's VPCs and subnets"
+	default:
+		add("VPC & subnet", Warn, "", "could not check it: "+errText(err))
+		r.Checks[len(r.Checks)-1].Unverified = "the region's VPCs and subnets could not be read"
 	}
 
 	// VPC Block Public Access (#1691). New Isengard and Merlon accounts are

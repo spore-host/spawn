@@ -87,6 +87,13 @@ func preflightNoPublicIP(ctx context.Context, awsClient *aws.Client, config *aws
 		return nil
 	}
 	check, err := preflightNoPublicIPFor(ctx, awsClient, config, noPublicIPInternetNeeds(), out)
+	if err != nil && isDryRun(ctx) && errors.Is(err, aws.ErrPrivateNetworkUnread) && !boundaryReadRefused(err) {
+		// A dry run whose subnet read failed for a transient reason (a
+		// throttle, a 5xx, a timeout) goes on: the launch may read it, and
+		// the readiness section records it as unverified (#1699 targeted
+		// check).
+		return nil
+	}
 	if err != nil {
 		return err
 	}

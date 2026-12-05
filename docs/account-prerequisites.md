@@ -18,17 +18,18 @@ verdict line:
 - `Ready to launch, unverified: <what> (<check>)`: nothing is known to stop
   the launch, but a read failed or IAM's policy simulator couldn't answer.
 
-Doctor says `Not ready` only when it's certain the launch would be refused.
+Doctor says `Not ready` only when it's certain the launch would be refused:
+a permission check fails only when your credentials are refused, and a
+throttle, a 5xx or a timeout is a warning.
 
 `spawn setup-account` provisions two things. The **permissions boundary**
 (`spore-host/spawn-instance-boundary`) caps every role spawn creates. Without
 it, a launch that creates or updates an instance role is refused, unless your
 credentials may create IAM policies, in which case the launch creates it.
 Doctor treats a missing boundary as a blocker only when IAM's policy
-simulator explicitly denies your user, or your role with its path
-(`iam:GetRole`), the right to create it. An implicit deny may be a
-conditional allow (MFA, a source IP, a tag) the simulator can't evaluate, so
-it only warns. Doctor reads the boundary at the same ARN the launch does,
+simulator denies your user, or your role with its path (`iam:GetRole`), the
+right to create it, with no condition (MFA, a source IP, a tag) left
+unevaluated. When a condition is, or the simulator can't answer, it warns. Doctor reads the boundary at the same ARN the launch does,
 which is in the aws partition only for now (#1701); with credentials in
 another partition it warns. A boundary your credentials may not read is a blocker too, because a
 launch reads it first. The **user lifecycle policy**

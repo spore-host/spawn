@@ -149,12 +149,8 @@ func isRootCaller(principalARN string) bool { return strings.HasSuffix(principal
 // simulateAllowed reports whether the caller principalARN may make every one
 // of actions on resource (iam:SimulatePrincipalPolicy against its
 // principalSourceARN): nil when spawn cannot tell, and why. IAM's policy
-// evaluation without SCPs, and without the request's context: spawn passes
-// no ContextEntries, so a conditional Allow (MFA, a source IP, a request or
-// principal tag) comes back implicitDeny, or lists MissingContextValues.
-// So only an explicitDeny is a certain false; an implicitDeny, or any
-// result missing context, is unknown (#1699 final review); every action
-// allowed with nothing missing is true.
+// evaluation without SCPs, read by simulationVerdict. A simulator error is
+// unknown.
 func simulateAllowed(ctx context.Context, api accountSetupIAM, partition, account, principalARN string, actions []string, resource string) (*bool, string) {
 	source, sourceErr := principalSourceARN(ctx, api, partition, account, principalARN)
 	if source == "" {
@@ -176,8 +172,19 @@ func simulateAllowed(ctx context.Context, api accountSetupIAM, partition, accoun
 	return simulationVerdict(out.EvaluationResults)
 }
 
-// simulationVerdict is simulateAllowed's reading of a simulation's results.
-// Pure.
+// simulationVerdict is simulateAllowed's reading of a simulation's results,
+// one per action, every one of which the caller needs (#1699 final review):
+//
+//   - a result with MissingContextValues is unknown, whatever its decision,
+//     explicitDeny included: spawn passes no request context, so a
+//     condition (MFA, a source IP, a request or principal tag) was not
+//     evaluated. Checked first.
+//   - explicitDeny, or implicitDeny (nothing grants it), with no missing
+//     context, is a certain false;
+//   - allowed is true.
+//
+// Any action certainly denied makes the whole false; else any unknown makes
+// it unknown; else true. Pure.
 func simulationVerdict(results []iamtypes.EvaluationResult) (*bool, string) {
 	if len(results) == 0 {
 		return nil, "iam:SimulatePrincipalPolicy returned no result"
@@ -186,14 +193,15 @@ func simulationVerdict(results []iamtypes.EvaluationResult) (*bool, string) {
 	for _, r := range results {
 		action := aws.ToString(r.EvalActionName)
 		switch {
-		case r.EvalDecision == iamtypes.PolicyEvaluationDecisionTypeExplicitDeny:
+		case len(r.MissingContextValues) > 0:
+			unknown = append(unknown, fmt.Sprintf("%s is %s, but depends on %s, which the simulation was not given", action,
+				r.EvalDecision, strings.Join(r.MissingContextValues, ", ")))
+		case r.EvalDecision == iamtypes.PolicyEvaluationDecisionTypeExplicitDeny,
+			r.EvalDecision == iamtypes.PolicyEvaluationDecisionTypeImplicitDeny:
 			denied := false
 			return &denied, ""
-		case len(r.MissingContextValues) > 0:
-			unknown = append(unknown, fmt.Sprintf("%s depends on %s, which a simulation has not got", action, strings.Join(r.MissingContextValues, ", ")))
 		case r.EvalDecision != iamtypes.PolicyEvaluationDecisionTypeAllowed:
-			unknown = append(unknown, fmt.Sprintf("%s is %s without the request's context (a condition such as MFA or a source IP may allow it)",
-				action, r.EvalDecision))
+			unknown = append(unknown, fmt.Sprintf("%s came back %q", action, r.EvalDecision))
 		}
 	}
 	if len(unknown) > 0 {
@@ -261,6 +269,10 @@ type LifecyclePolicyStatus struct {
 	// tell, and MarkUnknown says why.
 	CanMark     *bool
 	MarkUnknown string
+	// Partition is the caller's partition. Outside aws nothing is read: the
+	// policy's ARN is setup-account's, in the aws partition only
+	// (ForeignPartitionIssue), and spawn does not mix partitions.
+	Partition string
 }
 
 // UserLifecyclePolicyStatus reads the account's user lifecycle policy
@@ -280,7 +292,10 @@ func (c *Client) UserLifecyclePolicyStatus(ctx context.Context) (LifecyclePolicy
 func lifecyclePolicyStatus(ctx context.Context, api accountSetupIAM, region, account, principalARN string) (LifecyclePolicyStatus, error) {
 	partition := callerPartition(principalARN)
 	// The ARN `spawn setup-account` creates it at, through the same function.
-	s := LifecyclePolicyStatus{Account: account, ARN: SpawnUserLifecyclePolicyARN(account)}
+	s := LifecyclePolicyStatus{Account: account, ARN: SpawnUserLifecyclePolicyARN(account), Partition: partition}
+	if partition != "aws" {
+		return s, nil
+	}
 	_, err := api.GetPolicy(ctx, &iam.GetPolicyInput{PolicyArn: aws.String(s.ARN)})
 	switch {
 	case isNoSuchEntity(err):

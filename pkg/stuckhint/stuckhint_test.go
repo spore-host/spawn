@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/ebs"
 	ebstypes "github.com/aws/aws-sdk-go-v2/service/ebs/types"
@@ -117,8 +118,8 @@ func TestMiddlewareAddsItselfOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if n := len(stack.Finalize.List()); n != 1 {
-		t.Errorf("%d finalize middlewares, want 1", n)
+	if n, m := len(stack.Initialize.List()), len(stack.Finalize.List()); n != 1 || m != 1 {
+		t.Errorf("%d initialize and %d finalize middlewares, want 1 each", n, m)
 	}
 }
 
@@ -232,5 +233,40 @@ func TestCredentialRetrievalIsNotTimed(t *testing.T) {
 	}
 	if out.String() != "" {
 		t.Errorf("slow credentials printed the stuck hint: %q", out.String())
+	}
+}
+
+// #1699 targeted check: one timer per operation, from its first signed
+// attempt: retries and their backoff count. Each attempt here fails in 40
+// ms with a 503, and from one attempt's start to the next is 100 ms, under
+// the 150 ms threshold; the operation as a whole, about 340 ms, outlasts it,
+// so the hint prints. A timer per attempt would not.
+func TestRetriesCountTowardTheHint(t *testing.T) {
+	var attempts sync.Mutex
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Lock()
+		n++
+		attempts.Unlock()
+		time.Sleep(40 * time.Millisecond)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+	var out syncBuffer
+	h := New(&out, 150*time.Millisecond)
+	c := ec2.NewFromConfig(aws.Config{Region: "us-east-1", BaseEndpoint: aws.String(srv.URL), HTTPClient: srv.Client(),
+		Credentials: credentials.NewStaticCredentialsProvider("AKID", "SECRET", ""),
+		Retryer: func() aws.Retryer {
+			return retry.NewStandard(func(o *retry.StandardOptions) {
+				o.MaxAttempts = 4
+				o.Backoff = retry.BackoffDelayerFunc(func(int, error) (time.Duration, error) { return 60 * time.Millisecond, nil })
+			})
+		},
+		APIOptions: append([]func(*middlewareStack) error(nil), h.Middleware)})
+	_, _ = c.DescribeInstances(context.Background(), &ec2.DescribeInstancesInput{})
+	attempts.Lock()
+	defer attempts.Unlock()
+	if n < 2 || !strings.Contains(out.String(), "still waiting on EC2 DescribeInstances") {
+		t.Errorf("%d attempts, printed %q; want the hint over the retries", n, out.String())
 	}
 }

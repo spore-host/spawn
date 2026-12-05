@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	smithy "github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 
@@ -34,7 +35,7 @@ func TestVerdict(t *testing.T) {
 		{name: "the tester's account: no setup-account, BPA block-ingress",
 			p:       mockProber{acct: "1", boundaryErr: boundaryMissing, bpaDetail: "block-ingress in us-east-1", bpaErr: bpaBlocked},
 			verdict: "Not ready: the spawn permissions boundary is missing (permissions boundary)", blockers: []string{"permissions boundary", "VPC Block Public Access"}},
-		{name: "a core permission fails", p: mockProber{acct: "1", ec2LaunchErr: errors.New("UnauthorizedOperation")},
+		{name: "a core permission fails", p: mockProber{acct: "1", ec2LaunchErr: denied("UnauthorizedOperation")},
 			verdict: "Not ready: these credentials may not launch EC2 instances (EC2 launch permission)", blockers: []string{"EC2 launch permission"}},
 		{name: "the lifecycle policy is missing: launches still work", p: mockProber{acct: "1", lifecycleErr: lifecycleMissing}, verdict: VerdictReady},
 		{name: "a boundary that cannot be read", p: mockProber{acct: "1", boundaryErr: errors.New("could not read it")}, verdict: VerdictReady},
@@ -157,8 +158,9 @@ func TestEveryBlockingCheckNamesItsBlocker(t *testing.T) {
 	fail := errors.New("boom")
 	shapes := []mockProber{
 		{credErr: fail},
-		{acct: "1", expectedAccount: "2", regionErr: fail, ec2DescribeErr: fail, ec2LaunchErr: fail, iamErr: fail,
-			vpcErr: errors.New("no default VPC and no subnet found"), sweepRoleErr: fmt.Errorf("%w: x", ErrMustRemove),
+		{acct: "1", expectedAccount: "2", regionErr: fail, ec2DescribeErr: denied("UnauthorizedOperation"), ec2LaunchErr: denied("UnauthorizedOperation"),
+			iamErr: denied("AccessDenied"),
+			vpcErr: fmt.Errorf("%w: no default VPC and no subnet found", ErrNoSubnet), sweepRoleErr: fmt.Errorf("%w: x", ErrMustRemove),
 			boundaryErr: fmt.Errorf("%w: x", ErrBoundaryMissing), bpaDetail: "block-ingress in us-east-1",
 			bpaErr: fmt.Errorf("%w: x", ErrBlocksDefaultLaunch)},
 		{acct: "1", boundaryErr: fmt.Errorf("%w: x", ErrBoundaryUnreadable)},
@@ -242,7 +244,7 @@ func TestFailKeepsTheIAMBaselinePointer(t *testing.T) {
 		RenderText(&text, Run(context.Background(), p))
 		return strings.Split(strings.TrimRight(text.String(), "\n"), "\n")
 	}
-	lines := render(mockProber{acct: "1", ec2LaunchErr: errors.New("UnauthorizedOperation")})
+	lines := render(mockProber{acct: "1", ec2LaunchErr: denied("UnauthorizedOperation")})
 	at := -1
 	for i, l := range lines {
 		if strings.Contains(l, "IAM baseline (docs: reference/iam-permissions)") {
@@ -358,7 +360,7 @@ func TestUnverifiedVerdict(t *testing.T) {
 		t.Errorf("creatability unknown: %q", v)
 	}
 	// A blocker still wins.
-	if v := Run(context.Background(), mockProber{acct: "1", boundaryErr: unknown, ec2LaunchErr: errors.New("UnauthorizedOperation")}).Verdict(); !strings.HasPrefix(v, "Not ready: ") {
+	if v := Run(context.Background(), mockProber{acct: "1", boundaryErr: unknown, ec2LaunchErr: denied("UnauthorizedOperation")}).Verdict(); !strings.HasPrefix(v, "Not ready: ") {
 		t.Errorf("a blocker and an unverified check: %q", v)
 	}
 }
@@ -374,5 +376,124 @@ func TestBoundaryVerdictOutsideTheAWSPartition(t *testing.T) {
 	}
 	if _, err := boundaryVerdict(aws.BoundaryStatus{ARN: "arn:aws:iam::1:policy/b", Exists: true, Matches: &yes, Partition: "aws"}, nil, nil, ""); err != nil {
 		t.Errorf("aws: %v", err)
+	}
+}
+
+// denied is an SDK call refused for permissions, as the probes return it.
+func denied(code string) error {
+	return &smithy.OperationError{ServiceID: "EC2", OperationName: "RunInstances", Err: &smithy.GenericAPIError{Code: code, Message: "no"}}
+}
+
+// #1699 targeted check, finding 4: doctor's permission probes, and the VPC
+// probe, Fail only when these credentials are refused, which refuses the
+// launch too; a throttle, a 5xx or a timeout is a warning and unverified.
+func TestProbesFailOnlyWhenRefused(t *testing.T) {
+	throttled := &smithy.OperationError{ServiceID: "EC2", OperationName: "DescribeInstances", Err: &smithy.GenericAPIError{Code: "RequestLimitExceeded"}}
+	for _, name := range []string{"EC2 describe permission", "EC2 launch permission", "IAM instance-profile permission", "VPC & subnet"} {
+		set := func(p *mockProber, err error) {
+			switch name {
+			case "EC2 describe permission":
+				p.ec2DescribeErr = err
+			case "EC2 launch permission":
+				p.ec2LaunchErr = err
+			case "IAM instance-profile permission":
+				p.iamErr = err
+			default:
+				p.vpcErr = err
+			}
+		}
+		p := mockProber{acct: "1"}
+		set(&p, denied("AccessDenied"))
+		r := Run(context.Background(), p)
+		if c := findCheckNamed(r, name); c.Status != Fail || c.Blocker == "" || r.OK() {
+			t.Errorf("%s refused: %+v, want a Fail with a blocker", name, c)
+		}
+		p = mockProber{acct: "1"}
+		set(&p, throttled)
+		r = Run(context.Background(), p)
+		if c := findCheckNamed(r, name); c.Status != Warn || c.Unverified == "" || !r.OK() ||
+			!strings.HasPrefix(r.Verdict(), VerdictUnverifiedPrefix) {
+			t.Errorf("%s throttled: %+v, verdict %q; want a warning, unverified", name, c, r.Verdict())
+		}
+	}
+	// An instance-type restriction is a warning naming the type.
+	restricted := fmt.Errorf("%w: refused for t3.micro", ErrInstanceTypeRestricted)
+	r := Run(context.Background(), mockProber{acct: "1", ec2LaunchErr: restricted})
+	if c := findCheckNamed(r, "EC2 launch permission"); c.Status != Warn || !strings.Contains(c.Fix, "t3.micro") || !r.OK() {
+		t.Errorf("an instance-type restriction: %+v", c)
+	}
+}
+
+// The RunInstances probe tells an instance-type restriction from a refusal
+// of RunInstances itself by retrying with another type.
+func TestLaunchPermissionVerdict(t *testing.T) {
+	refusedErr := denied("UnauthorizedOperation")
+	answers := func(byType map[ec2types.InstanceType]error) func(ec2types.InstanceType) error {
+		return func(it ec2types.InstanceType) error { return byType[it] }
+	}
+	if err := launchPermissionVerdict(answers(nil)); err != nil {
+		t.Errorf("authorized: %v", err)
+	}
+	err := launchPermissionVerdict(answers(map[ec2types.InstanceType]error{probeInstanceType: refusedErr}))
+	if !errors.Is(err, ErrInstanceTypeRestricted) || !strings.Contains(err.Error(), "t3.micro") || !strings.Contains(err.Error(), "m5.large") {
+		t.Errorf("refused for the probe's type only: %v", err)
+	}
+	if err := launchPermissionVerdict(answers(map[ec2types.InstanceType]error{probeInstanceType: refusedErr, probeAltInstanceType: refusedErr})); errors.Is(err, ErrInstanceTypeRestricted) || !refused(err) {
+		t.Errorf("refused for both: %v, want the refusal", err)
+	}
+	throttled := &smithy.OperationError{ServiceID: "EC2", OperationName: "RunInstances", Err: &smithy.GenericAPIError{Code: "RequestLimitExceeded"}}
+	if err := launchPermissionVerdict(answers(map[ec2types.InstanceType]error{probeInstanceType: throttled})); !errors.Is(err, throttled) {
+		t.Errorf("throttled: %v, want it as is, without a retry", err)
+	}
+}
+
+func findCheckNamed(r *Report, name string) Check {
+	for _, c := range r.Checks {
+		if c.Name == name {
+			return c
+		}
+	}
+	return Check{}
+}
+
+// #1699 targeted check, finding 2: outside the aws partition a certain
+// blocker still wins over the partition's warning; anything else is
+// unverified, naming #1701.
+func TestBoundaryPartitionDoesNotHideABlocker(t *testing.T) {
+	no := false
+	_, err := boundaryVerdict(aws.BoundaryStatus{ARN: "arn:aws:iam::1:policy/b", Partition: "aws-us-gov"}, nil, &no, "")
+	if !errors.Is(err, ErrBoundaryMissing) || unverifiedReason(err) != "" {
+		t.Errorf("GovCloud, missing, may not create it: %v (unverified %q), want the blocker alone", err, unverifiedReason(err))
+	}
+	_, err = boundaryVerdict(aws.BoundaryStatus{ARN: "arn:aws:iam::1:policy/b", Partition: "aws-us-gov"}, nil, nil, "denied")
+	if unverifiedReason(err) != foreignPartitionReason || !errors.Is(err, ErrSetupMissing) || !strings.Contains(err.Error(), aws.ForeignPartitionIssue) {
+		t.Errorf("GovCloud, missing, cannot tell: %v (%q)", err, unverifiedReason(err))
+	}
+}
+
+// #1699 targeted check, finding 6: outside the aws partition the lifecycle
+// policy is not read, and doctor says it is unverified, as for the
+// boundary, rather than reading another partition's ARN.
+func TestLifecycleOutsideTheAWSPartition(t *testing.T) {
+	_, err := lifecyclePolicyVerdict(aws.LifecyclePolicyStatus{ARN: "arn:aws:iam::1:policy/spore-host/spawn-user-lifecycle", Partition: "aws-cn"}, nil)
+	if unverifiedReason(err) != foreignPartitionReason || !strings.Contains(err.Error(), "aws-cn partition") {
+		t.Errorf("China: %v", err)
+	}
+	r := Run(context.Background(), mockProber{acct: "1", lifecycleErr: err})
+	if v := r.Verdict(); !strings.HasPrefix(v, VerdictUnverifiedPrefix+foreignPartitionReason) {
+		t.Errorf("verdict %q", v)
+	}
+}
+
+// The RunInstances DryRun's refusal keeps the SDK error in its chain, so
+// doctor classes it as a refusal (a Fail) and not an unknown (#1699
+// targeted check).
+func TestAuthorizedOrDryRunOK(t *testing.T) {
+	err := authorizedOrDryRunOK(denied("UnauthorizedOperation"))
+	if err == nil || !refused(err) || !strings.HasPrefix(err.Error(), "UnauthorizedOperation") {
+		t.Errorf("unauthorized: %v (refused %v)", err, refused(err))
+	}
+	if err := authorizedOrDryRunOK(denied("DryRunOperation")); err != nil {
+		t.Errorf("authorized: %v", err)
 	}
 }

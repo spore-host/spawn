@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"strings"
 	"testing"
@@ -14,6 +17,7 @@ import (
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 
 	"github.com/spore-host/spawn/pkg/aws"
+	"github.com/spore-host/spawn/pkg/doctor"
 )
 
 // dryRunOn runs `spawn launch --dry-run` on the EFA subnet fake with the
@@ -73,7 +77,7 @@ func TestDryRunIsNotReadyOnTheTestersAccount(t *testing.T) {
 		t.Errorf("BPA and no setup-account: %v", err)
 	}
 	_, err = dryRunOn(t, noSetUp, nil, nil, false)
-	if err == nil || !strings.HasPrefix(err.Error(), "Not ready: the spawn permissions boundary is missing (permissions boundary)") ||
+	if err == nil || !strings.HasPrefix(err.Error(), "Account setup missing: run 'spawn setup-account' (administrator)\n\nthe spawn permissions boundary is missing (permissions boundary)") ||
 		!strings.Contains(err.Error(), "spawn setup-account") {
 		t.Errorf("no setup-account: %v", err)
 	}
@@ -147,7 +151,7 @@ func TestDryRunBoundaryBlocksOnlyWhenTheLaunchCannotCreateIt(t *testing.T) {
 			if c.refused != (err != nil) {
 				t.Fatalf("err = %v, want refused=%v", err, c.refused)
 			}
-			if c.refused && !strings.HasPrefix(err.Error(), "Not ready: the spawn permissions boundary is missing (permissions boundary)") {
+			if c.refused && !strings.HasPrefix(err.Error(), "Account setup missing: run 'spawn setup-account' (administrator)\n\nthe spawn permissions boundary is missing (permissions boundary)") {
 				t.Errorf("refusal: %v", err)
 			}
 			if c.wantOut != "" && !strings.Contains(out, c.wantOut) {
@@ -392,23 +396,126 @@ func TestDryRunWarnsOutsideTheAWSPartition(t *testing.T) {
 	gov := setUp
 	gov.Partition = "aws-us-gov"
 	out, err := dryRunOn(t, gov, nil, nil, false)
-	if err != nil || !strings.Contains(out, "⚠ partition: these credentials are in the aws-us-gov partition") ||
+	if err != nil || !strings.Contains(out, "⚠ permissions boundary: these credentials are in the aws-us-gov partition") ||
 		!strings.Contains(out, aws.ForeignPartitionIssue) || !strings.Contains(out, "Ready to launch, unverified: launches outside the aws partition") {
 		t.Errorf("GovCloud credentials: %v\n%s", err, out)
 	}
-	if out, _ := dryRunOn(t, setUp, nil, nil, false); strings.Contains(out, "partition") {
+	if out, _ := dryRunOn(t, setUp, nil, nil, false); strings.Contains(out, "partition,") || strings.Contains(out, "aws partition") {
 		t.Errorf("aws credentials warned about the partition:\n%s", out)
 	}
 }
 
-// #1699 final review, finding 6: a --no-public-ip dry run whose subnet
-// could not be read, with no override, is refused as the launch would be,
-// in the verdict form.
+// #1699 targeted check, finding 1: a --no-public-ip subnet the dry run could
+// not read is "Not ready" only when these credentials may not read it
+// (Permissions or Credentials), which refuses the launch whatever happens.
+// A throttle, a 5xx or a timeout does not stop the dry run: it goes on, and
+// the subnet is recorded as unverified.
 func TestDryRunUnreadSubnetIsNotReady(t *testing.T) {
-	raw := fmt.Errorf("--no-public-ip: could not check that subnet subnet-1: denied (%w)", aws.ErrPrivateNetworkUnread)
-	got := preflightNotReady(raw)
-	if got == nil || !strings.HasPrefix(got.Error(), "Not ready: spawn could not check the subnet, and a launch is refused without that check (subnet & endpoints)") ||
+	unread := func(code string) error {
+		sdk := &smithy.OperationError{ServiceID: "EC2", OperationName: "DescribeRouteTables", Err: &smithy.GenericAPIError{Code: code}}
+		return fmt.Errorf("--no-public-ip: could not check that subnet subnet-1: %w (%w)", sdk, aws.ErrPrivateNetworkUnread)
+	}
+	got := preflightNotReady(unread("UnauthorizedOperation"))
+	if got == nil || !strings.HasPrefix(got.Error(), "Not ready: these credentials may not read the subnet, and a launch is refused without that check (subnet & endpoints)") ||
 		!errors.Is(got, aws.ErrPrivateNetworkUnread) {
-		t.Errorf("preflightNotReady = %v", got)
+		t.Errorf("denied: %v", got)
+	}
+
+	prev := preflightNoPublicIPFor
+	t.Cleanup(func() { preflightNoPublicIPFor = prev })
+	cfg := &aws.LaunchConfig{Region: "us-east-1", NoPublicIP: true, SubnetID: "subnet-1"}
+	for code, wantStop := range map[string]bool{"Throttling": false, "InternalError": false, "UnauthorizedOperation": true} {
+		err := unread(code)
+		preflightNoPublicIPFor = func(context.Context, *aws.Client, *aws.LaunchConfig, []string, io.Writer) (aws.PrivateCheck, error) {
+			return aws.PrivateCheck{}, err
+		}
+		if got := preflightNoPublicIP(withDryRun(context.Background()), nil, cfg, io.Discard); (got != nil) != wantStop {
+			t.Errorf("%s in a dry run: %v, want stopped=%v", code, got, wantStop)
+		}
+		if got := preflightNoPublicIP(context.Background(), nil, cfg, io.Discard); got == nil {
+			t.Errorf("%s in a real launch: not refused", code)
+		}
+	}
+	// The readiness section then records the transient failure as unverified.
+	throttled := unread("Throttling")
+	prevP := dryRunPrivateFor
+	t.Cleanup(func() { dryRunPrivateFor = prevP })
+	dryRunPrivateFor = func(context.Context, *aws.Client, *aws.LaunchConfig) (aws.PrivateCheck, error) {
+		return aws.PrivateCheck{}, throttled
+	}
+	r := &launchReadiness{}
+	finishReadiness(context.Background(), nil, cfg, r)
+	var out bytes.Buffer
+	renderReadiness(&out, r)
+	if !r.Ready || !strings.HasSuffix(strings.TrimSpace(out.String()), "Ready to launch, unverified: the subnet could not be checked (subnet & endpoints)") {
+		t.Errorf("throttled subnet: ready %v\n%s", r.Ready, out.String())
+	}
+}
+
+// #1699 targeted check, finding 2: doctor and the dry run read the same
+// boundary and agree on its verdict, outside the aws partition too, where a
+// certain blocker still wins over the partition's warning.
+func TestDryRunAndDoctorAgreeOnTheBoundary(t *testing.T) {
+	gov := func(s aws.BoundaryStatus) aws.BoundaryStatus { s.Partition = "aws-us-gov"; return s }
+	for name, c := range map[string]struct {
+		status    aws.BoundaryStatus
+		creatable *bool
+	}{
+		"aws, current":                         {setUp, nil},
+		"aws, missing, may not create it":      {noSetUp, &no},
+		"aws, missing, cannot tell":            {noSetUp, nil},
+		"GovCloud, current":                    {gov(setUp), nil},
+		"GovCloud, missing, may not create it": {gov(noSetUp), &no},
+		"GovCloud, missing, cannot tell":       {gov(noSetUp), nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stubCreatable(t, c.creatable)
+			out, err := dryRunOn(t, c.status, nil, nil, false)
+			var dry string
+			if err != nil {
+				dry = strings.SplitN(err.Error(), "\n", 2)[0]
+			} else {
+				lines := strings.Split(strings.TrimSpace(out), "\n")
+				dry = lines[len(lines)-1]
+			}
+			doc := doctor.BoundaryVerdict(c.status, nil, c.creatable, "iam:SimulatePrincipalPolicy: AccessDenied")
+			if dry != doc {
+				t.Errorf("the dry run says %q, doctor %q", dry, doc)
+			}
+		})
+	}
+}
+
+// The dry run marks its context as a dry run's for ensureAMIAndPreflight,
+// so a transient subnet read records rather than stops it (#1699 targeted
+// check): the first argument of runLaunchDryRun's call is withDryRun(ctx).
+func TestDryRunMarksItsPreflight(t *testing.T) {
+	f, err := parser.ParseFile(token.NewFileSet(), "launch_dryrun.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marked := false
+	for _, d := range f.Decls {
+		fd, ok := d.(*ast.FuncDecl)
+		if !ok || fd.Name.Name != "runLaunchDryRun" {
+			continue
+		}
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "ensureAMIAndPreflight" && len(call.Args) > 0 {
+				if inner, ok := call.Args[0].(*ast.CallExpr); ok {
+					if f, ok := inner.Fun.(*ast.Ident); ok && f.Name == "withDryRun" {
+						marked = true
+					}
+				}
+			}
+			return true
+		})
+	}
+	if !marked {
+		t.Error("runLaunchDryRun does not call ensureAMIAndPreflight(withDryRun(ctx), …)")
 	}
 }

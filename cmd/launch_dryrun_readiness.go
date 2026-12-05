@@ -81,6 +81,13 @@ func notReady(reason, check string, err error) error {
 	return fmt.Errorf("Not ready: %s (%s)\n\n%w", reason, check, err)
 }
 
+// setupMissing is a dry run's refusal when what blocks the launch is what
+// `spawn setup-account` provisions: doctor's verdict line for that, then
+// the blocker and why.
+func setupMissing(reason, check string, err error) error {
+	return fmt.Errorf("%s\n\n%s (%s): %w", doctor.VerdictSetupMissing, reason, check, err)
+}
+
 // accountUnresolved is why the account could not be resolved, by the
 // error's class (awsfault), for the dry run's verdict.
 func accountUnresolved(err error) string {
@@ -133,7 +140,7 @@ func checkAccountReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchCo
 	if s.Partition != "" && s.Partition != "aws" {
 		// The boundary read is the launch's own ARN, in the aws partition
 		// only (#1701).
-		r.unverify("partition", fmt.Sprintf("these credentials are in the %s partition, and spawn builds its launches' IAM ARNs in "+
+		r.unverify("permissions boundary", fmt.Sprintf("these credentials are in the %s partition, and spawn builds its launches' IAM ARNs in "+
 			"the aws partition only, so launches here are not supported yet (%s)", s.Partition, aws.ForeignPartitionIssue),
 			"launches outside the aws partition are not supported yet ("+aws.ForeignPartitionIssue+")")
 	}
@@ -154,7 +161,9 @@ func checkAccountReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchCo
 		creatable, why := dryRunCreatableFor(ctx, c)
 		switch {
 		case creatable != nil && !*creatable:
-			return r, notReady("the spawn permissions boundary is missing", "permissions boundary", fmt.Errorf(
+			// The only blocker the dry run has found is what setup-account
+			// provisions: doctor's verdict for that (#1699 targeted check).
+			return r, setupMissing("the spawn permissions boundary is missing", "permissions boundary", fmt.Errorf(
 				"%s does not exist and these credentials may not create it, so the launch's instance role setup is refused. "+
 					"An administrator runs `spawn setup-account` once per account; `spawn doctor` checks the rest of the account's setup", s.ARN))
 		case creatable != nil:
@@ -177,9 +186,23 @@ func checkAccountReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchCo
 	return r, nil
 }
 
-// boundaryReadRefused reports whether a failed boundary read is one these
+// dryRunKey marks a context as a dry run's.
+type dryRunKey struct{}
+
+// withDryRun marks ctx as a dry run's, so a check the launch would refuse
+// for a transient read failure records it rather than stopping the dry run
+// (#1699 targeted check).
+func withDryRun(ctx context.Context) context.Context {
+	return context.WithValue(ctx, dryRunKey{}, true)
+}
+
+// isDryRun reports whether ctx is a dry run's.
+func isDryRun(ctx context.Context) bool { v, _ := ctx.Value(dryRunKey{}).(bool); return v }
+
+// boundaryReadRefused reports whether a failed read is one these
 // credentials may not make (awsfault Permissions or Credentials), which
-// refuses the launch too; a transient or unclassified failure is not.
+// refuses the launch whatever happens; a transient or unclassified failure
+// (a throttle, a 5xx, a timeout) is not certain to.
 func boundaryReadRefused(err error) bool {
 	switch awsfault.Classify(err) {
 	case awsfault.Permissions, awsfault.Credentials:
@@ -199,10 +222,11 @@ func preflightNotReady(err error) error {
 		return notReady("VPC Block Public Access blocks this launch", "VPC Block Public Access", err)
 	case errors.Is(err, aws.ErrPrivateNetworkIncomplete):
 		return notReady("the subnet cannot reach what a private instance needs", "subnet & endpoints", err)
-	case errors.Is(err, aws.ErrPrivateNetworkUnread):
-		// The launch refuses an unchecked subnet the same way (#1699 final
-		// review).
-		return notReady("spawn could not check the subnet, and a launch is refused without that check", "subnet & endpoints", err)
+	case errors.Is(err, aws.ErrPrivateNetworkUnread) && boundaryReadRefused(err):
+		// These credentials may not read the subnet, so the launch is
+		// refused the same way (#1699 targeted check). A transient failure
+		// is recorded as unverified instead (preflightNoPublicIP).
+		return notReady("these credentials may not read the subnet, and a launch is refused without that check", "subnet & endpoints", err)
 	}
 	return err
 }

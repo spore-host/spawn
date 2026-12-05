@@ -447,6 +447,7 @@ field LifecyclePolicyStatus.Attached *bool
 field LifecyclePolicyStatus.CanMark *bool
 field LifecyclePolicyStatus.Exists bool
 field LifecyclePolicyStatus.MarkUnknown string
+field LifecyclePolicyStatus.Partition string
 field LifecyclePolicyStatus.Principal string
 field LifecyclePolicyStatus.Unknown string
 field ManagedResource.ARN string

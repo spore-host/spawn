@@ -135,7 +135,8 @@ func authorizedOrDryRunOK(err error) error {
 		case code == "DryRunOperation":
 			return nil // authorized
 		case code == "UnauthorizedOperation" || strings.HasPrefix(code, "AccessDenied"):
-			return fmt.Errorf("%s", code)
+			// The SDK error kept in the chain, so doctor can class it.
+			return fmt.Errorf("%s: %w", code, err)
 		case strings.HasPrefix(code, "InvalidAMIID") || strings.HasPrefix(code, "InvalidParameter") || code == "MissingParameter":
 			return nil // reached parameter validation → not an authz rejection
 		}
@@ -149,26 +150,67 @@ func (p *awsProber) EC2Describe(ctx context.Context) error {
 	return err
 }
 
+// probeInstanceType is the instance type EC2LaunchPermission's DryRun
+// asks for, and probeAltInstanceType the one it retries with when that one
+// is refused, to tell an instance-type restriction from a refusal of
+// RunInstances itself.
+const (
+	probeInstanceType    = ec2types.InstanceTypeT3Micro
+	probeAltInstanceType = ec2types.InstanceTypeM5Large
+)
+
+// ErrInstanceTypeRestricted is wrapped by EC2LaunchPermission when
+// RunInstances is refused for the probe's instance type but allowed for
+// another: an instance-type restriction, and the type a launch asks for may
+// be allowed, so a warning, not a failure (#1699 targeted check).
+var ErrInstanceTypeRestricted = errors.New("RunInstances is restricted by instance type")
+
 func (p *awsProber) EC2LaunchPermission(ctx context.Context) error {
 	cli := ec2.NewFromConfig(p.cfg)
 	// DryRun RunInstances: AWS validates permissions without launching anything.
 	// An authorized caller gets DryRunOperation; an unauthorized one gets
 	// UnauthorizedOperation. We pass a syntactically-valid but never-executed request.
-	_, err := cli.RunInstances(ctx, &ec2.RunInstancesInput{
-		DryRun:       awssdk.Bool(true),
-		MaxCount:     awssdk.Int32(1),
-		MinCount:     awssdk.Int32(1),
-		InstanceType: ec2types.InstanceTypeT3Micro,
-		ImageId:      awssdk.String("ami-00000000000000000"),
-	})
-	return authorizedOrDryRunOK(err)
+	dryRun := func(t ec2types.InstanceType) error {
+		_, err := cli.RunInstances(ctx, &ec2.RunInstancesInput{
+			DryRun:       awssdk.Bool(true),
+			MaxCount:     awssdk.Int32(1),
+			MinCount:     awssdk.Int32(1),
+			InstanceType: t,
+			ImageId:      awssdk.String("ami-00000000000000000"),
+		})
+		return authorizedOrDryRunOK(err)
+	}
+	return launchPermissionVerdict(dryRun)
+}
+
+// launchPermissionVerdict is EC2LaunchPermission's reading of its DryRuns:
+// the probe's type authorized is a pass; refused for it but authorized for
+// another, an instance-type restriction (ErrInstanceTypeRestricted, a
+// warning naming the type); refused for both, the refusal. Pure but for
+// dryRun.
+func launchPermissionVerdict(dryRun func(ec2types.InstanceType) error) error {
+	err := dryRun(probeInstanceType)
+	if err == nil || awsfault.Classify(err) != awsfault.Permissions {
+		return err
+	}
+	if dryRun(probeAltInstanceType) == nil {
+		return fmt.Errorf("%w: refused for %s, the probe's type, but allowed for %s, so a policy restricts which types these "+
+			"credentials may launch; the type you launch may be allowed (%v)", ErrInstanceTypeRestricted, probeInstanceType,
+			probeAltInstanceType, err)
+	}
+	return err
 }
 
 func (p *awsProber) IAMInstanceProfileAccess(ctx context.Context) error {
 	cli := iam.NewFromConfig(p.cfg)
-	// A read that requires iam list access; if the identity can't even list
-	// instance profiles it almost certainly can't create the spored one.
-	_, err := cli.ListInstanceProfiles(ctx, &iam.ListInstanceProfilesInput{MaxItems: awssdk.Int32(1)})
+	// The launch's first IAM read (ensureSporedProfile): its instance
+	// profile by name. Missing is fine (the launch creates it); a refusal is
+	// the launch's refusal too (#1699 targeted check).
+	_, err := cli.GetInstanceProfile(ctx, &iam.GetInstanceProfileInput{InstanceProfileName: awssdk.String(aws.SporedInstanceProfileName)})
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) && apiErr.ErrorCode() == "NoSuchEntity" {
+		return nil
+	}
 	return err
 }
 
@@ -240,6 +282,11 @@ func sweepRoleVerdict(ctx context.Context, acct string, st aws.SweepRoleState, i
 func (p *awsProber) VPCAndSubnet(ctx context.Context) (string, error) {
 	region := p.cfg.Region
 	vpcID, err := p.client.GetDefaultVPC(ctx, region)
+	if err != nil && awsfault.Classify(err) != awsfault.None {
+		// A read that failed, not a region with no default VPC: doctor
+		// classes it (#1699 targeted check).
+		return "", fmt.Errorf("could not read the default VPC in %s: %w", region, err)
+	}
 	if err != nil || vpcID == "" {
 		// Without a default VPC a launch needs --subnet-id; whether that can
 		// work depends on there being any subnet at all (#1161).
@@ -250,11 +297,14 @@ func (p *awsProber) VPCAndSubnet(ctx context.Context) (string, error) {
 		if serr != nil {
 			return "", fmt.Errorf("no default VPC in %s, and its subnets could not be listed: %w", region, serr)
 		}
-		return "", fmt.Errorf("no default VPC and no subnet found in %s", region)
+		return "", fmt.Errorf("%w: no default VPC and no subnet found in %s", ErrNoSubnet, region)
 	}
 	subnets, err := p.client.GetSubnets(ctx, region, vpcID)
-	if err != nil || len(subnets) == 0 {
-		return "", fmt.Errorf("VPC %s has no usable subnet", vpcID)
+	switch {
+	case err != nil:
+		return "", fmt.Errorf("could not list the subnets of %s: %w", vpcID, err)
+	case len(subnets) == 0:
+		return "", fmt.Errorf("%w: VPC %s has no usable subnet", ErrNoSubnet, vpcID)
 	}
 	return fmt.Sprintf("%s / %d subnet(s)", vpcID, len(subnets)), nil
 }
@@ -276,13 +326,29 @@ func (p *awsProber) PermissionsBoundary(ctx context.Context) (string, error) {
 // boundary blocks a default launch only when these credentials are known not
 // to be able to create it: a launch that may creates it itself. Pure.
 func boundaryVerdict(s aws.BoundaryStatus, err error, creatable *bool, why string) (string, error) {
-	if err == nil && s.Partition != "" && s.Partition != "aws" {
-		// The ARN read is the launch's, which is in the aws partition only
-		// (#1701): whatever it says, a launch here is not supported yet.
-		return s.ARN, unverified("launches outside the aws partition are not supported yet ("+aws.ForeignPartitionIssue+")",
-			fmt.Errorf("these credentials are in the %s partition, and spawn builds its launches' IAM ARNs in the aws partition "+
-				"only, so launches here are not supported yet (%s)", s.Partition, aws.ForeignPartitionIssue))
+	detail, verdict := boundaryFinding(s, err, creatable, why)
+	if s.Partition == "" || s.Partition == "aws" || errors.Is(verdict, ErrBoundaryMissing) || errors.Is(verdict, ErrBoundaryUnreadable) {
+		// In aws, or a certain blocker, which wins outside it too, as in the
+		// dry run (#1699 targeted check).
+		return detail, verdict
 	}
+	// The ARN read is the launch's, which is in the aws partition only
+	// (#1701): whatever else it says, a launch here is not supported yet.
+	note := fmt.Errorf("these credentials are in the %s partition, and spawn builds its launches' IAM ARNs in the aws partition "+
+		"only, so launches here are not supported yet (%s)", s.Partition, aws.ForeignPartitionIssue)
+	if verdict != nil {
+		note = fmt.Errorf("%w. Also, %v", verdict, note)
+	}
+	return detail, unverified(foreignPartitionReason, note)
+}
+
+// foreignPartitionReason is the verdict's reason for credentials outside the
+// aws partition.
+const foreignPartitionReason = "launches outside the aws partition are not supported yet (" + aws.ForeignPartitionIssue + ")"
+
+// boundaryFinding is boundaryVerdict's judgment of the boundary itself.
+// Pure.
+func boundaryFinding(s aws.BoundaryStatus, err error, creatable *bool, why string) (string, error) {
 	switch {
 	case err != nil && (awsfault.Classify(err) == awsfault.Permissions || awsfault.Classify(err) == awsfault.Credentials):
 		// A launch reads it before it creates or updates a role, and is
@@ -334,6 +400,12 @@ func (p *awsProber) UserLifecyclePolicy(ctx context.Context) (string, error) {
 // for; when the simulator cannot say, the wording says what else could
 // grant them (#1699 final review).
 func lifecyclePolicyVerdict(s aws.LifecyclePolicyStatus, err error) (string, error) {
+	if err == nil && s.Partition != "" && s.Partition != "aws" {
+		// Not read: setup-account's ARN is in the aws partition only (#1701).
+		return s.ARN, unverified(foreignPartitionReason, fmt.Errorf("these credentials are in the %s partition, and %s is "+
+			"in the aws partition only, so spawn did not read it; launches here are not supported yet (%s)", s.Partition, s.ARN,
+			aws.ForeignPartitionIssue))
+	}
 	canMark := s.CanMark != nil && *s.CanMark
 	cannotMark := s.CanMark != nil && !*s.CanMark
 	unlessOther := fmt.Sprintf("unless another policy grants the lease actions (spawn could not tell: %s)", orUnknown(s.MarkUnknown))
