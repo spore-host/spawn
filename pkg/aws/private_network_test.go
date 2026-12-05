@@ -721,3 +721,31 @@ func TestNATInstanceIsAWayOut(t *testing.T) {
 		})
 	}
 }
+
+// #1699 final review, finding 1: a subnet the check could not read, let
+// through by AllowMissingEndpoints, says it was not read rather than
+// returning a check that looks like a pass.
+func TestPreflightNoPublicIPSaysWhenItReadNothing(t *testing.T) {
+	f := privateFake("", natRouteXML)
+	f.routeDenied = true
+	cfg := privateCfg
+	cfg.AllowMissingEndpoints = true
+	check, err := newFakeEC2Client(t, f).PreflightNoPublicIP(context.Background(), &cfg, nil, io.Discard)
+	if err != nil || check.Unread == "" || !strings.Contains(check.Unread, "subnet-1") {
+		t.Errorf("unread, overridden: %+v, %v; want Unread naming the subnet", check, err)
+	}
+	f = privateFake("", natRouteXML)
+	cfg = privateCfg
+	if check, err := newFakeEC2Client(t, f).PreflightNoPublicIP(context.Background(), &cfg, nil, io.Discard); err != nil || check.Unread != "" {
+		t.Errorf("read: %+v, %v", check, err)
+	}
+	// Without the override the refusal wraps ErrPrivateNetworkUnread, for
+	// the dry run's verdict (#1699 final review, finding 6).
+	f = privateFake("", natRouteXML)
+	f.routeDenied = true
+	cfg = privateCfg
+	if _, err := newFakeEC2Client(t, f).PreflightNoPublicIP(context.Background(), &cfg, nil, io.Discard); !errors.Is(err, ErrPrivateNetworkUnread) ||
+		!strings.Contains(err.Error(), "could not check that subnet subnet-1") {
+		t.Errorf("unread, no override: %v", err)
+	}
+}

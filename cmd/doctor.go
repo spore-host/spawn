@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"errors"
-	"fmt"
 	"os"
 
 	"github.com/spf13/cobra"
@@ -10,6 +9,7 @@ import (
 	"github.com/spore-host/spawn/pkg/aws"
 	spawnconfig "github.com/spore-host/spawn/pkg/config"
 	"github.com/spore-host/spawn/pkg/doctor"
+	"github.com/spore-host/spawn/pkg/stuckhint"
 )
 
 var doctorJSON bool
@@ -19,17 +19,27 @@ var doctorCmd = &cobra.Command{
 	Short: "Check that your environment is ready to launch a spore instance",
 	Long: `Run a read-only preflight of everything a first launch needs: your tools,
 AWS credentials, the resolved account and region, the EC2 and IAM permissions
-spawn uses, a usable VPC/subnet, VPC Block Public Access, an SSH key, Session
-Manager, the spored instance profile, and optional features (reaper backstop,
-Route 53).
+spawn uses, the spored instance profile, what 'spawn setup-account' provisions
+(the permissions boundary and the user lifecycle policy), a usable VPC/subnet,
+VPC Block Public Access, an SSH key, Session Manager, and optional features
+(reaper backstop, idle teardown, Route 53).
 
 Each check reports pass (✓), warning (⚠, optional feature unavailable), or fail
 (✗, a core prerequisite is missing). It launches nothing and changes nothing.
 
-If 'spawn doctor' passes, the Quick Start should work as written. A warning
-that blocks the default launch (VPC Block Public Access, which new Isengard and
-Merlon accounts are created with) keeps it from saying so, though the exit code
-stays 0: a launch that avoids it can work. On an
+It ends with exactly one verdict line (and -o json mirrors it as
+ready_to_launch, verdict and blockers[]):
+
+  Ready to launch
+  Ready to launch, unverified: <what spawn could not verify> (<check>)
+  Not ready: <first blocker> (<check>)
+  Account setup missing: run 'spawn setup-account' (administrator)
+
+"Ready to launch" means the Quick Start should work as written. A warning that
+blocks the default launch (VPC Block Public Access, which new Isengard and
+Merlon accounts are created with, or a missing permissions boundary) keeps it
+from saying so, though the exit code stays 0: a launch that avoids it can
+work. On an
 institution-managed AWS account, share the failing IAM checks with your cloud
 administrator alongside the IAM baseline (docs: reference/iam-permissions).
 
@@ -41,6 +51,9 @@ Examples:
   spawn doctor -o json`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		ctx := cmd.Context()
+		// The stuck hint points at spawn doctor, which is running: inside
+		// it, the hint says what a hang means instead (#1699 review).
+		stuckHints.SetAdvice(stuckhint.DoctorAdvice)
 
 		// Build a client pinned to the resolved region (empty = ambient chain),
 		// same resolution spawn launch uses. A client-construction failure is
@@ -53,19 +66,10 @@ Examples:
 		case errors.As(err, &mismatch):
 			// The --account / SPORE_ACCOUNT guard (#1118) refused the client.
 			// The credentials work; they are for the wrong account, which is
-			// the finding. Nothing else is probed in an account the user said
-			// they did not mean.
-			report = &doctor.Report{Checks: []doctor.Check{
-				{Name: "AWS credentials", Status: doctor.Pass, Detail: "identity resolved"},
-				{Name: "account", Status: doctor.Fail, Detail: mismatch.Got, Fix: fmt.Sprintf(
-					"resolved account %s does not match the expected account %s (%s); spawn refuses to act until they agree", mismatch.Got, mismatch.Want, mismatch.Source)},
-			}}
+			// the finding.
+			report = doctor.AccountMismatchReport(mismatch.Got, mismatch.Want, mismatch.Source)
 		case err != nil:
-			report = &doctor.Report{Checks: []doctor.Check{{
-				Name:   "AWS credentials",
-				Status: doctor.Fail,
-				Fix:    "could not initialize an AWS client — run `aws login` or set a profile: " + err.Error(),
-			}}}
+			report = doctor.ClientFailedReport(err)
 		default:
 			report = doctor.Run(ctx, doctor.NewAWSProber(client, version()))
 		}

@@ -139,6 +139,7 @@ func TestWindowsGuardIgnoresDefaults(t *testing.T) {
 // (ensureAMIAndPreflight, through windowsLifecycleGuard), including when the
 // OS is decided there rather than by an explicit --os.
 func TestWindowsDryRunRefusesCommand(t *testing.T) {
+	withSetUpAccount(t) // the dry run's account readiness (#1699)
 	env := testutil.SubstrateServer(t)
 	seedAL2023AMIParams(t, env)
 	client := spawnaws.NewClientFromConfig(env.AWSConfig)

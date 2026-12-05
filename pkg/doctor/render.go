@@ -26,19 +26,14 @@ func RenderText(w io.Writer, r *Report) {
 		fmt.Fprintf(w, ", %d skipped", skip)
 	}
 	fmt.Fprintln(w)
-	blocked := r.DefaultLaunchBlockedBy()
-	switch {
-	case r.OK() && len(blocked) == 0:
-		fmt.Fprintln(w, "\nReady to launch. If this passes, the Quick Start should work as written.")
-	case r.OK():
-		// #1691: nothing failed, but a default launch cannot get past a
-		// warning, so the Quick Start would not work as written.
-		fmt.Fprintf(w, "\nNot ready for a default launch: %s (⚠ above) blocks it, and `spawn launch` refuses it rather than\n", strings.Join(blocked, ", "))
-		fmt.Fprintln(w, "boot an instance that retires. A launch that avoids it, as the fix above says, can still work.")
-	default:
-		fmt.Fprintln(w, "\nNot ready — resolve the ✗ items above before launching. If you're on an")
-		fmt.Fprintln(w, "institution-managed account, send the IAM baseline to your cloud administrator.")
+	// A failed check is often a permission the account's administrator
+	// grants: say who to send it to, above the verdict (#1699 third review).
+	if _, _, fail, _ := r.Counts(); fail > 0 {
+		fmt.Fprintln(w, "\nOn an institution-managed account, send the ✗ checks above and the IAM baseline (docs: reference/iam-permissions)\n"+
+			"to your cloud administrator.")
 	}
+	// Exactly one summary line, last (#1699).
+	fmt.Fprintln(w, "\n"+r.Verdict())
 }
 
 // oneLine folds a multi-line value onto one line. Every line of the text report
@@ -66,22 +61,33 @@ func RenderJSON(w io.Writer, r *Report) error {
 		Detail              string `json:"detail,omitempty"`
 		Fix                 string `json:"fix,omitempty"`
 		BlocksDefaultLaunch bool   `json:"blocks_default_launch,omitempty"`
+		SetupAccount        bool   `json:"setup_account,omitempty"`
+		Unverified          string `json:"unverified,omitempty"`
 	}
 	pass, warn, fail, skip := r.Counts()
+	blockers := r.Blockers()
+	if blockers == nil {
+		blockers = []Blocker{}
+	}
 	out := struct {
 		OK bool `json:"ok"`
-		// ReadyToLaunch is OK with nothing blocking a default launch (#1691).
+		// ReadyToLaunch is nothing blocking a default launch (#1691, #1699);
+		// Verdict is the text report's last line, Blockers what it names.
 		ReadyToLaunch bool           `json:"ready_to_launch"`
+		Verdict       string         `json:"verdict"`
+		Blockers      []Blocker      `json:"blockers"`
 		Summary       map[string]int `json:"summary"`
 		Checks        []jsonCheck    `json:"checks"`
 	}{
 		OK:            r.OK(),
-		ReadyToLaunch: r.OK() && len(r.DefaultLaunchBlockedBy()) == 0,
+		ReadyToLaunch: len(blockers) == 0,
+		Verdict:       r.Verdict(),
+		Blockers:      blockers,
 		Summary:       map[string]int{"pass": pass, "warn": warn, "fail": fail, "skip": skip},
 	}
 	for _, c := range r.Checks {
 		out.Checks = append(out.Checks, jsonCheck{Name: c.Name, Status: c.Status.String(), Detail: c.Detail, Fix: c.Fix,
-			BlocksDefaultLaunch: c.BlocksDefaultLaunch})
+			BlocksDefaultLaunch: c.BlocksDefaultLaunch, SetupAccount: c.SetupAccount, Unverified: c.Unverified})
 	}
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")

@@ -1481,19 +1481,23 @@ func egressProxyRemedy(b BlockPublicAccess, region, vpc, subnet string) string {
 // what they may block of n (applyBlockPublicAccess), narrowing the proxy's
 // subnets, and warning on out about what spawn cannot tell and about a
 // failed read, which leaves n as it is. Returns the settings read and what
-// they may block, for the caller's warnings and messages.
-func (c *Client) reportBlockPublicAccess(ctx context.Context, cfg LaunchConfig, n *PrivateNetwork, out io.Writer) (BlockPublicAccess, bpaBlocks) {
+// they may block, for the caller's warnings and messages, whether the
+// settings were read, and what it warned (#1699).
+func (c *Client) reportBlockPublicAccess(ctx context.Context, cfg LaunchConfig, n *PrivateNetwork, out io.Writer) (BlockPublicAccess, bpaBlocks, bool, []string) {
 	b, err := c.BlockPublicAccess(ctx, cfg.Region)
 	if err != nil {
+		var warned []string
 		if n.hasWayOut() || cfg.BootstrapEgress == BootstrapEgressProxy {
-			c.reportPreflightOnce(out, "⚠️  --no-public-ip: could not check VPC Block Public Access in %s (%v). If it is on, it may block "+
-				"NAT and egress proxy traffic through the internet gateway. More: %s\n", orRegion(cfg.Region), err, BlockPublicAccessDocURL)
+			w := fmt.Sprintf("could not check VPC Block Public Access in %s (%v). If it is on, it may block NAT and egress proxy "+
+				"traffic through the internet gateway", orRegion(cfg.Region), err)
+			warned = append(warned, w)
+			c.reportPreflightOnce(out, "⚠️  --no-public-ip: %s. More: %s\n", w, BlockPublicAccessDocURL)
 		}
-		return b, bpaBlocks{}
+		return b, bpaBlocks{}, false, warned
 	}
 	blocks, unknown := applyBlockPublicAccess(n, b)
 	for _, u := range unknown {
 		c.reportPreflightOnce(out, "⚠️  --no-public-ip: %s. More: %s\n", u, BlockPublicAccessDocURL)
 	}
-	return b, blocks
+	return b, blocks, true, unknown
 }

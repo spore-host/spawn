@@ -35,7 +35,7 @@ func TestBlockPublicAccessBlockingTheDefaultLaunchIsNotReady(t *testing.T) {
 	if strings.Contains(text.String(), "Ready to launch") {
 		t.Errorf("the report says Ready to launch while BPA blocks the default launch:\n%s", text.String())
 	}
-	if !strings.Contains(text.String(), "Not ready for a default launch: VPC Block Public Access") {
+	if !strings.HasSuffix(strings.TrimSpace(text.String()), "Not ready: VPC Block Public Access (block-ingress in us-east-1) blocks a launch with a public IP in the default VPC (VPC Block Public Access)") {
 		t.Errorf("the report does not say what blocks the default launch:\n%s", text.String())
 	}
 	var js bytes.Buffer

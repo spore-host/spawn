@@ -5,6 +5,55 @@ Most AWS accounts can run `spawn launch` as soon as your credentials have the
 account settings outside IAM that stop a launch from working, what spawn does
 about each, and what to ask the account owner for.
 
+## Checking an account
+
+`spawn doctor` checks everything a first launch needs. It ends with one
+verdict line:
+
+- `Ready to launch`: the Quick Start should work as written.
+- `Not ready: <first blocker> (<check>)`: fix that first. The checks above
+  the verdict say how.
+- `Account setup missing: run 'spawn setup-account' (administrator)`: the only
+  thing in the way is what an administrator provisions once per account.
+- `Ready to launch, unverified: <what> (<check>)`: nothing is known to stop
+  the launch, but a read failed or IAM's policy simulator couldn't answer.
+
+Doctor says `Not ready` only when it's certain the launch would be refused:
+a permission check fails only when your credentials are refused, and a
+throttle, a 5xx or a timeout is a warning.
+
+`spawn setup-account` provisions two things. The **permissions boundary**
+(`spore-host/spawn-instance-boundary`) caps every role spawn creates. Without
+it, a launch that creates or updates an instance role is refused, unless your
+credentials may create IAM policies, in which case the launch creates it.
+Doctor treats a missing boundary as a blocker only when IAM's policy
+simulator denies your user, or your role with its path (`iam:GetRole`), the
+right to create it, with no condition (MFA, a source IP, a tag) left
+unevaluated. When a condition is, or the simulator can't answer, it warns. Doctor reads the boundary at the same ARN the launch does,
+which is in the aws partition only for now (#1701); with credentials in
+another partition it warns. A boundary your credentials may not read is a blocker too, because a
+launch reads it first. The **user lifecycle policy**
+(`spore-host/spawn-user-lifecycle`) lets launches mark the account's lifecycle
+lease. Launches work without it, but the account is never idle-torn-down.
+Doctor asks the simulator whether your launches can mark the lease, so
+AdministratorAccess, an inline policy or a permission set counts too.
+
+`spawn launch --dry-run` makes the same account checks the launch depends on:
+credentials, region, the permissions boundary (unless `--instance-profile`
+means no role is touched), VPC Block Public Access, and the subnet and
+endpoints. When an override lets a blocker through, it reports `Not ready
+(overridden): …`. It says `Not ready: …` when the launch would be refused.
+For VPC Block Public Access that's only the untouched default VPC; anywhere
+else, what BPA may block is a warning. It also lists what a dry run can't
+prove: capacity, the launch's own IAM writes, and SCPs and network ACLs.
+
+When an AWS call is still waiting after 15 seconds, spawn prints `still waiting
+on <service> <operation> in <region>… if this hangs, run 'spawn doctor'`.
+Uploads and copies aren't counted, because they take as long as their data.
+Inside `spawn doctor`, the hint says what a hang means instead. An error about
+credentials, permissions, the network or an endpoint ends with the same
+pointer.
+
 ## VPC Block Public Access
 
 **VPC Block Public Access (BPA)** is an account setting, per region, that blocks

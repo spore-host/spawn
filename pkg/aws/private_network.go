@@ -166,6 +166,11 @@ var ErrNoPublicIPNeedsSubnet = errors.New("--no-public-ip needs a subnet")
 // the subnet cannot reach something the instance needs (#1433).
 var ErrPrivateNetworkIncomplete = errors.New("the subnet cannot serve a private-only instance")
 
+// ErrPrivateNetworkUnread is wrapped by a private-only launch refused
+// because its subnet's network could not be read, so it could not be
+// checked (#1699).
+var ErrPrivateNetworkUnread = errors.New("the subnet could not be checked")
+
 // ValidateNoPublicIP is the check NoPublicIP needs no AWS call for (#1433):
 // AllowMissingEndpoints only with NoPublicIP; a subnet or an AZ to check; and
 // nothing that needs a public IP. DNS registration writes the instance's
@@ -272,6 +277,16 @@ type PrivateCheck struct {
 	// ViaEgressProxy are the needs Met counts as reached through the spawn
 	// egress proxy (#1515): a launch with any must have one before it starts.
 	ViaEgressProxy []string
+	// BPARead is whether [Client.PreflightNoPublicIP] read the region's VPC
+	// Block Public Access settings; BPAWarnings are what it warned about
+	// them: a failed read, what it cannot tell, and what BPA may block of a
+	// way out the check counted on (#1699). The check never counts them.
+	BPARead     bool
+	BPAWarnings []string
+	// Unread is why the subnet's network could not be read, when
+	// LaunchConfig.AllowMissingEndpoints let the launch go on without the
+	// check: nothing was checked, so the check is not a pass (#1699).
+	Unread string
 }
 
 // proxyWouldServe reports whether a missing need names the egress proxy as
@@ -959,12 +974,12 @@ func (c *Client) PreflightNoPublicIP(ctx context.Context, cfg *LaunchConfig, int
 	if err != nil {
 		if cfg.AllowMissingEndpoints {
 			c.reportPreflightOnce(out, "⚠️  --no-public-ip: could not check subnet %s (%v); launching anyway (--allow-missing-endpoints)\n", cfg.SubnetID, err)
-			return PrivateCheck{}, nil
+			return PrivateCheck{Unread: fmt.Sprintf("could not check subnet %s: %v", cfg.SubnetID, err)}, nil
 		}
 		return PrivateCheck{}, fmt.Errorf("--no-public-ip: could not check that subnet %s can serve a private-only instance "+
 			"(it reads ec2:DescribeSubnets, ec2:DescribeRouteTables, ec2:DescribeVpcEndpoints and, for a route to an instance, "+
-			"ec2:DescribeInstances): %w. "+
-			"Pass --allow-missing-endpoints to launch without the check", cfg.SubnetID, err)
+			"ec2:DescribeInstances): %w (%w). "+
+			"Pass --allow-missing-endpoints to launch without the check", cfg.SubnetID, err, ErrPrivateNetworkUnread)
 	}
 	// VPC Block Public Access (#1691): the NAT route and the egress proxy
 	// reach the internet through an internet gateway, which BPA can block.
@@ -973,7 +988,7 @@ func (c *Client) PreflightNoPublicIP(ctx context.Context, cfg *LaunchConfig, int
 	// is warned about, or added to the refusal's message. Only the egress
 	// proxy's subnets are narrowed to those an exclusion opens, which only
 	// helps.
-	bpa, blocks := c.reportBlockPublicAccess(ctx, *cfg, &n, out)
+	bpa, blocks, bpaRead, bpaWarnings := c.reportBlockPublicAccess(ctx, *cfg, &n, out)
 	// The AWS CLI download is a need only where nothing else reaches the
 	// internet, and only for an image that may have no aws CLI: an image read
 	// is spent only then (#1515 phase 7).
@@ -987,6 +1002,8 @@ func (c *Client) PreflightNoPublicIP(ctx context.Context, cfg *LaunchConfig, int
 		}
 	}
 	check := CheckPrivateNetwork(n, *cfg, internet)
+	check.BPARead, check.BPAWarnings = bpaRead, bpaWarnings
+	check.BPAWarnings = append(check.BPAWarnings, blocks.reliedOn(check)...)
 	for _, w := range check.Warnings {
 		c.reportPreflightOnce(out, "⚠️  --no-public-ip: %s\n", w)
 	}

@@ -32,6 +32,7 @@ const EFASecondaryTypeEFAOnly
 const ElasticIPInstanceTagKey
 const ElasticIPPurpose
 const ElasticIPQuotaCode
+const ForeignPartitionIssue
 const HeartbeatTag
 const IAMBaselineURL
 const IMDSHopLimit
@@ -137,6 +138,11 @@ field BoundaryOutcome.Pruned int
 field BoundaryOutcome.Tagged bool
 field BoundaryOutcome.Unchanged bool
 field BoundaryOutcome.Updated bool
+field BoundaryStatus.ARN string
+field BoundaryStatus.Exists bool
+field BoundaryStatus.Matches *bool
+field BoundaryStatus.Partition string
+field BoundaryStatus.Unread string
 field BuildSnapshotInput.Description string
 field BuildSnapshotInput.Encrypted bool
 field BuildSnapshotInput.KMSKeyARN string
@@ -435,6 +441,15 @@ field LaunchSettings.SpotMaxPrice string
 field LaunchSettings.SubnetID string
 field LaunchSettingsVolume.SizeGiB int32
 field LaunchSettingsVolume.SnapshotID string
+field LifecyclePolicyStatus.ARN string
+field LifecyclePolicyStatus.Account string
+field LifecyclePolicyStatus.Attached *bool
+field LifecyclePolicyStatus.CanMark *bool
+field LifecyclePolicyStatus.Exists bool
+field LifecyclePolicyStatus.MarkUnknown string
+field LifecyclePolicyStatus.Partition string
+field LifecyclePolicyStatus.Principal string
+field LifecyclePolicyStatus.Unknown string
 field ManagedResource.ARN string
 field ManagedResource.AssociationID string
 field ManagedResource.ID string
@@ -461,9 +476,12 @@ field PortIngress.Open bool
 field PortIngress.Port int32
 field PreparedImage.Cleanup func()
 field PreparedImage.Reader io.ReadCloser
+field PrivateCheck.BPARead bool
+field PrivateCheck.BPAWarnings []string
 field PrivateCheck.Met []string
 field PrivateCheck.Missing []string
 field PrivateCheck.Network PrivateNetwork
+field PrivateCheck.Unread string
 field PrivateCheck.ViaEgressProxy []string
 field PrivateCheck.Warnings []string
 field PrivateEndpoint.AvailabilityZones []string
@@ -588,6 +606,7 @@ func (*Client) AccountFootprint(ctx context.Context, account string, regions []s
 func (*Client) AccountFootprintWithGaps(ctx context.Context, account string, regions []string, now time.Time) (*footprint.Report, []FootprintGap)
 func (*Client) AttachSnapshotToSelf(ctx context.Context, snapshotID string) (*MountSnapshotResult, error)
 func (*Client) BlockPublicAccess(ctx context.Context, region string) (BlockPublicAccess, error)
+func (*Client) BoundaryCreatable(ctx context.Context) (*bool, string)
 func (*Client) BuildSnapshotFromReader(ctx context.Context, in BuildSnapshotInput, image io.Reader) (*BuildSnapshotResult, error)
 func (*Client) CheckAMIHealth(ctx context.Context, ami AMIInfo, region string) (*AMIHealthCheck, error)
 func (*Client) CheckKeyPairExists(ctx context.Context, region, keyName string) (bool, error)
@@ -679,6 +698,7 @@ func (*Client) ListS3Keys(ctx context.Context, region, bucket, prefix, expectedO
 func (*Client) LiveInstancesWithTag(ctx context.Context, region, key, value string) ([]InstanceInfo, error)
 func (*Client) NewLaunchTagger(ctx context.Context) (*LaunchTagger, error)
 func (*Client) OpenImageSource(ctx context.Context, source, region string) (io.ReadCloser, error)
+func (*Client) PermissionsBoundaryStatus(ctx context.Context) (BoundaryStatus, error)
 func (*Client) PreflightBlockPublicAccess(ctx context.Context, cfg *LaunchConfig, out io.Writer) (BPACheck, error)
 func (*Client) PreflightNoPublicIP(ctx context.Context, cfg *LaunchConfig, internet []string, out io.Writer) (PrivateCheck, error)
 func (*Client) PrepareSnapshotImage(ctx context.Context, source, region string, maxBytes int64, tempDir string) (*PreparedImage, error)
@@ -707,6 +727,7 @@ func (*Client) TagAMIWindowsWarm(ctx context.Context, region, amiID, parentAMI s
 func (*Client) Terminate(ctx context.Context, region, instanceID string) error
 func (*Client) UpdateInstanceTags(ctx context.Context, region, instanceID string, tags map[string]string) error
 func (*Client) UploadISOToS3(ctx context.Context, region, bucket, key, localPath string) error
+func (*Client) UserLifecyclePolicyStatus(ctx context.Context) (LifecyclePolicyStatus, error)
 func (*Client) ValidateInstanceTypeForEFAInRegion(ctx context.Context, instanceType, region string) error
 func (*Client) ValidateInstanceTypeForNestedVirtualization(ctx context.Context, instanceType, region string) error
 func (*Client) ValidateInstanceTypeForPlacementGroup(ctx context.Context, instanceType string) error
@@ -734,6 +755,7 @@ func (BPACheck) Explain() string
 func (BPACheck) Summary() string
 func (BPACheck) Warning() string
 func (BlockPublicAccess) On() bool
+func (BoundaryStatus) Current() bool
 func (DisplayPrice) Origin() truffleaws.PriceOrigin
 func (DisplayPrice) SourceLabel() string
 func (EFACapacity) ResolveInterfaces(requested int) (int, error)
@@ -894,6 +916,7 @@ type BlockPublicAccess struct
 type BoundaryAdminAPI interface
 type BoundaryMissingError struct
 type BoundaryOutcome struct
+type BoundaryStatus struct
 type BuildSnapshotInput struct
 type BuildSnapshotResult struct
 type CapacityBlockOffering struct
@@ -927,6 +950,7 @@ type LaunchResult struct
 type LaunchSettings struct
 type LaunchSettingsVolume struct
 type LaunchTagger struct
+type LifecyclePolicyStatus struct
 type ManagedResource struct
 type ManagementAccountLookup func(ctx context.Context) (string, error)
 type MountSnapshotResult struct
@@ -972,6 +996,7 @@ var ErrNoEgressProxy
 var ErrNoPublicIPNeedsSubnet
 var ErrNotSpawnManagedAMI
 var ErrPrivateNetworkIncomplete
+var ErrPrivateNetworkUnread
 var ErrS3NoSuchKey
 var ErrSSMUnreachable
 var ErrSweepRoleUnknown

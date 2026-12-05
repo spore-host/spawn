@@ -56,6 +56,7 @@ func isolateDNSEnv(t *testing.T) {
 }
 
 func TestLaunchCarriesTheCustomDNSTarget(t *testing.T) {
+	withSetUpAccount(t) // the dry run's account readiness (#1699)
 	isolateDNSEnv(t)
 	env := testutil.SubstrateServer(t)
 	seedAL2023AMIParams(t, env)
@@ -84,6 +85,7 @@ func TestLaunchCarriesTheCustomDNSTarget(t *testing.T) {
 // An endpoint that could never authenticate is refused before launch, naming
 // where it came from.
 func TestLaunchRefusesAnInvalidDNSTarget(t *testing.T) {
+	withSetUpAccount(t) // the dry run's account readiness (#1699)
 	isolateDNSEnv(t)
 	env := testutil.SubstrateServer(t)
 	seedAL2023AMIParams(t, env)
@@ -101,6 +103,7 @@ func TestLaunchRefusesAnInvalidDNSTarget(t *testing.T) {
 
 // An account can publish its deployment once, in SSM, for every launch.
 func TestLaunchUsesTheAccountsSSMDNSTarget(t *testing.T) {
+	withSetUpAccount(t) // the dry run's account readiness (#1699)
 	isolateDNSEnv(t)
 	env := testutil.SubstrateServer(t)
 	seedAL2023AMIParams(t, env)

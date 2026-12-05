@@ -38,8 +38,10 @@ func runLaunchDryRun(ctx context.Context, out io.Writer, awsClient *aws.Client, 
 	// hibernation pre-flight — read-only (DescribeImages/DescribeInstanceTypes/
 	// SSM GetParameter), so it's safe (and useful) to actually resolve here
 	// rather than leave "auto" unresolved in the preview.
-	if err := ensureAMIAndPreflight(ctx, awsClient, config, progress.NewQuietProgress()); err != nil {
-		return err
+	// Its VPC Block Public Access and subnet checks are account readiness
+	// (#1699): a refusal there is the dry run's "Not ready".
+	if err := ensureAMIAndPreflight(withDryRun(ctx), awsClient, config, progress.NewQuietProgress()); err != nil {
+		return preflightNotReady(err)
 	}
 
 	// --user-data/--user-data-file: resolve the actual custom content against
@@ -68,6 +70,16 @@ func runLaunchDryRun(ctx context.Context, out io.Writer, awsClient *aws.Client, 
 		return err
 	}
 
+	// The rest of the account readiness the launch depends on (#1699):
+	// credentials, region and the permissions boundary, after the flags,
+	// which are the caller's to fix first. A dry run cannot pass when the
+	// launch would be refused or retire at boot.
+	readiness, err := checkAccountReadiness(ctx, awsClient, config)
+	if err != nil {
+		return err
+	}
+	finishReadiness(ctx, awsClient, config, readiness)
+
 	// MPI placement-group decision: also read-only (GetCapabilities/
 	// DescribeInstanceTypes), and it mutates config (PlacementGroupPrefix,
 	// EFAEnabled, spawn:mpi-* tags) the same way a real launch would.
@@ -79,6 +91,7 @@ func runLaunchDryRun(ctx context.Context, out io.Writer, awsClient *aws.Client, 
 
 	plan := describeLaunchPlan(config)
 	plan.CustomUserDataBytes = len(customUserData)
+	plan.Readiness = readiness
 
 	// EFA interface layout (#661): the same EFALaunchInterfaces Launch calls, on
 	// the capacity ensureAMIAndPreflight already validated the count against.
@@ -111,6 +124,7 @@ func runLaunchDryRun(ctx context.Context, out io.Writer, awsClient *aws.Client, 
 		return enc.Encode(plan)
 	}
 	renderLaunchPlanTable(out, plan)
+	renderReadiness(out, plan.Readiness)
 	return nil
 }
 
@@ -197,7 +211,10 @@ type launchPlan struct {
 	// launch would send to RunInstances (spored install + storage mounts +
 	// this content) — that additionally needs a resolved SSH public key,
 	// which --dry-run does not create; see runLaunchDryRun's doc comment.
-	CustomUserDataBytes  int               `json:"custom_user_data_bytes,omitempty"`
+	CustomUserDataBytes int `json:"custom_user_data_bytes,omitempty"`
+	// Readiness is the account readiness the dry run checked (#1699), and
+	// what it cannot prove.
+	Readiness            *launchReadiness  `json:"readiness,omitempty"`
 	Tags                 map[string]string `json:"tags,omitempty"`
 	OnDemandPricePerHour float64           `json:"on_demand_price_per_hour,omitempty"`
 	// PriceSource is truffle's raw "live" or "static"; for a static rate,

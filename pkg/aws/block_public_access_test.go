@@ -1315,3 +1315,30 @@ func TestPrivateNetworkCacheExpires(t *testing.T) {
 		t.Errorf("a failed read was cached: %d reads, want 2", n)
 	}
 }
+
+// #1699 third review, finding 13: the check says whether BPA was read, and
+// what spawn warned about it, so a dry run need not claim it counted. Under
+// the narrowed refusal (#1691 fourth review) that includes a NAT route BPA
+// may block, which the check still counts.
+func TestPrivateCheckSaysWhetherBPAWasRead(t *testing.T) {
+	f := privateFake("", natRouteXML)
+	f.bpaDenied = true
+	cfg := privateCfg
+	check, _ := newFakeEC2Client(t, f).PreflightNoPublicIP(context.Background(), &cfg, nil, io.Discard)
+	if check.BPARead || len(check.BPAWarnings) != 1 || !strings.Contains(check.BPAWarnings[0], "could not check VPC Block Public Access") {
+		t.Errorf("denied: read %v, warnings %v", check.BPARead, check.BPAWarnings)
+	}
+	f = privateFake("", natRouteXML)
+	f.bpaMode = BPAModeBlockIngress
+	cfg = privateCfg
+	if check, _ := newFakeEC2Client(t, f).PreflightNoPublicIP(context.Background(), &cfg, nil, io.Discard); !check.BPARead || len(check.BPAWarnings) != 0 {
+		t.Errorf("read, nothing blocked: read %v, warnings %v", check.BPARead, check.BPAWarnings)
+	}
+	f = privateFake("", natRouteXML)
+	f.bpaMode = BPAModeBlockBidirectional
+	cfg = privateCfg
+	check, err := newFakeEC2Client(t, f).PreflightNoPublicIP(context.Background(), &cfg, nil, io.Discard)
+	if err != nil || !check.OK() || !check.BPARead || len(check.BPAWarnings) != 1 || !strings.Contains(check.BPAWarnings[0], "blocks NAT gateway traffic") {
+		t.Errorf("a NAT route BPA may block: %+v, %v", check, err)
+	}
+}

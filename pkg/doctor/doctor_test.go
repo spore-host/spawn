@@ -21,6 +21,8 @@ type mockProber struct {
 	vpcErr          error
 	bpaDetail       string
 	bpaErr          error
+	boundaryErr     error
+	lifecycleErr    error
 	ssmErr          error
 	reaperErr       error
 	sweepRoleErr    error
@@ -47,6 +49,12 @@ func (m mockProber) SporedRolePresent(context.Context) (string, error) {
 }
 func (m mockProber) VPCAndSubnet(context.Context) (string, error) {
 	return "vpc-abc / 3 subnets", m.vpcErr
+}
+func (m mockProber) PermissionsBoundary(context.Context) (string, error) {
+	return "arn:aws:iam::1:policy/spore-host/spawn-instance-boundary (schema v1, current)", m.boundaryErr
+}
+func (m mockProber) UserLifecyclePolicy(context.Context) (string, error) {
+	return "arn:aws:iam::1:policy/spore-host/spawn-user-lifecycle, attached to role r", m.lifecycleErr
 }
 func (m mockProber) BlockPublicAccess(context.Context) (string, error) {
 	if m.bpaDetail == "" && m.bpaErr == nil {
@@ -122,7 +130,7 @@ func TestRun_ExpectedAccountMismatchFails(t *testing.T) {
 func TestRun_CorePermFailIsFatal_OptionalIsWarn(t *testing.T) {
 	r := Run(context.Background(), mockProber{
 		acct:         "123456789012",
-		ec2LaunchErr: errors.New("UnauthorizedOperation"),
+		ec2LaunchErr: denied("UnauthorizedOperation"),
 		reaperErr:    errors.New("not configured"),
 		route53Err:   errors.New("no zones"),
 	})
@@ -282,13 +290,13 @@ func TestVPCHintNamesTheRealFlagAndNoDefaultVPCIsAWarn(t *testing.T) {
 	if !r.OK() {
 		t.Error("a missing default VPC alone must not block: launches can pass --subnet-id")
 	}
-	for _, err := range []error{fmt.Errorf("%w in us-east-1", ErrNoDefaultVPC), errors.New("no default VPC and no subnet found in us-east-1")} {
+	for _, err := range []error{fmt.Errorf("%w in us-east-1", ErrNoDefaultVPC), fmt.Errorf("%w: no default VPC and no subnet found in us-east-1", ErrNoSubnet)} {
 		c := find(Run(context.Background(), mockProber{acct: "1", vpcErr: err}), "VPC & subnet")
 		if !strings.Contains(c.Fix, "--subnet-id") || strings.Contains(c.Fix+" ", "--subnet ") || strings.Contains(c.Fix, "--subnet:") {
 			t.Errorf("VPC hint must name --subnet-id (the launch flag), got %q", c.Fix)
 		}
 	}
-	if c := find(Run(context.Background(), mockProber{acct: "1", vpcErr: errors.New("no default VPC and no subnet found in us-east-1")}), "VPC & subnet"); c.Status != Fail {
+	if c := find(Run(context.Background(), mockProber{acct: "1", vpcErr: fmt.Errorf("%w: no default VPC and no subnet found in us-east-1", ErrNoSubnet)}), "VPC & subnet"); c.Status != Fail {
 		t.Errorf("a region with no subnet at all cannot launch anything; want Fail, got %v", c.Status)
 	}
 }

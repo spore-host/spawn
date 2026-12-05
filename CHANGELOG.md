@@ -7,6 +7,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **spawn now tells you when something is wrong, and points you at `spawn
+  doctor`** (#1699). A tester's `--dry-run` passed, the launch then retired
+  at boot, and `spawn list` sat silent until Ctrl-C. Nothing mentioned doctor.
+  - **A stuck hint.** An AWS operation still running after 15 seconds prints,
+    once, `still waiting on <service> <operation> in <region>… if this hangs,
+    run 'spawn doctor'`. This applies to every command. The clock starts when
+    the first attempt is signed, so an SSO login or an MFA prompt isn't
+    counted, and retries and their backoff are. Uploads and copies, which
+    take as long as their data, aren't counted: S3's, EBS's
+    `PutSnapshotBlock`, and Lambda's function and layer uploads. Inside
+    `spawn doctor` the hint says what a hang means instead of pointing at
+    doctor.
+  - **Errors point at doctor.** An error from an AWS call caused by your
+    credentials, permissions, the network or an endpoint (an expired token,
+    AccessDenied, a timeout, a DNS failure) now ends with a line pointing at
+    `spawn doctor`, even when a progress line already printed the error. An
+    AWS host name that won't resolve counts as a network problem, unless
+    you've configured an endpoint (`AWS_ENDPOINT_URL`). A deadline spawn
+    itself set doesn't count as one.
+  - **`spawn doctor` ends with one verdict line:**
+    - `Ready to launch`;
+    - `Ready to launch, unverified: <what> (<check>)`, when a read failed or
+      IAM's policy simulator couldn't answer;
+    - `Not ready: <first blocker> (<check>)`;
+    - `Account setup missing: run 'spawn setup-account' (administrator)`.
+
+    It says `Not ready` only when the launch is certain to be refused: a
+    check fails only when your credentials are refused, and a throttle, a 5xx
+    or a timeout is a warning. A RunInstances probe refused for its instance
+    type but allowed for another warns, naming the type, since yours may be
+    allowed. The IAM probe reads spored's instance profile, as the launch
+    does. `-o json` adds `verdict` and `blockers[]` beside `ready_to_launch`.
+    When a check fails, a short pointer to the IAM baseline stays above the
+    verdict.
+  - **New doctor checks for what `spawn setup-account` provisions.** Both
+    are read at the ARNs the launch and setup-account use. Those are in the
+    aws partition only for now (#1701), so with credentials elsewhere doctor
+    reports them unverified.
+    - The permissions boundary: present, with the same document as this
+      spawn's. Without it, a launch that creates or updates an instance role
+      is refused, unless your credentials may create IAM policies, in which
+      case the launch creates it. So a missing boundary blocks only when IAM's
+      policy simulator says you may not create it: an explicit or implicit
+      deny, with no condition (MFA, a source IP, a tag) left unevaluated. When
+      a condition is, or the simulator can't answer, it warns. It simulates
+      your user, or your role with its path, read with `iam:GetRole`, so IAM
+      Identity Center roles work. The account's root user may always create
+      it. A boundary your credentials may not read blocks too, since the
+      launch reads it first.
+    - The user lifecycle policy: present, and whether your launches can mark
+      the account's lifecycle lease. spawn simulates the lease actions, by
+      the same rules, so AdministratorAccess, an inline policy or a
+      permission set counts as well as the policy itself. Launches work
+      without it, and spore.host's infra account doesn't use it.
+  - **`spawn launch --dry-run` checks account readiness:** credentials, region,
+    the permissions boundary (only when the launch would create or update a
+    role, so not with `--instance-profile` or on a nested spore), VPC Block
+    Public Access, and the subnet and endpoints. It reads what the launch
+    reads, and agrees with doctor. A dry run can no longer pass when the
+    launch would be refused: it ends with doctor's `Not ready: …` or
+    `Account setup missing` line. Otherwise it ends with what it checked,
+    what it can't prove (capacity, the launch's own IAM writes, SCPs and
+    network ACLs, the boot itself), and `Ready to launch`, or `Ready to
+    launch, unverified: …`.
+    - VPC Block Public Access is `Not ready` only where a launch is refused,
+      the untouched default VPC. Anywhere else, and with `--no-public-ip`,
+      what it may block is a warning, as is BPA with no default VPC or subnet
+      to land in.
+    - A subnet spawn couldn't read is `Not ready` when your credentials are
+      refused, and unverified for a throttle, a 5xx or a timeout. With
+      `--allow-missing-endpoints` it's `Not ready (overridden)`, never a pass.
+    - A blocker that `--allow-block-public-access` or
+      `--allow-missing-endpoints` lets through is `Not ready (overridden): …`.
+    - `-o json` adds `readiness`.
+
 ## [0.171.0] - 2026-12-05
 
 ### Added

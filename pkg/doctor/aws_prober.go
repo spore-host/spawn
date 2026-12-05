@@ -20,6 +20,7 @@ import (
 	"github.com/spore-host/libs/lifecycle"
 
 	"github.com/spore-host/spawn/pkg/aws"
+	"github.com/spore-host/spawn/pkg/awsfault"
 	spawnconfig "github.com/spore-host/spawn/pkg/config"
 	"github.com/spore-host/spawn/pkg/footprintspawn"
 	"github.com/spore-host/spawn/pkg/lifecyclemark"
@@ -134,7 +135,8 @@ func authorizedOrDryRunOK(err error) error {
 		case code == "DryRunOperation":
 			return nil // authorized
 		case code == "UnauthorizedOperation" || strings.HasPrefix(code, "AccessDenied"):
-			return fmt.Errorf("%s", code)
+			// The SDK error kept in the chain, so doctor can class it.
+			return fmt.Errorf("%s: %w", code, err)
 		case strings.HasPrefix(code, "InvalidAMIID") || strings.HasPrefix(code, "InvalidParameter") || code == "MissingParameter":
 			return nil // reached parameter validation → not an authz rejection
 		}
@@ -148,26 +150,67 @@ func (p *awsProber) EC2Describe(ctx context.Context) error {
 	return err
 }
 
+// probeInstanceType is the instance type EC2LaunchPermission's DryRun
+// asks for, and probeAltInstanceType the one it retries with when that one
+// is refused, to tell an instance-type restriction from a refusal of
+// RunInstances itself.
+const (
+	probeInstanceType    = ec2types.InstanceTypeT3Micro
+	probeAltInstanceType = ec2types.InstanceTypeM5Large
+)
+
+// ErrInstanceTypeRestricted is wrapped by EC2LaunchPermission when
+// RunInstances is refused for the probe's instance type but allowed for
+// another: an instance-type restriction, and the type a launch asks for may
+// be allowed, so a warning, not a failure (#1699 targeted check).
+var ErrInstanceTypeRestricted = errors.New("RunInstances is restricted by instance type")
+
 func (p *awsProber) EC2LaunchPermission(ctx context.Context) error {
 	cli := ec2.NewFromConfig(p.cfg)
 	// DryRun RunInstances: AWS validates permissions without launching anything.
 	// An authorized caller gets DryRunOperation; an unauthorized one gets
 	// UnauthorizedOperation. We pass a syntactically-valid but never-executed request.
-	_, err := cli.RunInstances(ctx, &ec2.RunInstancesInput{
-		DryRun:       awssdk.Bool(true),
-		MaxCount:     awssdk.Int32(1),
-		MinCount:     awssdk.Int32(1),
-		InstanceType: ec2types.InstanceTypeT3Micro,
-		ImageId:      awssdk.String("ami-00000000000000000"),
-	})
-	return authorizedOrDryRunOK(err)
+	dryRun := func(t ec2types.InstanceType) error {
+		_, err := cli.RunInstances(ctx, &ec2.RunInstancesInput{
+			DryRun:       awssdk.Bool(true),
+			MaxCount:     awssdk.Int32(1),
+			MinCount:     awssdk.Int32(1),
+			InstanceType: t,
+			ImageId:      awssdk.String("ami-00000000000000000"),
+		})
+		return authorizedOrDryRunOK(err)
+	}
+	return launchPermissionVerdict(dryRun)
+}
+
+// launchPermissionVerdict is EC2LaunchPermission's reading of its DryRuns:
+// the probe's type authorized is a pass; refused for it but authorized for
+// another, an instance-type restriction (ErrInstanceTypeRestricted, a
+// warning naming the type); refused for both, the refusal. Pure but for
+// dryRun.
+func launchPermissionVerdict(dryRun func(ec2types.InstanceType) error) error {
+	err := dryRun(probeInstanceType)
+	if err == nil || awsfault.Classify(err) != awsfault.Permissions {
+		return err
+	}
+	if dryRun(probeAltInstanceType) == nil {
+		return fmt.Errorf("%w: refused for %s, the probe's type, but allowed for %s, so a policy restricts which types these "+
+			"credentials may launch; the type you launch may be allowed (%v)", ErrInstanceTypeRestricted, probeInstanceType,
+			probeAltInstanceType, err)
+	}
+	return err
 }
 
 func (p *awsProber) IAMInstanceProfileAccess(ctx context.Context) error {
 	cli := iam.NewFromConfig(p.cfg)
-	// A read that requires iam list access; if the identity can't even list
-	// instance profiles it almost certainly can't create the spored one.
-	_, err := cli.ListInstanceProfiles(ctx, &iam.ListInstanceProfilesInput{MaxItems: awssdk.Int32(1)})
+	// The launch's first IAM read (ensureSporedProfile): its instance
+	// profile by name. Missing is fine (the launch creates it); a refusal is
+	// the launch's refusal too (#1699 targeted check).
+	_, err := cli.GetInstanceProfile(ctx, &iam.GetInstanceProfileInput{InstanceProfileName: awssdk.String(aws.SporedInstanceProfileName)})
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) && apiErr.ErrorCode() == "NoSuchEntity" {
+		return nil
+	}
 	return err
 }
 
@@ -239,6 +282,11 @@ func sweepRoleVerdict(ctx context.Context, acct string, st aws.SweepRoleState, i
 func (p *awsProber) VPCAndSubnet(ctx context.Context) (string, error) {
 	region := p.cfg.Region
 	vpcID, err := p.client.GetDefaultVPC(ctx, region)
+	if err != nil && awsfault.Classify(err) != awsfault.None {
+		// A read that failed, not a region with no default VPC: doctor
+		// classes it (#1699 targeted check).
+		return "", fmt.Errorf("could not read the default VPC in %s: %w", region, err)
+	}
 	if err != nil || vpcID == "" {
 		// Without a default VPC a launch needs --subnet-id; whether that can
 		// work depends on there being any subnet at all (#1161).
@@ -249,13 +297,164 @@ func (p *awsProber) VPCAndSubnet(ctx context.Context) (string, error) {
 		if serr != nil {
 			return "", fmt.Errorf("no default VPC in %s, and its subnets could not be listed: %w", region, serr)
 		}
-		return "", fmt.Errorf("no default VPC and no subnet found in %s", region)
+		return "", fmt.Errorf("%w: no default VPC and no subnet found in %s", ErrNoSubnet, region)
 	}
 	subnets, err := p.client.GetSubnets(ctx, region, vpcID)
-	if err != nil || len(subnets) == 0 {
-		return "", fmt.Errorf("VPC %s has no usable subnet", vpcID)
+	switch {
+	case err != nil:
+		return "", fmt.Errorf("could not list the subnets of %s: %w", vpcID, err)
+	case len(subnets) == 0:
+		return "", fmt.Errorf("%w: VPC %s has no usable subnet", ErrNoSubnet, vpcID)
 	}
 	return fmt.Sprintf("%s / %d subnet(s)", vpcID, len(subnets)), nil
+}
+
+// PermissionsBoundary checks the account's spawn-instance boundary, which
+// `spawn setup-account` provisions (#1699), and, when it is missing, whether
+// these credentials may create it, as a default launch would.
+func (p *awsProber) PermissionsBoundary(ctx context.Context) (string, error) {
+	s, err := p.client.PermissionsBoundaryStatus(ctx)
+	var creatable *bool
+	why := ""
+	if err == nil && !s.Exists {
+		creatable, why = p.client.BoundaryCreatable(ctx)
+	}
+	return boundaryVerdict(s, err, creatable, why)
+}
+
+// boundaryVerdict is the PermissionsBoundary probe's result. A missing
+// boundary blocks a default launch only when these credentials are known not
+// to be able to create it: a launch that may creates it itself. Pure.
+func boundaryVerdict(s aws.BoundaryStatus, err error, creatable *bool, why string) (string, error) {
+	detail, verdict := boundaryFinding(s, err, creatable, why)
+	if s.Partition == "" || s.Partition == "aws" || errors.Is(verdict, ErrBoundaryMissing) || errors.Is(verdict, ErrBoundaryUnreadable) {
+		// In aws, or a certain blocker, which wins outside it too, as in the
+		// dry run (#1699 targeted check).
+		return detail, verdict
+	}
+	// The ARN read is the launch's, which is in the aws partition only
+	// (#1701): whatever else it says, a launch here is not supported yet.
+	note := fmt.Errorf("these credentials are in the %s partition, and spawn builds its launches' IAM ARNs in the aws partition "+
+		"only, so launches here are not supported yet (%s)", s.Partition, aws.ForeignPartitionIssue)
+	if verdict != nil {
+		note = fmt.Errorf("%w. Also, %v", verdict, note)
+	}
+	return detail, unverified(foreignPartitionReason, note)
+}
+
+// foreignPartitionReason is the verdict's reason for credentials outside the
+// aws partition.
+const foreignPartitionReason = "launches outside the aws partition are not supported yet (" + aws.ForeignPartitionIssue + ")"
+
+// boundaryFinding is boundaryVerdict's judgment of the boundary itself.
+// Pure.
+func boundaryFinding(s aws.BoundaryStatus, err error, creatable *bool, why string) (string, error) {
+	switch {
+	case err != nil && (awsfault.Classify(err) == awsfault.Permissions || awsfault.Classify(err) == awsfault.Credentials):
+		// A launch reads it before it creates or updates a role, and is
+		// refused the same way (#1699 third review).
+		return "", fmt.Errorf("%w (%v). A launch that creates or updates an instance role (every launch without "+
+			"--instance-profile) reads it first and is refused the same way: grant iam:GetPolicy on it (see the IAM baseline)",
+			ErrBoundaryUnreadable, err)
+	case err != nil:
+		return "", unverified("the spawn permissions boundary could not be read", fmt.Errorf("could not read it (%v). Every role "+
+			"spawn creates is capped with it, and without it a launch that creates or updates an instance role is refused unless "+
+			"the caller may create it", err))
+	case !s.Exists && creatable != nil && !*creatable:
+		return "", fmt.Errorf("%w: %s does not exist and these credentials may not create it, so a launch that creates or updates "+
+			"an instance role (every launch without --instance-profile) is refused. An administrator runs `spawn setup-account` "+
+			"once per account", ErrBoundaryMissing, s.ARN)
+	case !s.Exists && creatable != nil:
+		return "", fmt.Errorf("%w: %s does not exist. These credentials may create IAM policies, so this identity's first launch "+
+			"creates it; `spawn setup-account` provisions it for everyone else", ErrSetupMissing, s.ARN)
+	case !s.Exists:
+		return "", unverified("spawn could not tell whether these credentials may create the missing permissions boundary",
+			fmt.Errorf("%w: %s does not exist, and spawn could not tell whether these credentials may create it (%s). If they "+
+				"may not, a launch that creates or updates an instance role is refused: an administrator runs `spawn setup-account` "+
+				"once per account", ErrSetupMissing, s.ARN, why))
+	case s.Matches == nil:
+		// Unknown, not current (#1699 third review): a warning.
+		return s.ARN + " exists", fmt.Errorf("spawn could not tell whether it is this spawn's: %s. If an older spawn wrote it, "+
+			"an administrator runs `spawn setup-account` to update it", s.Unread)
+	case !*s.Matches:
+		return "differs from this spawn's", fmt.Errorf("%w: %s's document differs from this spawn's. If an older spawn wrote it, "+
+			"an administrator runs `spawn setup-account` to update it", ErrSetupMissing, s.ARN)
+	}
+	return s.ARN + " (current)", nil
+}
+
+// UserLifecyclePolicy checks the account's user lifecycle policy, which
+// `spawn setup-account` provisions, and whether it reaches this identity
+// (#1699).
+func (p *awsProber) UserLifecyclePolicy(ctx context.Context) (string, error) {
+	s, err := p.client.UserLifecyclePolicyStatus(ctx)
+	return lifecyclePolicyVerdict(s, err)
+}
+
+// lifecyclePolicyVerdict is the UserLifecyclePolicy probe's result. Pure.
+// Launches never depend on the policy: without it the account's lease is
+// not marked, so the idle teardown never judges the account (spawn#1654).
+// Whether this identity's launches can mark the lease is IAM's simulator's
+// answer on the lease actions (CanMark), not the policy's attachment, which
+// AdministratorAccess, an inline policy or a permission set can stand in
+// for; when the simulator cannot say, the wording says what else could
+// grant them (#1699 final review).
+func lifecyclePolicyVerdict(s aws.LifecyclePolicyStatus, err error) (string, error) {
+	if err == nil && s.Partition != "" && s.Partition != "aws" {
+		// Not read: setup-account's ARN is in the aws partition only (#1701).
+		return s.ARN, unverified(foreignPartitionReason, fmt.Errorf("these credentials are in the %s partition, and %s is "+
+			"in the aws partition only, so spawn did not read it; launches here are not supported yet (%s)", s.Partition, s.ARN,
+			aws.ForeignPartitionIssue))
+	}
+	canMark := s.CanMark != nil && *s.CanMark
+	cannotMark := s.CanMark != nil && !*s.CanMark
+	unlessOther := fmt.Sprintf("unless another policy grants the lease actions (spawn could not tell: %s)", orUnknown(s.MarkUnknown))
+	switch {
+	case err != nil:
+		return "", fmt.Errorf("could not read it (%v). Launches do not depend on it; it lets them mark the account's lifecycle lease", err)
+	case s.Account == footprintspawn.InfraAccountID:
+		// setup-account does not create it there, on purpose (spawn#1672).
+		return "not used in spore.host's infra account", nil
+	case !s.Exists && canMark:
+		return "", fmt.Errorf("%w: %s does not exist. This identity's policies allow every lease action, so its own launches "+
+			"mark the account's lifecycle lease, but other users' launches need the policy. An administrator runs `spawn setup-account`, "+
+			"which creates it", ErrSetupMissing, s.ARN)
+	case !s.Exists && cannotMark:
+		return "", fmt.Errorf("%w: %s does not exist. Launches still work, but this identity's launches cannot mark the account's "+
+			"lifecycle lease, so the idle teardown never judges the account. An administrator runs `spawn setup-account`, which "+
+			"creates it", ErrSetupMissing, s.ARN)
+	case !s.Exists:
+		return "", fmt.Errorf("%w: %s does not exist. Launches still work, but %s they cannot mark the account's lifecycle "+
+			"lease, so the idle teardown never judges the account. An administrator runs `spawn setup-account`, which creates it",
+			ErrSetupMissing, s.ARN, unlessOther)
+	case canMark && s.Attached != nil && *s.Attached:
+		return fmt.Sprintf("%s, attached to %s", s.ARN, s.Principal), nil
+	case canMark:
+		return fmt.Sprintf("%s exists; this identity's policies allow every lease action, so its launches mark the lifecycle lease", s.ARN), nil
+	case cannotMark && s.Attached != nil && *s.Attached:
+		return "", fmt.Errorf("%s is attached to %s, but IAM's policy simulator denies it some lease actions (a permissions "+
+			"boundary or an explicit deny), so its launches cannot mark the lifecycle lease", s.ARN, s.Principal)
+	case cannotMark && s.Attached != nil:
+		return "", fmt.Errorf("%w: %s exists but is not attached to %s or its groups, and no other policy grants the lease "+
+			"actions, so this identity's launches cannot mark the lifecycle lease. An administrator attaches it (spawn "+
+			"setup-account prints how)", ErrSetupMissing, s.ARN, s.Principal)
+	case s.Attached != nil && *s.Attached:
+		return fmt.Sprintf("%s, attached to %s", s.ARN, s.Principal), nil
+	case s.Attached != nil:
+		return "", fmt.Errorf("%w: %s exists but is not attached to %s or its groups, so %s this identity's launches cannot "+
+			"mark the lifecycle lease. An administrator attaches it (spawn setup-account prints how)", ErrSetupMissing, s.ARN,
+			s.Principal, unlessOther)
+	}
+	// Unknown, not attached (#1699 third review): a warning.
+	return s.ARN + " exists", fmt.Errorf("spawn could not tell whether it reaches this identity: %s. Without it, %s, this "+
+		"identity's launches cannot mark the lifecycle lease", orUnknown(s.Unknown), unlessOther)
+}
+
+func orUnknown(s string) string {
+	if s == "" {
+		return "unknown"
+	}
+	return s
 }
 
 // BlockPublicAccess checks the region's VPC Block Public Access against a
@@ -270,13 +469,14 @@ func (p *awsProber) BlockPublicAccess(ctx context.Context) (string, error) {
 func bpaVerdict(check aws.BPACheck, err error) (string, error) {
 	switch {
 	case err != nil:
-		return "", fmt.Errorf("could not read it (%v). If it is on, a launch it blocks cannot reach S3 or EC2 and retires at boot "+
-			"(spawn launch warns and goes on); the IAM baseline grants ec2:DescribeVpcBlockPublicAccessOptions and "+
-			"ec2:DescribeVpcBlockPublicAccessExclusions. %s", err, aws.BlockPublicAccessDocURL)
+		return "", unverified("VPC Block Public Access could not be read", fmt.Errorf("could not read it (%v). If it is on, a "+
+			"launch it blocks cannot reach S3 or EC2 and retires at boot (spawn launch warns and goes on); the IAM baseline grants "+
+			"ec2:DescribeVpcBlockPublicAccessOptions and ec2:DescribeVpcBlockPublicAccessExclusions. %s", err, aws.BlockPublicAccessDocURL))
 	case check.Blocked:
 		return check.BPA.Mode + " in " + check.BPA.Region, fmt.Errorf("%w: %s", ErrBlocksDefaultLaunch, check.Summary())
 	case check.Unknown != "":
-		return check.BPA.Mode + " in " + check.BPA.Region, errors.New(check.Summary())
+		return check.BPA.Mode + " in " + check.BPA.Region, unverified("spawn could not tell whether VPC Block Public Access blocks a default launch",
+			errors.New(check.Summary()))
 	case check.BPA.On() && (check.Target.NoDefaultVPC || check.Target.NoDefaultSubnet):
 		what := "no default VPC"
 		if check.Target.NoDefaultSubnet {

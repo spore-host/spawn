@@ -10,10 +10,12 @@ import (
 	"github.com/spore-host/libs/i18n"
 	"github.com/spore-host/libs/update"
 	"github.com/spore-host/spawn/pkg/aws"
+	"github.com/spore-host/spawn/pkg/awsfault"
 	"github.com/spore-host/spawn/pkg/buildinfo"
 	spawnconfig "github.com/spore-host/spawn/pkg/config"
 	"github.com/spore-host/spawn/pkg/launcher"
 	"github.com/spore-host/spawn/pkg/progress"
+	"github.com/spore-host/spawn/pkg/stuckhint"
 )
 
 // Version is the release version, injected at build time by GoReleaser
@@ -79,7 +81,9 @@ func Execute() {
 	// own GetCallerIdentity reported, so it makes no STS call of its own:
 	// every config built for the caller's account notes it. Here, not in
 	// pkg/, so no other program that imports spawn's packages records it.
-	spawnconfig.SetCLIAPIOptions(callerAccounts.Middleware)
+	// And the stuck hint (#1699): an AWS call still waiting after 15 s says
+	// so, once, and points at `spawn doctor`.
+	spawnconfig.SetCLIAPIOptions(callerAccounts.Middleware, stuckHints.Middleware)
 
 	// Chat-platform entry points are hidden from help unless opted in
 	// (chat_gate.go, spore-host/spore-host#611).
@@ -111,12 +115,25 @@ func Execute() {
 // twice (#1470, #1473). An error printed whole is skipped; a wrapped one
 // prints only its context, with the printed part as progress.ShownRef.
 func printCommandError(w io.Writer, err error) {
-	text := progress.Unshown(err)
-	if text == "" {
-		return
+	// A credential, permission, network or endpoint failure ends with the
+	// pointer to the command that checks all four (#1699), unless the error
+	// already names it. Decided on the whole error, before the part a
+	// progress line already printed is dropped: that part may be all of it.
+	pointer := awsfault.Pointer(awsfault.Classify(err))
+	if strings.Contains(err.Error(), "spawn doctor") {
+		pointer = ""
 	}
-	_, _ = fmt.Fprintln(w, text)
+	if text := progress.Unshown(err); text != "" {
+		_, _ = fmt.Fprintln(w, text)
+	}
+	if pointer != "" {
+		_, _ = fmt.Fprintln(w, pointer)
+	}
 }
+
+// stuckHints is the stuck hint every AWS call the CLI makes carries
+// (#1699, pkg/stuckhint).
+var stuckHints = stuckhint.New(os.Stderr, stuckhint.DefaultAfter)
 
 // startUpdateCheck kicks off the background release check for the resolved
 // version, or returns an already-closed channel for a dev build.
