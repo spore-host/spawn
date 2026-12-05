@@ -3,12 +3,14 @@ package aws
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
+	cftypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 	cwlogs "github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -68,13 +70,16 @@ type FootprintInput struct {
 // nothing depends on, or one that is only ever depended on), or was taken in
 // the direction that keeps the resource: untagged, so legacy-name, which is
 // never deleted; an id for a name, which matches no pattern.
+//
+// `spawn footprint -o json` writes them as the report's "gaps" (spawn#1689),
+// and `spawn teardown --plan` refuses a report with any, or without the key.
 type FootprintGap struct {
 	// Region is the region whose listing failed, or "global"
 	// (footprintspawn.RegionGlobal) for an account-wide one. A gap holds its
 	// own region's plan and the global one.
-	Region string
+	Region string `json:"region"`
 	// Warning is the failure, as it appears in the report's Warnings.
-	Warning string
+	Warning string `json:"warning"`
 }
 
 // FootprintReport turns in into the libs/footprint report, adding what the
@@ -87,10 +92,19 @@ type FootprintGap struct {
 // direction (a resource whose use could not be checked is active, a bucket
 // whose emptiness could not be checked holds user data, one whose tags could
 // not be read is untagged). The warnings that leave the plan a blind spot are
-// FootprintGaps; footprintReport returns them.
+// FootprintGaps; FootprintReportWithGaps returns them.
 func (c *Client) FootprintReport(ctx context.Context, in FootprintInput) *footprint.Report {
 	rep, _ := c.footprintReport(ctx, in)
 	return rep
+}
+
+// FootprintReportWithGaps is FootprintReport and the listings it could not
+// complete that leave a plan made from it a blind spot (FootprintGap): the
+// ones the scans in in already met (GatherFootprint's), and the report's own
+// (spawn#1689). Pass GatherFootprint's FootprintInput itself, with Account
+// and Now set: a FootprintInput built field by field loses the scans' gaps.
+func (c *Client) FootprintReportWithGaps(ctx context.Context, in FootprintInput) (*footprint.Report, []FootprintGap) {
+	return c.footprintReport(ctx, in)
 }
 
 func (c *Client) footprintReport(ctx context.Context, in FootprintInput) (*footprint.Report, []FootprintGap) {
@@ -126,6 +140,8 @@ func (c *Client) footprintReport(ctx context.Context, in FootprintInput) (*footp
 	b.enrichBuckets(ctx)
 	b.enrichControlPlaneTags(ctx)
 	b.markInUse(ctx, in.Regions)
+	// After every row and its tags are in.
+	b.linkStacks()
 
 	rep := footprint.NewReport(fs.Tool, in.Account, now)
 	for i := range b.res {
@@ -212,6 +228,8 @@ type fpBuilder struct {
 	facts    map[string]*fs.Facts
 	warnings []string
 	gaps     []FootprintGap
+	// stacks are the stacks listed, with what each made (linkStacks).
+	stacks []listedStack
 	// What the IAM and bucket passes need beyond the resource itself.
 	profileRoles map[string][]string // profile ARN -> role ARNs
 	bucketRegion map[string]string
@@ -495,8 +513,14 @@ var failedStackStatus = map[string]bool{
 // (spawn#1684). ListStacks has no resource-level ARN, and an unnamed
 // DescribeStacks is not authorized against a stack ARN, so both are
 // Resource '*'.
+//
+// Each stack's resources are listed too (cloudformation:ListStackResources,
+// spawn#1689), so that what a stack made is kept with it (linkStacks). A
+// listing that fails is a gap: a resource the stack made could match a
+// pattern and be planned for deletion from under it.
 func (b *fpBuilder) scanStacks(ctx context.Context, region string) {
-	p := cloudformation.NewDescribeStacksPaginator(cloudformation.NewFromConfig(b.c.regionalConfig(region)), &cloudformation.DescribeStacksInput{})
+	cf := cloudformation.NewFromConfig(b.c.regionalConfig(region))
+	p := cloudformation.NewDescribeStacksPaginator(cf, &cloudformation.DescribeStacksInput{})
 	for p.HasMorePages() {
 		page, err := p.NextPage(ctx)
 		if err != nil {
@@ -515,6 +539,7 @@ func (b *fpBuilder) scanStacks(ctx context.Context, region string) {
 				tags[aws.ToString(t.Key)] = aws.ToString(t.Value)
 			}
 			f := b.add(footprint.Resource{ARN: aws.ToString(st.StackId), Type: fs.TypeStack, Region: region, Name: name, Tags: tags})
+			b.listStackResources(ctx, cf, region, aws.ToString(st.StackId), name)
 			status := string(st.StackStatus)
 			switch {
 			case strings.HasSuffix(status, "_IN_PROGRESS"):
@@ -525,6 +550,121 @@ func (b *fpBuilder) scanStacks(ctx context.Context, region string) {
 			}
 		}
 	}
+}
+
+// stackResourcesAPI is the slice of CloudFormation listStackResources reads.
+type stackResourcesAPI interface {
+	ListStackResources(ctx context.Context, in *cloudformation.ListStackResourcesInput, optFns ...func(*cloudformation.Options)) (*cloudformation.ListStackResourcesOutput, error)
+}
+
+// listedStack is a stack the footprint listed, and the resources it made.
+type listedStack struct {
+	arn, name, region string
+	resources         []stackResource
+}
+
+// stackResource is one resource a stack made: its CloudFormation type and
+// physical ID (a name, an ID, an ARN or, for a queue, its URL).
+type stackResource struct{ typ, physical string }
+
+// listStackResources records the resources the stack arn made
+// (ListStackResources), for linkStacks. One the stack has deleted
+// (DELETE_COMPLETE) is no longer its. A listing that fails is a gap in
+// region's plan and the global one (spawn#1689).
+func (b *fpBuilder) listStackResources(ctx context.Context, api stackResourcesAPI, region, arn, name string) {
+	st := listedStack{arn: arn, name: name, region: region}
+	p := cloudformation.NewListStackResourcesPaginator(api, &cloudformation.ListStackResourcesInput{StackName: aws.String(arn)})
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		if err != nil {
+			b.gap(region, fmt.Sprintf("%s: cloudformation stack %s: its resources: %v (listing them needs cloudformation:ListStackResources; "+
+				"without them, what the stack made is not kept with it)", region, name, err))
+			break
+		}
+		for _, r := range page.StackResourceSummaries {
+			if r.ResourceStatus == cftypes.ResourceStatusDeleteComplete {
+				continue
+			}
+			st.resources = append(st.resources, stackResource{typ: aws.ToString(r.ResourceType), physical: aws.ToString(r.PhysicalResourceId)})
+		}
+	}
+	// Kept even when the listing failed: the aws:cloudformation:stack-id
+	// tag still links what it can.
+	b.stacks = append(b.stacks, st)
+}
+
+// cfnStackIDTag is the tag CloudFormation puts on a resource it made, where
+// the type takes tags: the stack's ARN. IAM roles carry none.
+const cfnStackIDTag = "aws:cloudformation:stack-id"
+
+// linkStacks keeps what each stack made with it (spawn#1689): a resource a
+// listed stack's resources name, or tagged with its stack ID, is a
+// dependency of the stack's row, so a plan that keeps the stack (no pattern
+// deletes a stack) skips it; and its Facts.Stack classes it permanent,
+// which holds across planners that plan one scope at a time, where a
+// regional stack's row is not in the global plan of the role it made. A
+// resource tagged with the stack ID of a stack the footprint did not list
+// (another tool's, or one whose listing failed) is the stack's all the same.
+func (b *fpBuilder) linkStacks() {
+	byARN := map[string]*listedStack{}
+	for i := range b.stacks {
+		byARN[b.stacks[i].arn] = &b.stacks[i]
+	}
+	for i := range b.res {
+		r := &b.res[i]
+		if r.Type == fs.TypeStack {
+			continue
+		}
+		var owner *listedStack
+		if id := r.Tags[cfnStackIDTag]; id != "" {
+			if st := byARN[id]; st != nil {
+				owner = st
+			} else if _, name := identify(id); name != "" {
+				b.facts[r.ARN].Stack = name
+				continue
+			}
+		}
+		for j := 0; owner == nil && j < len(b.stacks); j++ {
+			if b.stacks[j].owns(*r) {
+				owner = &b.stacks[j]
+			}
+		}
+		if owner == nil {
+			continue
+		}
+		b.facts[r.ARN].Stack = owner.name
+		if si, ok := b.byARN[owner.arn]; ok && !slices.Contains(b.res[si].DependsOn, r.ARN) {
+			b.res[si].DependsOn = append(b.res[si].DependsOn, r.ARN)
+		}
+	}
+}
+
+// owns reports whether one of the stack's resources is r: the same type, in
+// the stack's region (or global, for IAM), and a physical ID that is r's
+// ARN, its name, the ID its ARN ends in or, for a queue, the last part of
+// its URL, and for an EventBridge rule on a custom bus, the part after
+// "bus|".
+func (s listedStack) owns(r footprint.Resource) bool {
+	if r.Region != s.region && r.Region != fs.RegionGlobal {
+		return false
+	}
+	_, short := identify(r.ARN)
+	for _, sr := range s.resources {
+		if sr.typ != r.Type || sr.physical == "" {
+			continue
+		}
+		id := sr.physical
+		switch r.Type {
+		case fs.TypeQueue:
+			id = id[strings.LastIndexByte(id, '/')+1:]
+		case fs.TypeRule:
+			id = id[strings.LastIndexByte(id, '|')+1:]
+		}
+		if id == r.ARN || id == r.Name || id == short {
+			return true
+		}
+	}
+	return false
 }
 
 // PipelineTopicPrefix starts the SNS topics the pipeline orchestrator

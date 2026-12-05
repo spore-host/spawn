@@ -331,7 +331,9 @@ func applyImplied(op foundOp, input ssa.Value, call ssa.Instruction, cg *callgra
 		op.display += " [" + strings.Join(fields, ",") + " set]"
 	}
 	if len(unset) > 0 {
-		op.display += " [" + strings.Join(unset, ",") + " unset]"
+		// "maybe": an Unset rule applies whatever the call sets, so the
+		// field may well be set (spawn#1689).
+		op.display += " [" + strings.Join(unset, ",") + " maybe unset]"
 	}
 	return op
 }

@@ -106,9 +106,10 @@ var (
 	}
 	// lastMileTables is the DynamoDB client of each region's lifecycle table.
 	lastMileTables = lastmilespawn.RegionalTables
-	// lastMileFootprintOf is `spawn footprint --all-regions -o json`.
-	lastMileFootprintOf = func(ctx context.Context, cfg sdkaws.Config, account string, regions []string, now time.Time) (*fp.Report, error) {
-		return spawnaws.NewClientFromConfig(cfg).AccountFootprint(ctx, account, regions, now), nil
+	// lastMileFootprintOf is `spawn footprint --all-regions -o json`, and
+	// the listings it could not complete (spawn#1689).
+	lastMileFootprintOf = func(ctx context.Context, cfg sdkaws.Config, account string, regions []string, now time.Time) (*fp.Report, []spawnaws.FootprintGap) {
+		return spawnaws.NewClientFromConfig(cfg).AccountFootprintWithGaps(ctx, account, regions, now)
 	}
 	// lastMileDeleter re-checks a plan and deletes nothing.
 	lastMileDeleter = func(cfg sdkaws.Config, account string, now func() time.Time) fp.Deleter {
@@ -262,7 +263,7 @@ const lastMileControlRegion = lifecyclemark.ControlRegion
 // budget.
 func lastMileOptions(cfg sdkaws.Config, account string, regions []string, lc *lifecycle.Client) lastmile.Options {
 	live := &lastMileFootprint{load: func(ctx context.Context) (*fp.Report, error) {
-		return lastMileFootprintOf(ctx, cfg, account, regions, lastMileNow())
+		return completeFootprint(lastMileFootprintOf(ctx, cfg, account, regions, lastMileNow()))
 	}}
 	return lastmile.Options{
 		Tool:      tags.ToolSpawn,
@@ -307,6 +308,22 @@ func lastMileVisibility(ctx context.Context, cfg sdkaws.Config, account string, 
 		return false, nil
 	}
 	return true, lastMileActivity(cfg, account)
+}
+
+// completeFootprint is rep when the footprint has no gap, and otherwise an
+// error naming them, so the last mile makes no plan from it (spawn#1689): a
+// listing that failed where its rows can keep a resource leaves the plan
+// blind to what it would have kept, and the reaper's account-idle sweep and
+// `spawn teardown --plan` hold such a plan too.
+func completeFootprint(rep *fp.Report, gaps []spawnaws.FootprintGap) (*fp.Report, error) {
+	if len(gaps) == 0 {
+		return rep, nil
+	}
+	var why []string
+	for _, g := range gaps {
+		why = append(why, g.Warning)
+	}
+	return nil, fmt.Errorf("the footprint is incomplete, so no plan is made from it: %s", strings.Join(why, "; "))
 }
 
 // lastMileFootprint is spawn's footprint of every region, read at most once

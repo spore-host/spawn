@@ -29,7 +29,13 @@
 //     `spawn setup-account --remove`), anything tagged
 //     spore-host:permanent=true or spore-host:role=service, and everything in
 //     spore.host's infra account (InfraAccountID), whose service shares
-//     spawn's tags with workload litter (spore-host/spore-host#750);
+//     spawn's tags with workload litter (spore-host/spore-host#750), and
+//     anything a CloudFormation stack made (Facts.Stack, spawn#1689): the
+//     stack owns it, and deleting it from under the stack breaks the stack's
+//     update and deletion, so teardown leaves it to the stack. Planners run
+//     per scope (a region, or global for IAM), so a regional stack's
+//     dependency on its global role would not reach the role's plan; the
+//     class does;
 //   - user-data: what holds the user's data or is the user's (a results
 //     bucket that is not provably empty, any other bucket, AMIs, snapshots,
 //     a workstation key pair, an Elastic IP spawn did not allocate);
@@ -197,6 +203,10 @@ type Facts struct {
 	InUse string
 	// Residue: it is spawn's own machinery (what).
 	Residue string
+	// Stack: the CloudFormation stack that made it (its name), read from
+	// the stack's resources or the aws:cloudformation:stack-id tag
+	// (spawn#1689).
+	Stack string
 }
 
 // Classify is a resource's class, and why, by the rules in the package
@@ -213,6 +223,9 @@ func Classify(r footprint.Resource, f Facts) (footprint.Class, string) {
 		return footprint.ClassPermanent, "tagged " + tags.Permanent + "=" + tags.PermanentTrue
 	case f.Account == InfraAccountID:
 		return footprint.ClassPermanent, "in spore.host's infra account, whose service shares spawn's tags"
+	case f.Stack != "":
+		return footprint.ClassPermanent, "made by the CloudFormation stack " + f.Stack + ", which owns it: teardown leaves it to the stack " +
+			"(delete the stack instead)"
 	case f.UserData != "":
 		return footprint.ClassUserData, f.UserData
 	case f.InUse != "":

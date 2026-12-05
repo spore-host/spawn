@@ -656,6 +656,7 @@ func (*Client) FindCapacityBlockOffering(ctx context.Context, region, offeringID
 func (*Client) FindKeyPairByFingerprint(ctx context.Context, region, fingerprint string) (string, error)
 func (*Client) FindOrphanedSpawnAddresses(ctx context.Context, region string) ([]ManagedResource, error)
 func (*Client) FootprintReport(ctx context.Context, in FootprintInput) *footprint.Report
+func (*Client) FootprintReportWithGaps(ctx context.Context, in FootprintInput) (*footprint.Report, []FootprintGap)
 func (*Client) GatherFootprint(ctx context.Context, regions []string) FootprintInput
 func (*Client) GetAL2023AMI(ctx context.Context, region string, arch string, gpu bool) (string, error)
 func (*Client) GetAMISnapshots(ctx context.Context, region, amiID string) ([]SnapshotDetail, error)

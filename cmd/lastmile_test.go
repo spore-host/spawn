@@ -34,6 +34,7 @@ import (
 	"github.com/spore-host/libs/lifecycle/lifecycletest"
 	"github.com/spore-host/libs/tags"
 
+	spawnaws "github.com/spore-host/spawn/pkg/aws"
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
 	"github.com/spore-host/spawn/pkg/lastmilespawn"
 	"github.com/spore-host/spawn/pkg/lifecyclemark"
@@ -68,8 +69,8 @@ type lmWorld struct {
 	iamErr  error
 	groups  map[string]*lmGroup // region -> the reaper's teardown schedule group
 	report  *fp.Report
-	fpErr   error
-	planned []string // ARNs the plan deleter re-checked
+	fpGaps  []spawnaws.FootprintGap // the footprint's gaps (spawn#1689)
+	planned []string                // ARNs the plan deleter re-checked
 
 	runs, regionCalls, fpCalls int
 	opts                       lastmile.Options
@@ -128,11 +129,11 @@ func newLMWorld(t *testing.T) *lmWorld {
 			return w.fake(region), nil
 		}
 	}
-	lastMileFootprintOf = func(context.Context, sdkaws.Config, string, []string, time.Time) (*fp.Report, error) {
+	lastMileFootprintOf = func(context.Context, sdkaws.Config, string, []string, time.Time) (*fp.Report, []spawnaws.FootprintGap) {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		w.fpCalls++
-		return w.report, w.fpErr
+		return w.report, w.fpGaps
 	}
 	lastMileDeleter = func(sdkaws.Config, string, func() time.Time) fp.Deleter {
 		return lastmilespawn.ReportOnlyDeleter{
@@ -641,7 +642,9 @@ func TestLastMileNeverTouchesStdoutOrExitStatus(t *testing.T) {
 		},
 		"footprint panics": func(w *lmWorld) {
 			w.staleLease(lmWest)
-			lastMileFootprintOf = func(context.Context, sdkaws.Config, string, []string, time.Time) (*fp.Report, error) { panic("boom") }
+			lastMileFootprintOf = func(context.Context, sdkaws.Config, string, []string, time.Time) (*fp.Report, []spawnaws.FootprintGap) {
+				panic("boom")
+			}
 		},
 		"Run returns warnings and would-dos": func(*lmWorld) {
 			lastMileRun = func(_ context.Context, o lastmile.Options) lastmile.Result {
@@ -1240,24 +1243,30 @@ func TestLastMileNoRegionUsesControlRegion(t *testing.T) {
 }
 
 // TestLastMileFootprintFails: when the footprint a stale lease's plan needs
-// cannot be read, nothing in it is reported removable, and the failure is a
-// warning.
+// is incomplete (spawn#1689: a listing failed where its rows can keep a
+// resource), no plan is made from it, so nothing in it is reported
+// removable, though it lists a deletable group, and the gap is a warning.
 func TestLastMileFootprintFails(t *testing.T) {
 	w := newLMWorld(t)
 	w.staleLease(lmWest)
-	w.fpErr = errors.New("cannot list the account's buckets")
+	w.report.Resources = []fp.Resource{{ARN: "arn:aws:ec2:us-west-2:" + lmAccount + ":security-group/sg-0123456789abcdef0", Type: fs.TypeSecurityGroup,
+		Region: lmWest, Name: "spawn-sg-x", Ownership: fp.OwnershipTagged, Class: fp.ClassLitter, Tags: lmManaged()}}
+	w.fpGaps = []spawnaws.FootprintGap{{Region: lmWest, Warning: "us-west-2: cloudformation stacks: AccessDenied"}}
 	runLastMile(lmListCmd(t))
 	for _, a := range w.result.WouldDo {
 		if a.Kind == lastmile.KindDelete {
-			t.Errorf("would delete %s without a footprint", a.Target)
+			t.Errorf("would delete %s from an incomplete footprint", a.Target)
 		}
+	}
+	if len(w.planned) != 0 {
+		t.Errorf("re-checked %v from an incomplete footprint", w.planned)
 	}
 	var failed bool
 	for _, wn := range w.result.Warnings {
-		failed = failed || strings.Contains(wn, "cannot list the account's buckets")
+		failed = failed || strings.Contains(wn, "the footprint is incomplete, so no plan is made from it: us-west-2: cloudformation stacks: AccessDenied")
 	}
 	if !failed {
-		t.Errorf("the footprint failure is not in the warnings: %v", w.result.Warnings)
+		t.Errorf("the footprint's gap is not in the warnings: %v", w.result.Warnings)
 	}
 }
 
@@ -1316,9 +1325,10 @@ func TestLastMileDefaultSeams(t *testing.T) {
 	if err := d.Delete(ctx, fp.Resource{ARN: "arn:x"}); !errors.Is(err, lastmilespawn.ErrReportOnly) {
 		t.Errorf("Delete = %v", err)
 	}
-	rep, err := lmDefaultFootprintOf(ctx, cfg, lmAccount, []string{lmWest}, lmT0)
-	if err != nil || rep == nil || rep.Tool != tags.ToolSpawn || rep.Account != lmAccount {
-		t.Errorf("footprint = %+v, %v; want spawn's report for %s", rep, err, lmAccount)
+	// Every read refused: the report, and its gaps (spawn#1689).
+	rep, gaps := lmDefaultFootprintOf(ctx, cfg, lmAccount, []string{lmWest}, lmT0)
+	if rep == nil || rep.Tool != tags.ToolSpawn || rep.Account != lmAccount || len(gaps) == 0 {
+		t.Errorf("footprint = %+v, gaps %v; want spawn's report for %s, with the refused listings as gaps", rep, gaps, lmAccount)
 	}
 	if err := lmDefaultInfraReadable(ctx); err == nil {
 		t.Error("the infra tables read with no infra profile")

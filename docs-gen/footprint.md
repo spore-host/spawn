@@ -47,9 +47,16 @@ AMIs (calque's, so never spawn's to delete).
              spawn:managed matched; never deleted), foreign (another tool's)
   class      permanent (the two pieces of account setup: the boundary and the
              user lifecycle policy; spore-host:permanent, role=service, the
-             infra account), user-data (results, AMIs, snapshots, a user's key
+             infra account; anything a CloudFormation stack made, which the
+             stack owns), user-data (results, AMIs, snapshots, a user's key
              or Elastic IP), active (in use now), residue (spawn's machinery),
              litter (the rest)
+
+A listing that fails where what it lists can keep a resource (a stack and
+what it made, roles, instance profiles, attachments, what instances use)
+leaves a plan blind to what it would have to keep: the report lists those
+failures under "Incomplete", and -o json as "gaps", and 'spawn teardown
+--plan' refuses a report that has any.
 
 Only tagged resources of a type spawn's teardown can delete, whose class is
 not permanent or user-data, are deletable.

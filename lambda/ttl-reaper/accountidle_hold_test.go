@@ -443,3 +443,46 @@ func TestAccountIdleReapModeFromEnvSaysSo(t *testing.T) {
 		t.Errorf("no notice:\n%s", w.logs.String())
 	}
 }
+
+// spawn#1689: a held plan is counted once, unmarked first, else incomplete,
+// and report and reap count the same: in report mode the counting no longer
+// waits for reportScope, which returns before it without a footprint or
+// for one of another account.
+func TestAccountIdleHeldPlanIsCountedOnceInEitherMode(t *testing.T) {
+	type counts struct{ unmarked, incomplete int }
+	cases := map[string]struct {
+		setup func(w *idleWorld)
+		want  counts
+	}{
+		// Global held for both reasons: counted as unmarked only.
+		"unmarked and incomplete": {func(w *idleWorld) {
+			w.gaps = []spawnaws.FootprintGap{{Region: lifecycle.ScopeGlobal, Warning: "global: iam roles: AccessDenied"}}
+		}, counts{1, 0}},
+		// No footprint: reportScope returns at once.
+		"unmarked, no footprint": {func(w *idleWorld) { w.acct.footprintFor = nil }, counts{1, 0}},
+		// Another account's footprint, with a gap in us-east-1: us-east-1
+		// and global are held incomplete, though reportScope reports
+		// neither (global is counted unmarked).
+		"incomplete, another account's footprint": {func(w *idleWorld) {
+			w.report.Account = "999999999999"
+			w.gaps = []spawnaws.FootprintGap{{Region: "us-east-1", Warning: "us-east-1: cloudformation stacks: AccessDenied"}}
+		}, counts{1, 1}},
+	}
+	for name, c := range cases {
+		got := map[string]counts{}
+		for _, mode := range []string{accountIdleReport, accountIdleReap} {
+			w := twoRegions(t, mode)
+			c.setup(w)
+			sum := w.due("us-east-1", lifecycle.ScopeGlobal) // us-west-2 never marked
+			got[mode] = counts{sum.AccountIdleHeldUnmarked, sum.AccountIdleHeldIncomplete}
+			if sum.AccountIdleReported != 0 && name != "unmarked and incomplete" {
+				t.Errorf("%s, %s: %d reported, want none\n%s", name, mode, sum.AccountIdleReported, w.logs.String())
+			}
+		}
+		for mode, g := range got {
+			if g != c.want {
+				t.Errorf("%s, %s: held unmarked=%d incomplete=%d, want %d and %d", name, mode, g.unmarked, g.incomplete, c.want.unmarked, c.want.incomplete)
+			}
+		}
+	}
+}

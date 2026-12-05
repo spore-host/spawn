@@ -354,3 +354,140 @@ func TestFootprintReportFailsClosedOnInstances(t *testing.T) {
 		}
 	}
 }
+
+// spawn#1689: a listed stack keeps what it made. Its resources
+// (ListStackResources) and the aws:cloudformation:stack-id tag link each one
+// to the stack: the stack's row depends on it, and it is classed permanent,
+// which holds in a plan of one scope too, where a regional stack's row is
+// not in the global plan of the role it made.
+func TestFootprintStackKeepsWhatItMade(t *testing.T) {
+	const crossStack = "arn:aws:cloudformation:us-east-1:" + fpAcct + ":stack/spawn-reaper-crossaccount/2"
+	const botStack = "arn:aws:cloudformation:us-east-1:" + fpAcct + ":stack/spawn-bot/1"
+	const otherStack = "arn:aws:cloudformation:us-east-1:" + fpAcct + ":stack/someone-elses/4"
+	base := fpAccount(t)
+	c := NewClientFromConfig(sdkanswer.Config("us-east-1", func(service, op string, in any) (any, error) {
+		if service+"."+op == "CloudFormation.ListStackResources" && aws.ToString(in.(*cloudformation.ListStackResourcesInput).StackName) == crossStack {
+			return &cloudformation.ListStackResourcesOutput{StackResourceSummaries: []cfntypes.StackResourceSummary{
+				{ResourceType: aws.String(fs.TypeRole), PhysicalResourceId: aws.String("spawn-instance-idle"), ResourceStatus: cfntypes.ResourceStatusCreateComplete},
+				{ResourceType: aws.String(fs.TypeSecurityGroup), PhysicalResourceId: aws.String("sg-idle"), ResourceStatus: cfntypes.ResourceStatusCreateComplete},
+				{ResourceType: aws.String(fs.TypeQueue), PhysicalResourceId: aws.String("https://sqs.us-east-1.amazonaws.com/" + fpAcct + "/spawn-pool-run1"),
+					ResourceStatus: cfntypes.ResourceStatusUpdateComplete},
+				// Deleted by the stack: no longer its.
+				{ResourceType: aws.String(fs.TypeRole), PhysicalResourceId: aws.String("spawn-instance-busy"), ResourceStatus: cfntypes.ResourceStatusDeleteComplete},
+				// Another type of the same name is not the role.
+				{ResourceType: aws.String(fs.TypeLogGroup), PhysicalResourceId: aws.String("spawn-instance-idle"), ResourceStatus: cfntypes.ResourceStatusCreateComplete},
+			}}, nil
+		}
+		return base(service, op, in)
+	}))
+	in := fpInput()
+	// The volume carries the bot stack's ID tag; a key pair another,
+	// unlisted, stack's.
+	in.Tagged[1].Tags = spawnT(cfnStackIDTag, botStack)
+	in.Tagged = append(in.Tagged, ManagedResource{ARN: "arn:aws:ec2:us-east-1:" + fpAcct + ":key-pair/key-0123456789abcdef0", Service: "ec2",
+		ResourceType: "key-pair", ID: "key-0123456789abcdef0", Region: "us-east-1", Tags: spawnT(cfnStackIDTag, otherStack, "spawn:purpose", "ssh-key-session")})
+	rep, gaps := c.FootprintReportWithGaps(context.Background(), in)
+	if len(gaps) != 0 {
+		t.Fatalf("gaps %+v", gaps)
+	}
+	by := map[string]footprint.Resource{}
+	for _, r := range rep.Resources {
+		by[r.ARN] = r
+	}
+	role := "arn:aws:iam::" + fpAcct + ":role/spawn-instance-idle"
+	sg := "arn:aws:ec2:us-east-1:" + fpAcct + ":security-group/sg-idle"
+	queue := "arn:aws:sqs:us-east-1:" + fpAcct + ":spawn-pool-run1"
+	vol := "arn:aws:ec2:us-east-1:" + fpAcct + ":volume/vol-0123456789abcdef0"
+	key := "arn:aws:ec2:us-east-1:" + fpAcct + ":key-pair/key-0123456789abcdef0"
+	for arn, stack := range map[string]string{role: "spawn-reaper-crossaccount", sg: "spawn-reaper-crossaccount", queue: "spawn-reaper-crossaccount",
+		vol: "spawn-bot", key: "someone-elses"} {
+		r := by[arn]
+		if r.Class != footprint.ClassPermanent || r.Deletable || !strings.Contains(r.Reason, "made by the CloudFormation stack "+stack) {
+			t.Errorf("%s: class %s deletable %v (%s), want permanent, kept for the stack %s", arn, r.Class, r.Deletable, r.Reason, stack)
+		}
+	}
+	deps := func(arn string) []string { return by[arn].DependsOn }
+	if got := strings.Join(deps(crossStack), ","); !strings.Contains(got, role) || !strings.Contains(got, sg) || !strings.Contains(got, queue) {
+		t.Errorf("the cross-account stack depends_on %v, want its role, security group and queue", deps(crossStack))
+	}
+	if !slicesContain(deps(botStack), vol) || slicesContain(deps(botStack), key) || slicesContain(deps(crossStack), key) {
+		t.Errorf("bot stack depends_on %v, want the volume its tag names and not the other stack's key", deps(botStack))
+	}
+	// What the stack deleted, and the other type, are not its.
+	if busy := by["arn:aws:iam::"+fpAcct+":role/spawn-instance-busy"]; busy.Class != footprint.ClassActive || !busy.Deletable {
+		t.Errorf("a role the stack deleted: %s %v (%s), want it judged as before", busy.Class, busy.Deletable, busy.Reason)
+	}
+	// One scope at a time, as the reaper plans: the global plan holds the
+	// role, though the stack is not in it.
+	var global []footprint.Resource
+	for _, r := range rep.Resources {
+		if r.Region == fs.RegionGlobal {
+			global = append(global, r)
+		}
+	}
+	plan, err := footprint.NewPlan(fs.Tool, fs.Patterns, global)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := footprint.Execute(context.Background(), plan, footprint.ModeReport, passDeleter{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range res.Actions {
+		if a.ARN == role && a.Outcome != footprint.OutcomeKept {
+			t.Errorf("the global plan alone: the stack's role is %s (%s), want kept", a.Outcome, a.Reason)
+		}
+	}
+	// And the whole plan orders without a cycle.
+	if _, err := footprint.NewPlan(fs.Tool, fs.Patterns, rep.Resources); err != nil {
+		t.Errorf("plan: %v", err)
+	}
+}
+
+// passDeleter re-reads every resource as planned and deletes nothing.
+type passDeleter struct{}
+
+func (passDeleter) Describe(_ context.Context, r footprint.Resource) (footprint.Resource, error) {
+	return footprint.Resource{Tags: r.Tags}, nil
+}
+func (passDeleter) Delete(context.Context, footprint.Resource) error { return nil }
+
+func slicesContain(xs []string, s string) bool {
+	for _, x := range xs {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+// spawn#1689: the physical IDs a stack's resources carry, per type.
+func TestListedStackOwns(t *testing.T) {
+	st := listedStack{arn: "arn:aws:cloudformation:us-east-1:" + fpAcct + ":stack/spawn-x/1", name: "spawn-x", region: "us-east-1", resources: []stackResource{
+		{fs.TypeRole, "spawn-r"},
+		{fs.TypeManagedPolicy, "arn:aws:iam::" + fpAcct + ":policy/spore-host/spawn-p"},
+		{fs.TypeQueue, "https://sqs.us-east-1.amazonaws.com/" + fpAcct + "/spawn-q"},
+		{fs.TypeRule, "spawn-bus|spawn-rule"},
+		{fs.TypeSecurityGroup, "sg-1"},
+		{fs.TypeFunction, ""},
+	}}
+	for _, c := range []struct {
+		r    footprint.Resource
+		want bool
+	}{
+		{footprint.Resource{ARN: "arn:aws:iam::" + fpAcct + ":role/spawn-r", Type: fs.TypeRole, Region: fs.RegionGlobal, Name: "spawn-r"}, true},
+		{footprint.Resource{ARN: "arn:aws:iam::" + fpAcct + ":policy/spore-host/spawn-p", Type: fs.TypeManagedPolicy, Region: fs.RegionGlobal, Name: "spawn-p"}, true},
+		{footprint.Resource{ARN: "arn:aws:sqs:us-east-1:" + fpAcct + ":spawn-q", Type: fs.TypeQueue, Region: "us-east-1", Name: "spawn-q"}, true},
+		{footprint.Resource{ARN: "arn:aws:events:us-east-1:" + fpAcct + ":rule/spawn-bus/spawn-rule", Type: fs.TypeRule, Region: "us-east-1", Name: "spawn-rule"}, true},
+		{footprint.Resource{ARN: "arn:aws:ec2:us-east-1:" + fpAcct + ":security-group/sg-1", Type: fs.TypeSecurityGroup, Region: "us-east-1", Name: "spawn-dcv"}, true},
+		// Another region's is not this stack's; nor another type's; nor
+		// one whose physical ID the stack does not know.
+		{footprint.Resource{ARN: "arn:aws:sqs:us-west-2:" + fpAcct + ":spawn-q", Type: fs.TypeQueue, Region: "us-west-2", Name: "spawn-q"}, false},
+		{footprint.Resource{ARN: "arn:aws:iam::" + fpAcct + ":instance-profile/spawn-r", Type: fs.TypeInstanceProfile, Region: fs.RegionGlobal, Name: "spawn-r"}, false},
+		{footprint.Resource{ARN: "arn:aws:lambda:us-east-1:" + fpAcct + ":function:spawn-f", Type: fs.TypeFunction, Region: "us-east-1", Name: "spawn-f"}, false},
+	} {
+		if got := st.owns(c.r); got != c.want {
+			t.Errorf("%s: owns = %v, want %v", c.r.ARN, got, c.want)
+		}
+	}
+}

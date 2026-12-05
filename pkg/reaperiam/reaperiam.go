@@ -507,8 +507,16 @@ func AccountIdleStatements() []Statement {
 				// The footprint lists every stack (DescribeStacks with no
 				// StackName), which CloudFormation authorizes as ListStacks
 				// too; neither has a narrower resource for that call
-				// (spawn#1684).
+				// (spawn#1684). Then each spore.host stack's resources
+				// (spawn#1689), so what a stack made is kept with it. That
+				// one could be scoped to stack ARNs, but not to the
+				// footprint's stacks: it matches their names case-blind and
+				// by exact name, and an ARN pattern does neither, so a stack
+				// it missed would hold every plan. DescribeStacks on '*'
+				// already returns more about every stack than its list of
+				// resource IDs.
 				"cloudformation:DescribeStacks",
+				"cloudformation:ListStackResources",
 				"cloudformation:ListStacks",
 				"dynamodb:ListTables",
 				"dynamodb:ListTagsOfResource",
