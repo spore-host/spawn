@@ -21,7 +21,9 @@ verdict line:
 it, a launch that creates or updates an instance role is refused, unless your
 credentials may create IAM policies, in which case the launch creates it.
 Doctor treats a missing boundary as a blocker only when it can show your
-credentials may not create it, using IAM's policy simulator. The **user lifecycle policy**
+credentials may not create it, using IAM's policy simulator. A boundary your
+credentials may not read is a blocker too, because a launch reads it first.
+The **user lifecycle policy**
 (`spore-host/spawn-user-lifecycle`) lets launches mark the account's lifecycle
 lease. Launches work without it, but the account is never idle-torn-down.
 
@@ -34,8 +36,9 @@ refused or retire at boot. It also lists what a dry run can't prove: capacity,
 the launch's own IAM writes, and SCPs and network ACLs.
 
 When an AWS call is still waiting after 15 seconds, spawn prints `still waiting
-on <service> <operation> in <region>… if this hangs, run 'spawn doctor'`. An
-upload is not counted: it takes as long as its data. An error about
+on <service> <operation> in <region>… if this hangs, run 'spawn doctor'`.
+Uploads and copies aren't counted, because they take as long as their data.
+Inside `spawn doctor`, the hint says what a hang means instead. An error about
 credentials, permissions, the network or an endpoint ends with the same
 pointer.
 

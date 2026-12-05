@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -136,5 +137,20 @@ func TestAPrintedErrorStillPointsAtDoctor(t *testing.T) {
 	printCommandError(&out, err)
 	if got := out.String(); strings.Contains(got, "GetRole") || !strings.Contains(got, "run 'spawn doctor'") {
 		t.Errorf("printed %q, want only the pointer", got)
+	}
+}
+
+// #1699 third review, finding 16: inside `spawn doctor` the stuck hint does
+// not point at spawn doctor.
+func TestDoctorRewordsTheStuckHint(t *testing.T) {
+	src, err := os.ReadFile("doctor.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(src), "stuckHints.SetAdvice(stuckhint.DoctorAdvice)") {
+		t.Error("spawn doctor does not reword the stuck hint")
+	}
+	if strings.Contains(stuckhint.DoctorAdvice, "spawn doctor") {
+		t.Errorf("the doctor advice %q points at spawn doctor", stuckhint.DoctorAdvice)
 	}
 }

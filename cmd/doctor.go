@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"errors"
-	"fmt"
 	"os"
 
 	"github.com/spf13/cobra"
@@ -10,6 +9,7 @@ import (
 	"github.com/spore-host/spawn/pkg/aws"
 	spawnconfig "github.com/spore-host/spawn/pkg/config"
 	"github.com/spore-host/spawn/pkg/doctor"
+	"github.com/spore-host/spawn/pkg/stuckhint"
 )
 
 var doctorJSON bool
@@ -50,6 +50,9 @@ Examples:
   spawn doctor -o json`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		ctx := cmd.Context()
+		// The stuck hint points at spawn doctor, which is running: inside
+		// it, the hint says what a hang means instead (#1699 review).
+		stuckHints.SetAdvice(stuckhint.DoctorAdvice)
 
 		// Build a client pinned to the resolved region (empty = ambient chain),
 		// same resolution spawn launch uses. A client-construction failure is
@@ -62,19 +65,10 @@ Examples:
 		case errors.As(err, &mismatch):
 			// The --account / SPORE_ACCOUNT guard (#1118) refused the client.
 			// The credentials work; they are for the wrong account, which is
-			// the finding. Nothing else is probed in an account the user said
-			// they did not mean.
-			report = &doctor.Report{Checks: []doctor.Check{
-				{Name: "AWS credentials", Status: doctor.Pass, Detail: "identity resolved"},
-				{Name: "account", Status: doctor.Fail, Detail: mismatch.Got, Fix: fmt.Sprintf(
-					"resolved account %s does not match the expected account %s (%s); spawn refuses to act until they agree", mismatch.Got, mismatch.Want, mismatch.Source)},
-			}}
+			// the finding.
+			report = doctor.AccountMismatchReport(mismatch.Got, mismatch.Want, mismatch.Source)
 		case err != nil:
-			report = &doctor.Report{Checks: []doctor.Check{{
-				Name:   "AWS credentials",
-				Status: doctor.Fail,
-				Fix:    "could not initialize an AWS client — run `aws login` or set a profile: " + err.Error(),
-			}}}
+			report = doctor.ClientFailedReport(err)
 		default:
 			report = doctor.Run(ctx, doctor.NewAWSProber(client, version()))
 		}

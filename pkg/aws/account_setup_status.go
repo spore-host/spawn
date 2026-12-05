@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 
 	"github.com/spore-host/spawn/pkg/lifecyclemark"
@@ -51,15 +52,30 @@ type accountSetupIAM interface {
 // caller may create IAM policies (an administrator's first launch creates
 // it). The error is a read that failed.
 func (c *Client) PermissionsBoundaryStatus(ctx context.Context) (BoundaryStatus, error) {
-	acct, err := c.GetAccountID(ctx)
+	acct, principal, err := c.GetCallerIdentityInfo(ctx)
 	if err != nil {
 		return BoundaryStatus{}, fmt.Errorf("resolve the account: %w", err)
 	}
-	return boundaryStatus(ctx, iam.NewFromConfig(c.cfg), acct)
+	return boundaryStatus(ctx, iam.NewFromConfig(c.cfg), callerPartition(principal), acct)
 }
 
-func boundaryStatus(ctx context.Context, api accountSetupIAM, account string) (BoundaryStatus, error) {
-	s := BoundaryStatus{ARN: spawnInstanceBoundaryARN(account)}
+// callerPartition is the partition an STS caller ARN is in ("aws-us-gov" in
+// arn:aws-us-gov:sts::…), so the ARNs these reads build are the caller's
+// partition's (#1699 third review); "aws" when the ARN names none.
+func callerPartition(callerARN string) string {
+	if a, err := arn.Parse(callerARN); err == nil && a.Partition != "" {
+		return a.Partition
+	}
+	return "aws"
+}
+
+// inPartition is an arn:aws:… ARN in partition.
+func inPartition(awsARN, partition string) string {
+	return "arn:" + partition + ":" + strings.TrimPrefix(awsARN, "arn:aws:")
+}
+
+func boundaryStatus(ctx context.Context, api accountSetupIAM, partition, account string) (BoundaryStatus, error) {
+	s := BoundaryStatus{ARN: inPartition(spawnInstanceBoundaryARN(account), partition)}
 	out, err := api.GetPolicy(ctx, &iam.GetPolicyInput{PolicyArn: aws.String(s.ARN)})
 	switch {
 	case isNoSuchEntity(err):
@@ -73,8 +89,12 @@ func boundaryStatus(ctx context.Context, api accountSetupIAM, account string) (B
 		version = aws.ToString(out.Policy.DefaultVersionId)
 	}
 	gv, err := api.GetPolicyVersion(ctx, &iam.GetPolicyVersionInput{PolicyArn: aws.String(s.ARN), VersionId: aws.String(version)})
-	if err != nil || gv.PolicyVersion == nil {
+	switch {
+	case err != nil:
 		s.Unread = fmt.Sprintf("its document could not be read (iam:GetPolicyVersion: %v)", err)
+		return s, nil
+	case gv == nil || gv.PolicyVersion == nil:
+		s.Unread = fmt.Sprintf("iam:GetPolicyVersion returned no version %s of it", version)
 		return s, nil
 	}
 	matches := samePolicyDocument(aws.ToString(gv.PolicyVersion.Document), spawnInstanceBoundaryDocument)
@@ -98,14 +118,15 @@ func (c *Client) BoundaryCreatable(ctx context.Context) (*bool, string) {
 }
 
 func boundaryCreatable(ctx context.Context, api accountSetupIAM, account, principalARN string) (*bool, string) {
-	source := principalSourceARN(account, principalARN)
+	partition := callerPartition(principalARN)
+	source := principalSourceARN(partition, account, principalARN)
 	if source == "" {
 		return nil, fmt.Sprintf("the caller %s is neither an IAM role nor an IAM user", principalARN)
 	}
 	out, err := api.SimulatePrincipalPolicy(ctx, &iam.SimulatePrincipalPolicyInput{
 		PolicySourceArn: aws.String(source),
 		ActionNames:     []string{"iam:CreatePolicy"},
-		ResourceArns:    []string{spawnInstanceBoundaryARN(account)},
+		ResourceArns:    []string{inPartition(spawnInstanceBoundaryARN(account), partition)},
 	})
 	if err != nil {
 		return nil, fmt.Sprintf("iam:SimulatePrincipalPolicy for %s: %v", source, err)
@@ -117,17 +138,17 @@ func boundaryCreatable(ctx context.Context, api accountSetupIAM, account, princi
 	return &allowed, ""
 }
 
-// principalSourceARN is the IAM ARN a simulation of the STS caller
-// principalARN runs against: its role (without the role's path, which the
-// session ARN does not carry, so a role with one cannot be simulated), or
-// its user. "" for anything else.
-func principalSourceARN(account, principalARN string) string {
+// principalSourceARN is the IAM ARN, in partition, a simulation of the STS
+// caller principalARN runs against: its role (without the role's path,
+// which the session ARN does not carry, so a role with one cannot be
+// simulated), or its user. "" for anything else.
+func principalSourceARN(partition, account, principalARN string) string {
 	switch kind, name := callerPrincipal(principalARN); kind {
 	case "role":
-		return "arn:aws:iam::" + account + ":role/" + name
+		return "arn:" + partition + ":iam::" + account + ":role/" + name
 	case "user":
 		_, res, _ := strings.Cut(principalARN, ":user/")
-		return "arn:aws:iam::" + account + ":user/" + res
+		return "arn:" + partition + ":iam::" + account + ":user/" + res
 	}
 	return ""
 }
@@ -162,13 +183,14 @@ func (c *Client) UserLifecyclePolicyStatus(ctx context.Context) (LifecyclePolicy
 	return lifecyclePolicyStatus(ctx, iam.NewFromConfig(c.cfg), acct, principal)
 }
 
-// userLifecyclePolicyARN is the user lifecycle policy's ARN in account.
-func userLifecyclePolicyARN(account string) string {
-	return "arn:aws:iam::" + account + ":policy/" + lifecyclemark.UserPolicy
+// userLifecyclePolicyARN is the user lifecycle policy's ARN in account, in
+// partition.
+func userLifecyclePolicyARN(partition, account string) string {
+	return "arn:" + partition + ":iam::" + account + ":policy/" + lifecyclemark.UserPolicy
 }
 
 func lifecyclePolicyStatus(ctx context.Context, api accountSetupIAM, account, principalARN string) (LifecyclePolicyStatus, error) {
-	s := LifecyclePolicyStatus{Account: account, ARN: userLifecyclePolicyARN(account)}
+	s := LifecyclePolicyStatus{Account: account, ARN: userLifecyclePolicyARN(callerPartition(principalARN), account)}
 	_, err := api.GetPolicy(ctx, &iam.GetPolicyInput{PolicyArn: aws.String(s.ARN)})
 	switch {
 	case isNoSuchEntity(err):

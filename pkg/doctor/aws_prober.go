@@ -20,6 +20,7 @@ import (
 	"github.com/spore-host/libs/lifecycle"
 
 	"github.com/spore-host/spawn/pkg/aws"
+	"github.com/spore-host/spawn/pkg/awsfault"
 	spawnconfig "github.com/spore-host/spawn/pkg/config"
 	"github.com/spore-host/spawn/pkg/footprintspawn"
 	"github.com/spore-host/spawn/pkg/lifecyclemark"
@@ -276,6 +277,12 @@ func (p *awsProber) PermissionsBoundary(ctx context.Context) (string, error) {
 // to be able to create it: a launch that may creates it itself. Pure.
 func boundaryVerdict(s aws.BoundaryStatus, err error, creatable *bool, why string) (string, error) {
 	switch {
+	case err != nil && (awsfault.Classify(err) == awsfault.Permissions || awsfault.Classify(err) == awsfault.Credentials):
+		// A launch reads it before it creates or updates a role, and is
+		// refused the same way (#1699 third review).
+		return "", fmt.Errorf("%w (%v). A launch that creates or updates an instance role (every launch without "+
+			"--instance-profile) reads it first and is refused the same way: grant iam:GetPolicy on it (see the IAM baseline)",
+			ErrBoundaryUnreadable, err)
 	case err != nil:
 		return "", fmt.Errorf("could not read it (%v). Every role spawn creates is capped with it, and without it a launch that "+
 			"creates or updates an instance role is refused unless the caller may create it", err)
@@ -291,7 +298,9 @@ func boundaryVerdict(s aws.BoundaryStatus, err error, creatable *bool, why strin
 			"may not, a launch that creates or updates an instance role is refused: an administrator runs `spawn setup-account` "+
 			"once per account", ErrSetupMissing, s.ARN, why)
 	case s.Matches == nil:
-		return fmt.Sprintf("%s exists; %s", s.ARN, s.Unread), nil
+		// Unknown, not current (#1699 third review): a warning.
+		return s.ARN + " exists", fmt.Errorf("spawn could not tell whether it is this spawn's: %s. If an older spawn wrote it, "+
+			"an administrator runs `spawn setup-account` to update it", s.Unread)
 	case !*s.Matches:
 		return "differs from this spawn's", fmt.Errorf("%w: %s's document differs from this spawn's. If an older spawn wrote it, "+
 			"an administrator runs `spawn setup-account` to update it", ErrSetupMissing, s.ARN)
@@ -321,7 +330,9 @@ func lifecyclePolicyVerdict(s aws.LifecyclePolicyStatus, err error) (string, err
 		return "", fmt.Errorf("%w: %s does not exist. Launches still work, but none can mark the account's lifecycle lease, so the "+
 			"idle teardown never judges the account. An administrator runs `spawn setup-account`, which creates it", ErrSetupMissing, s.ARN)
 	case s.Attached == nil:
-		return fmt.Sprintf("%s exists; spawn could not tell whether it reaches this identity: %s", s.ARN, s.Unknown), nil
+		// Unknown, not attached (#1699 third review): a warning.
+		return s.ARN + " exists", fmt.Errorf("spawn could not tell whether it reaches this identity: %s. Without it this "+
+			"identity's launches cannot mark the lifecycle lease", s.Unknown)
 	case !*s.Attached:
 		return "", fmt.Errorf("%w: %s exists but is not attached to %s or its groups, so this identity's launches cannot mark the "+
 			"lifecycle lease. An administrator attaches it (spawn setup-account prints how)", ErrSetupMissing, s.ARN, s.Principal)

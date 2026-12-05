@@ -120,6 +120,13 @@ func checkAccountReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchCo
 	}
 	s, err := dryRunBoundaryFor(ctx, c)
 	switch {
+	case err != nil && boundaryReadRefused(err):
+		// The launch reads the boundary before it creates or updates a
+		// role, and a read these credentials may not make refuses it the
+		// same way (#1699 third review).
+		return r, notReady("these credentials may not read the spawn permissions boundary", "permissions boundary", fmt.Errorf(
+			"%w. The launch reads it before it creates or updates an instance role and is refused the same way: grant "+
+				"iam:GetPolicy on it (see the IAM baseline), or pass --instance-profile to use a profile that exists", err))
 	case err != nil:
 		r.Checks = append(r.Checks, readinessCheck{Name: "permissions boundary", Status: "warn",
 			Detail: fmt.Sprintf("could not read it (%v); the launch's instance role setup needs it", err)})
@@ -139,7 +146,8 @@ func checkAccountReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchCo
 					"if they may not, the launch's instance role setup is refused (an administrator runs `spawn setup-account`)", s.ARN, why)})
 		}
 	case s.Matches == nil:
-		r.Checks = append(r.Checks, readinessCheck{Name: "permissions boundary", Status: "pass", Detail: "present; " + s.Unread})
+		r.Checks = append(r.Checks, readinessCheck{Name: "permissions boundary", Status: "warn",
+			Detail: "present, but spawn could not tell whether it is this spawn's: " + s.Unread})
 	case !*s.Matches:
 		r.Checks = append(r.Checks, readinessCheck{Name: "permissions boundary", Status: "warn",
 			Detail: s.ARN + "'s document differs from this spawn's; if an older spawn wrote it, an administrator runs `spawn setup-account`"})
@@ -147,6 +155,17 @@ func checkAccountReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchCo
 		r.Checks = append(r.Checks, readinessCheck{Name: "permissions boundary", Status: "pass", Detail: "current"})
 	}
 	return r, nil
+}
+
+// boundaryReadRefused reports whether a failed boundary read is one these
+// credentials may not make (awsfault Permissions or Credentials), which
+// refuses the launch too; a transient or unclassified failure is not.
+func boundaryReadRefused(err error) bool {
+	switch awsfault.Classify(err) {
+	case awsfault.Permissions, awsfault.Credentials:
+		return true
+	}
+	return false
 }
 
 // preflightNotReady is ensureAMIAndPreflight's refusal for VPC Block Public
@@ -181,6 +200,15 @@ func (r *launchReadiness) overridden(name, reason, detail string) {
 func finishReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchConfig, r *launchReadiness) {
 	if cfg.NoPublicIP {
 		check, err := dryRunPrivateFor(ctx, c, cfg)
+		// What the preflight warned about BPA, which it printed nowhere
+		// here (#1699 third review): a warning, not a pass.
+		for _, w := range check.BPAWarnings {
+			r.Checks = append(r.Checks, readinessCheck{Name: "VPC Block Public Access", Status: "warn", Detail: w})
+		}
+		counted := ", VPC Block Public Access counted"
+		if !check.BPARead || len(check.BPAWarnings) > 0 {
+			counted = ""
+		}
 		switch {
 		case err != nil:
 			r.Checks = append(r.Checks, readinessCheck{Name: "subnet & endpoints", Status: "warn", Detail: "could not check it: " + err.Error()})
@@ -192,7 +220,7 @@ func finishReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchConfig, 
 				"subnet "+cfg.SubnetID+" cannot reach: "+strings.Join(check.Missing, "; ")+" (--allow-missing-endpoints)")
 		default:
 			r.Checks = append(r.Checks, readinessCheck{Name: "subnet & endpoints", Status: "pass",
-				Detail: "subnet " + cfg.SubnetID + " reaches what a private instance needs, VPC Block Public Access counted"})
+				Detail: "subnet " + cfg.SubnetID + " reaches what a private instance needs" + counted})
 		}
 	} else if check, err := dryRunBPAFor(ctx, c, *cfg); err != nil {
 		r.Checks = append(r.Checks, readinessCheck{Name: "VPC Block Public Access", Status: "warn", Detail: "could not read it: " + err.Error()})

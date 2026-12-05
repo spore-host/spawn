@@ -26,6 +26,12 @@ func RenderText(w io.Writer, r *Report) {
 		fmt.Fprintf(w, ", %d skipped", skip)
 	}
 	fmt.Fprintln(w)
+	// A failed check is often a permission the account's administrator
+	// grants: say who to send it to, above the verdict (#1699 third review).
+	if _, _, fail, _ := r.Counts(); fail > 0 {
+		fmt.Fprintln(w, "\nOn an institution-managed account, send the ✗ checks above and the IAM baseline (docs: reference/iam-permissions)\n"+
+			"to your cloud administrator.")
+	}
 	// Exactly one summary line, last (#1699).
 	fmt.Fprintln(w, "\n"+r.Verdict())
 }

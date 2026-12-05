@@ -214,3 +214,71 @@ func TestDryRunAccountFailureIsClassified(t *testing.T) {
 		}
 	}
 }
+
+// #1699 third review, finding 9: a boundary read these credentials may not
+// make (a permission or credentials failure) refuses the launch's role setup
+// too, so the dry run is not ready; a transient or unclassified failure
+// still warns. A boundary whose document can't be read is a warning too.
+func TestDryRunBoundaryReadFailureByClass(t *testing.T) {
+	op := func(err error) error {
+		return &smithy.OperationError{ServiceID: "IAM", OperationName: "GetPolicy", Err: err}
+	}
+	for name, c := range map[string]struct {
+		err     error
+		refused bool
+	}{
+		"access denied": {op(&smithy.GenericAPIError{Code: "AccessDenied"}), true},
+		"expired":       {op(&smithy.GenericAPIError{Code: "ExpiredToken"}), true},
+		"network":       {op(&smithyhttp.RequestSendError{Err: errors.New("dial tcp: i/o timeout")}), false},
+		"unclassified":  {errors.New("something odd"), false},
+	} {
+		out, err := dryRunOn(t, aws.BoundaryStatus{}, c.err, nil, false)
+		if c.refused {
+			if err == nil || !strings.HasPrefix(err.Error(), "Not ready: these credentials may not read the spawn permissions boundary (permissions boundary)") ||
+				!strings.Contains(err.Error(), "iam:GetPolicy") {
+				t.Errorf("%s: err = %v, want the refusal", name, err)
+			}
+			continue
+		}
+		if err != nil || !strings.Contains(out, "⚠ permissions boundary: could not read it") {
+			t.Errorf("%s: err %v, want a warning:\n%s", name, err, out)
+		}
+	}
+	unread := aws.BoundaryStatus{ARN: setUp.ARN, Exists: true, Unread: "its document could not be read"}
+	if out, err := dryRunOn(t, unread, nil, nil, false); err != nil || !strings.Contains(out, "⚠ permissions boundary: present, but spawn could not tell") {
+		t.Errorf("unread document: %v\n%s", err, out)
+	}
+}
+
+// #1699 third review, finding 13: a --no-public-ip dry run shows what the
+// preflight warned about BPA as a warning, and says BPA was counted only
+// when it was read.
+func TestDryRunPrivateSurfacesBPAWarnings(t *testing.T) {
+	prevP := dryRunPrivateFor
+	t.Cleanup(func() { dryRunPrivateFor = prevP })
+	cfg := &aws.LaunchConfig{Region: "us-east-1", NoPublicIP: true, SubnetID: "subnet-1"}
+	for name, c := range map[string]struct {
+		check   aws.PrivateCheck
+		warn    string
+		counted bool
+	}{
+		"unread":  {aws.PrivateCheck{BPAWarnings: []string{"could not check VPC Block Public Access in us-east-1 (denied)"}}, "⚠ VPC Block Public Access: could not check", false},
+		"unknown": {aws.PrivateCheck{BPARead: true, BPAWarnings: []string{"spawn could not read which subnet NAT gateway nat-1 is in"}}, "⚠ VPC Block Public Access: spawn could not read", false},
+		"read":    {aws.PrivateCheck{BPARead: true}, "", true},
+	} {
+		dryRunPrivateFor = func(context.Context, *aws.Client, *aws.LaunchConfig) (aws.PrivateCheck, error) { return c.check, nil }
+		r := &launchReadiness{}
+		finishReadiness(context.Background(), nil, cfg, r)
+		var out bytes.Buffer
+		renderReadiness(&out, r)
+		if c.warn != "" && !strings.Contains(out.String(), c.warn) {
+			t.Errorf("%s: no BPA warning:\n%s", name, out.String())
+		}
+		if got := strings.Contains(out.String(), "VPC Block Public Access counted"); got != c.counted {
+			t.Errorf("%s: says counted %v, want %v:\n%s", name, got, c.counted, out.String())
+		}
+		if !r.Ready {
+			t.Errorf("%s: a warning made it not ready", name)
+		}
+	}
+}

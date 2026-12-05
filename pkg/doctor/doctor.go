@@ -106,6 +106,30 @@ func (r *Report) Blockers() []Blocker {
 	return out
 }
 
+// AccountMismatchReport is the report when the --account / SPORE_ACCOUNT
+// guard refused the client: the credentials work, for account got, not the
+// expected want (from source). Nothing else is probed in an account the
+// user said they did not mean.
+func AccountMismatchReport(got, want, source string) *Report {
+	return &Report{Checks: []Check{
+		{Name: "AWS credentials", Status: Pass, Detail: "identity resolved"},
+		{Name: "account", Status: Fail, Detail: got, Fix: fmt.Sprintf(
+			"resolved account %s does not match the expected account %s (%s); spawn refuses to act until they agree", got, want, source),
+			Blocker: fmt.Sprintf("these credentials are for account %s, not the expected %s", got, want)},
+	}}
+}
+
+// ClientFailedReport is the report when no AWS client could be built from
+// the environment: a failed credentials check, not a Go error.
+func ClientFailedReport(err error) *Report {
+	return &Report{Checks: []Check{{
+		Name:    "AWS credentials",
+		Status:  Fail,
+		Fix:     "could not initialize an AWS client — run `aws login` or set a profile: " + err.Error(),
+		Blocker: "spawn could not build an AWS client from these credentials",
+	}}}
+}
+
 // The verdicts (#1699).
 const (
 	VerdictReady        = "Ready to launch"
@@ -257,6 +281,13 @@ var ErrSetupMissing = errors.New("account setup missing")
 // launch, and is account setup.
 var ErrBoundaryMissing = fmt.Errorf("the spawn permissions boundary is missing (%w)", ErrSetupMissing)
 
+// ErrBoundaryUnreadable is wrapped by a PermissionsBoundary probe whose
+// read these credentials may not make (a permission or credentials failure,
+// awsfault): a launch that creates or updates a role reads the boundary
+// first and is refused the same way, so it blocks a default launch (#1699
+// third review). It is not account setup: the identity's grant is.
+var ErrBoundaryUnreadable = errors.New("these credentials may not read the spawn permissions boundary")
+
 // ErrBlocksDefaultLaunch is wrapped by a probe that found something a
 // default launch cannot get past, though a launch that avoids it can work:
 // VPC Block Public Access blocking the default VPC (#1691).
@@ -369,8 +400,11 @@ func Run(ctx context.Context, p Prober) *Report {
 	// launch mark the lease, which no launch depends on.
 	if detail, err := p.PermissionsBoundary(ctx); err != nil {
 		c := Check{Name: "permissions boundary", Status: Warn, Detail: detail, Fix: errText(err), SetupAccount: errors.Is(err, ErrSetupMissing)}
-		if errors.Is(err, ErrBoundaryMissing) {
+		switch {
+		case errors.Is(err, ErrBoundaryMissing):
 			c.BlocksDefaultLaunch, c.Blocker = true, "the spawn permissions boundary is missing"
+		case errors.Is(err, ErrBoundaryUnreadable):
+			c.BlocksDefaultLaunch, c.Blocker = true, ErrBoundaryUnreadable.Error()
 		}
 		r.Checks = append(r.Checks, c)
 	} else {

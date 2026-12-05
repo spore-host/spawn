@@ -12,7 +12,10 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/ebs"
+	ebstypes "github.com/aws/aws-sdk-go-v2/service/ebs/types"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
@@ -119,36 +122,90 @@ func TestMiddlewareAddsItselfOnce(t *testing.T) {
 	}
 }
 
-// #1699 review, finding 15: an upload streams its body while the call runs,
-// so a long one is healthy: no hint for an operation with a streaming body.
-func TestNoHintOnAStreamingUpload(t *testing.T) {
+// #1699 review, finding 15, and the third review, finding 12: an operation
+// that lasts as long as its data is healthy however long it takes, so it
+// gets no hint, by service and operation: S3's uploads and copies, EBS's
+// PutSnapshotBlock (BlockData), Lambda's ZipFile uploads. Anything else,
+// however its input is shaped, gets one.
+func TestNoHintOnALongUpload(t *testing.T) {
 	for _, c := range []struct {
-		params any
-		want   bool
+		service, op string
+		want        bool
 	}{
-		{&s3.PutObjectInput{Body: strings.NewReader("data")}, true},
-		{&s3.UploadPartInput{Body: strings.NewReader("data")}, true},
-		{&s3.PutObjectInput{}, false},
-		{&ec2.DescribeInstancesInput{}, false},
-		{nil, false},
-		{"not a struct", false},
+		{"S3", "PutObject", true}, {"S3", "UploadPart", true}, {"S3", "CopyObject", true}, {"S3", "CompleteMultipartUpload", true},
+		{"EBS", "PutSnapshotBlock", true},
+		{"Lambda", "UpdateFunctionCode", true}, {"Lambda", "CreateFunction", true}, {"Lambda", "PublishLayerVersion", true},
+		{"S3", "GetObject", false}, {"S3", "ListObjectsV2", false}, {"EBS", "StartSnapshot", false},
+		{"Lambda", "Invoke", false}, {"EC2", "DescribeInstances", false}, {"EC2", "PutObject", false},
 	} {
-		if got := StreamsBody(c.params); got != c.want {
-			t.Errorf("StreamsBody(%T) = %v, want %v", c.params, got, c.want)
+		if got := LongRunning(c.service, c.op); got != c.want {
+			t.Errorf("LongRunning(%s, %s) = %v, want %v", c.service, c.op, got, c.want)
 		}
 	}
 	srv, _ := hangingEC2(t)
+	cfg := func(h *Hint) aws.Config {
+		return aws.Config{
+			Region: "us-east-1", BaseEndpoint: aws.String(srv.URL), HTTPClient: srv.Client(),
+			Credentials: credentials.NewStaticCredentialsProvider("AKID", "SECRET", ""),
+			APIOptions:  append([]func(*middlewareStack) error(nil), h.Middleware),
+		}
+	}
+	for name, call := range map[string]func(ctx context.Context, h *Hint){
+		"S3 PutObject": func(ctx context.Context, h *Hint) {
+			_, _ = s3.NewFromConfig(cfg(h), func(o *s3.Options) { o.UsePathStyle = true }).PutObject(ctx,
+				&s3.PutObjectInput{Bucket: aws.String("b"), Key: aws.String("k"), Body: strings.NewReader("data")})
+		},
+		"EBS PutSnapshotBlock": func(ctx context.Context, h *Hint) {
+			_, _ = ebs.NewFromConfig(cfg(h)).PutSnapshotBlock(ctx, &ebs.PutSnapshotBlockInput{SnapshotId: aws.String("snap-1"),
+				BlockIndex: aws.Int32(0), BlockData: strings.NewReader("data"), DataLength: aws.Int32(4),
+				Checksum: aws.String("x"), ChecksumAlgorithm: ebstypes.ChecksumAlgorithmChecksumAlgorithmSha256})
+		},
+		"Lambda UpdateFunctionCode": func(ctx context.Context, h *Hint) {
+			_, _ = lambda.NewFromConfig(cfg(h)).UpdateFunctionCode(ctx, &lambda.UpdateFunctionCodeInput{FunctionName: aws.String("f"), ZipFile: []byte("zip")})
+		},
+	} {
+		var out syncBuffer
+		h := New(&out, 50*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		call(ctx, h)
+		cancel()
+		if out.String() != "" {
+			t.Errorf("a slow %s printed the stuck hint: %q", name, out.String())
+		}
+	}
+}
+
+// #1699 third review, finding 16: inside `spawn doctor` the hint does not
+// point at spawn doctor; it says what a hang there means.
+func TestSetAdviceRewordsTheHint(t *testing.T) {
+	srv, _ := hangingEC2(t)
 	var out syncBuffer
 	h := New(&out, 50*time.Millisecond)
-	client := s3.NewFromConfig(aws.Config{
+	h.SetAdvice(DoctorAdvice)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_, _ = clientWith(srv, h).DescribeInstances(ctx, &ec2.DescribeInstancesInput{})
+	if got := out.String(); !strings.Contains(got, "EC2 DescribeInstances in us-east-1") || strings.Contains(got, "run 'spawn doctor'") ||
+		!strings.Contains(got, "network path to AWS") {
+		t.Errorf("hint inside doctor %q", got)
+	}
+}
+
+// The hint names the operation for every service, not only those whose
+// client sets its metadata early: it runs after the operation's service
+// metadata middleware (it named no Lambda or EBS call before).
+func TestHintNamesTheOperationOfEveryService(t *testing.T) {
+	srv, _ := hangingEC2(t)
+	var out syncBuffer
+	h := New(&out, 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_, _ = lambda.NewFromConfig(aws.Config{
 		Region: "us-east-1", BaseEndpoint: aws.String(srv.URL), HTTPClient: srv.Client(),
 		Credentials: credentials.NewStaticCredentialsProvider("AKID", "SECRET", ""),
 		APIOptions:  append([]func(*middlewareStack) error(nil), h.Middleware),
-	}, func(o *s3.Options) { o.UsePathStyle = true })
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	_, _ = client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("b"), Key: aws.String("k"), Body: strings.NewReader("data")})
-	if out.String() != "" {
-		t.Errorf("a slow upload printed the stuck hint: %q", out.String())
+	}).Invoke(ctx, &lambda.InvokeInput{FunctionName: aws.String("f")})
+	if got := out.String(); !strings.Contains(got, "still waiting on Lambda Invoke in us-east-1") {
+		t.Errorf("hint %q does not name the Lambda call", got)
 	}
 }

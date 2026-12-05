@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	smithy "github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
+
 	"github.com/spore-host/spawn/pkg/aws"
 	"github.com/spore-host/spawn/pkg/footprintspawn"
 )
@@ -127,9 +130,11 @@ func TestBoundaryVerdict(t *testing.T) {
 	if d, err := boundaryVerdict(aws.BoundaryStatus{ARN: arn, Exists: true, Matches: &yes}, nil, nil, ""); err != nil || !strings.Contains(d, "current") {
 		t.Errorf("current: %q, %v", d, err)
 	}
-	if d, err := boundaryVerdict(aws.BoundaryStatus{ARN: arn, Exists: true, Unread: "its document could not be read"}, nil, nil, ""); err != nil ||
-		!strings.Contains(d, "could not be read") {
-		t.Errorf("document unreadable: %q, %v, want a pass that says so", d, err)
+	// #1699 third review, finding 14: unknown is a warning, not a pass, and
+	// not account setup (nothing says it is missing).
+	if _, err := boundaryVerdict(aws.BoundaryStatus{ARN: arn, Exists: true, Unread: "its document could not be read"}, nil, nil, ""); err == nil ||
+		errors.Is(err, ErrSetupMissing) || !strings.Contains(err.Error(), "could not be read") {
+		t.Errorf("document unreadable: %v, want a warning that says so", err)
 	}
 	if _, err := boundaryVerdict(aws.BoundaryStatus{}, errors.New("AccessDenied"), nil, ""); err == nil || errors.Is(err, ErrSetupMissing) {
 		t.Errorf("unreadable: %v, want a plain warning", err)
@@ -156,10 +161,17 @@ func TestEveryBlockingCheckNamesItsBlocker(t *testing.T) {
 			vpcErr: errors.New("no default VPC and no subnet found"), sweepRoleErr: fmt.Errorf("%w: x", ErrMustRemove),
 			boundaryErr: fmt.Errorf("%w: x", ErrBoundaryMissing), bpaDetail: "block-ingress in us-east-1",
 			bpaErr: fmt.Errorf("%w: x", ErrBlocksDefaultLaunch)},
+		{acct: "1", boundaryErr: fmt.Errorf("%w: x", ErrBoundaryUnreadable)},
+	}
+	// The reports cmd/doctor builds by hand, when no prober can run
+	// (#1699 third review, finding 11).
+	reports := []*Report{AccountMismatchReport("1", "2", "--account"), ClientFailedReport(fail)}
+	for _, p := range shapes {
+		reports = append(reports, Run(context.Background(), p))
 	}
 	found := 0
-	for _, p := range shapes {
-		for _, c := range Run(context.Background(), p).Checks {
+	for _, r := range reports {
+		for _, c := range r.Checks {
 			if c.Status != Fail && !c.BlocksDefaultLaunch {
 				continue
 			}
@@ -169,7 +181,7 @@ func TestEveryBlockingCheckNamesItsBlocker(t *testing.T) {
 			}
 		}
 	}
-	if found < 9 {
+	if found < 12 {
 		t.Fatalf("found %d blocking checks; the discovery has broken", found)
 	}
 }
@@ -187,7 +199,98 @@ func TestLifecyclePolicyVerdict(t *testing.T) {
 	if d, err := lifecyclePolicyVerdict(aws.LifecyclePolicyStatus{ARN: arn, Exists: true, Principal: "role dev", Attached: &yes}, nil); err != nil || !strings.Contains(d, "attached to role dev") {
 		t.Errorf("attached: %q, %v", d, err)
 	}
-	if d, err := lifecyclePolicyVerdict(aws.LifecyclePolicyStatus{ARN: arn, Exists: true, Unknown: "AccessDenied"}, nil); err != nil || !strings.Contains(d, "could not tell") {
-		t.Errorf("unknown attachment: %q, %v", d, err)
+	if _, err := lifecyclePolicyVerdict(aws.LifecyclePolicyStatus{ARN: arn, Exists: true, Unknown: "AccessDenied"}, nil); err == nil ||
+		errors.Is(err, ErrSetupMissing) || !strings.Contains(err.Error(), "could not tell") {
+		t.Errorf("unknown attachment: %v, want a warning", err)
+	}
+}
+
+// The hand-built reports' verdicts name what is wrong, not "<check> failed".
+func TestHandBuiltReportsVerdicts(t *testing.T) {
+	if v := AccountMismatchReport("111", "222", "SPORE_ACCOUNT").Verdict(); v != "Not ready: these credentials are for account 111, not the expected 222 (account)" {
+		t.Errorf("mismatch verdict %q", v)
+	}
+	if v := ClientFailedReport(errors.New("no profile")).Verdict(); !strings.HasPrefix(v, "Not ready: spawn could not build an AWS client") {
+		t.Errorf("client verdict %q", v)
+	}
+}
+
+// #1699 third review, finding 14, through Run: an unknown boundary document
+// or lifecycle attachment is a Warn, neither a Pass nor a blocker.
+func TestUnknownSetupIsAWarning(t *testing.T) {
+	p := mockProber{acct: "1", boundaryErr: errors.New("spawn could not tell"), lifecycleErr: errors.New("spawn could not tell")}
+	r := Run(context.Background(), p)
+	for _, name := range []string{"permissions boundary", "user lifecycle policy"} {
+		var c Check
+		for _, x := range r.Checks {
+			if x.Name == name {
+				c = x
+			}
+		}
+		if c.Status != Warn || c.BlocksDefaultLaunch || c.SetupAccount {
+			t.Errorf("%s: %+v, want a plain warning", name, c)
+		}
+	}
+}
+
+// #1699 third review, finding 15: a failed check keeps the short pointer to
+// the IAM baseline, above the verdict, which stays last; a report with no
+// failure has none.
+func TestFailKeepsTheIAMBaselinePointer(t *testing.T) {
+	render := func(p mockProber) []string {
+		var text bytes.Buffer
+		RenderText(&text, Run(context.Background(), p))
+		return strings.Split(strings.TrimRight(text.String(), "\n"), "\n")
+	}
+	lines := render(mockProber{acct: "1", ec2LaunchErr: errors.New("UnauthorizedOperation")})
+	at := -1
+	for i, l := range lines {
+		if strings.Contains(l, "IAM baseline (docs: reference/iam-permissions)") {
+			at = i
+		}
+	}
+	if at < 0 || at >= len(lines)-1 || !strings.HasPrefix(lines[len(lines)-1], "Not ready: ") {
+		t.Errorf("a failed check: pointer at %d of %d lines, last %q", at, len(lines), lines[len(lines)-1])
+	}
+	for _, l := range render(mockProber{acct: "1", bpaDetail: "block-ingress in us-east-1", bpaErr: fmt.Errorf("%w: x", ErrBlocksDefaultLaunch)}) {
+		if strings.Contains(l, "IAM baseline (docs:") {
+			t.Errorf("no failure, but printed %q", l)
+		}
+	}
+}
+
+// #1699 third review, finding 9: a boundary read refused for permissions or
+// credentials blocks a default launch, which reads it first; a transient
+// failure is a plain warning.
+func TestBoundaryReadRefusalBlocks(t *testing.T) {
+	op := func(err error) error {
+		return &smithy.OperationError{ServiceID: "IAM", OperationName: "GetPolicy", Err: err}
+	}
+	for name, c := range map[string]struct {
+		err    error
+		blocks bool
+	}{
+		"access denied": {op(&smithy.GenericAPIError{Code: "AccessDenied"}), true},
+		"expired":       {op(&smithy.GenericAPIError{Code: "ExpiredToken"}), true},
+		"network":       {op(&smithyhttp.RequestSendError{Err: errors.New("i/o timeout")}), false},
+		"unclassified":  {errors.New("odd"), false},
+	} {
+		_, err := boundaryVerdict(aws.BoundaryStatus{}, c.err, nil, "")
+		if errors.Is(err, ErrBoundaryUnreadable) != c.blocks || err == nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		r := Run(context.Background(), mockProber{acct: "1", boundaryErr: err})
+		var bc Check
+		for _, x := range r.Checks {
+			if x.Name == "permissions boundary" {
+				bc = x
+			}
+		}
+		if bc.BlocksDefaultLaunch != c.blocks || bc.Status != Warn || bc.SetupAccount {
+			t.Errorf("%s: check %+v", name, bc)
+		}
+		if c.blocks && r.Verdict() != "Not ready: these credentials may not read the spawn permissions boundary (permissions boundary)" {
+			t.Errorf("%s: verdict %q", name, r.Verdict())
+		}
 	}
 }

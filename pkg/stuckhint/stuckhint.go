@@ -6,15 +6,16 @@
 // It is an aws.Config APIOptions entry (smithy middleware), so every client
 // built from a config carrying it is covered, whatever command made the call.
 // It changes nothing about the call: it starts a timer when the operation
-// begins (before the retry loop, so retries count), and prints one line, once
-// per process, if the operation is still running when the timer fires.
+// begins (at the end of the Initialize step, once the operation's service
+// metadata names it, and before the retry loop, so retries count), and
+// prints one line, once per process, if the operation is still running when
+// the timer fires.
 package stuckhint
 
 import (
 	"context"
 	"fmt"
 	"io"
-	"reflect"
 	"sync"
 	"time"
 
@@ -30,27 +31,66 @@ const DefaultAfter = 15 * time.Second
 // middlewareID names the middleware on each client's stack.
 const middlewareID = "spawn/stuckhint"
 
+// DefaultAdvice is what the hint tells the user to do: run the command that
+// checks credentials, network and endpoints.
+const DefaultAdvice = "if this hangs, run 'spawn doctor'"
+
+// DoctorAdvice is the hint's advice inside `spawn doctor` itself, which
+// pointing at would be no help (#1699 review): what a hang there means.
+const DoctorAdvice = "if this hangs, the network path to AWS, an endpoint setting (AWS_ENDPOINT_URL, a proxy) or the " +
+	"credentials' source is the problem; press Ctrl-C and check them"
+
 // Hint prints the stuck hint. The zero value is not ready: use New.
 type Hint struct {
-	after time.Duration
-	out   io.Writer
-	once  sync.Once
-	mu    sync.Mutex
+	after  time.Duration
+	out    io.Writer
+	once   sync.Once
+	mu     sync.Mutex
+	advice string
 }
 
 // New returns a Hint that writes to out once an operation has run for after.
 func New(out io.Writer, after time.Duration) *Hint {
-	return &Hint{out: out, after: after}
+	return &Hint{out: out, after: after, advice: DefaultAdvice}
 }
 
-// Line is the hint for operation of service in region.
+// SetAdvice replaces what the hint tells the user to do (DefaultAdvice):
+// `spawn doctor` sets DoctorAdvice.
+func (h *Hint) SetAdvice(advice string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.advice = advice
+}
+
+// Line is the hint for operation of service in region, with DefaultAdvice.
 func Line(service, operation, region string) string {
+	return lineWith(service, operation, region, DefaultAdvice)
+}
+
+func lineWith(service, operation, region, advice string) string {
 	where := ""
 	if region != "" {
 		where = " in " + region
 	}
-	return fmt.Sprintf("still waiting on %s %s%s… if this hangs, run 'spawn doctor'", service, operation, where)
+	return fmt.Sprintf("still waiting on %s %s%s… %s", service, operation, where, advice)
 }
+
+// longRunning are the operations that last as long as the data they carry,
+// by service ID and operation name (#1699 review): a long one is healthy,
+// not stuck, so it gets no hint. S3's uploads stream a Body, and its copies
+// and multipart completion take as long as the object; EBS's
+// PutSnapshotBlock streams BlockData; Lambda's function and layer uploads
+// carry a ZipFile.
+var longRunning = map[string]map[string]bool{
+	"S3": {"PutObject": true, "UploadPart": true, "UploadPartCopy": true, "CopyObject": true,
+		"CompleteMultipartUpload": true, "WriteGetObjectResponse": true},
+	"EBS":    {"PutSnapshotBlock": true},
+	"Lambda": {"CreateFunction": true, "UpdateFunctionCode": true, "PublishLayerVersion": true},
+}
+
+// LongRunning reports whether operation of service (its SDK service ID, as
+// "S3" or "EBS") lasts as long as the data it carries.
+func LongRunning(service, operation string) bool { return longRunning[service][operation] }
 
 // Middleware is an aws.Config APIOptions entry. It adds itself only once to
 // a stack.
@@ -60,45 +100,23 @@ func (h *Hint) Middleware(stack *middleware.Stack) error {
 	}
 	return stack.Initialize.Add(middleware.InitializeMiddlewareFunc(middlewareID,
 		func(ctx context.Context, in middleware.InitializeInput, next middleware.InitializeHandler) (middleware.InitializeOutput, middleware.Metadata, error) {
-			// An upload (S3 PutObject, UploadPart) streams its body while
-			// the call runs, so a long one is healthy, not stuck: no hint.
-			if StreamsBody(in.Parameters) {
+			service, op, region := awsmiddleware.GetServiceID(ctx), awsmiddleware.GetOperationName(ctx), awsmiddleware.GetRegion(ctx)
+			// An upload lasts as long as its data, so a long one is
+			// healthy, not stuck: no hint.
+			if LongRunning(service, op) {
 				return next.HandleInitialize(ctx, in)
 			}
-			service, op, region := awsmiddleware.GetServiceID(ctx), awsmiddleware.GetOperationName(ctx), awsmiddleware.GetRegion(ctx)
-			timer := time.AfterFunc(h.after, func() { h.print(Line(service, op, region)) })
+			timer := time.AfterFunc(h.after, func() { h.print(service, op, region) })
 			defer timer.Stop()
 			return next.HandleInitialize(ctx, in)
-		}), middleware.Before)
+		}), middleware.After) // after the operation's service metadata, which names it
 }
 
-// readerType is io.Reader's type, for StreamsBody.
-var readerType = reflect.TypeOf((*io.Reader)(nil)).Elem()
-
-// StreamsBody reports whether params, an SDK operation's input, carries a
-// streaming body: a non-nil io.Reader field named Body (S3 PutObject,
-// UploadPart, and their like in other services). Such a call takes as long
-// as its upload.
-func StreamsBody(params any) bool {
-	v := reflect.ValueOf(params)
-	for v.Kind() == reflect.Pointer {
-		if v.IsNil() {
-			return false
-		}
-		v = v.Elem()
-	}
-	if v.Kind() != reflect.Struct {
-		return false
-	}
-	f := v.FieldByName("Body")
-	return f.IsValid() && f.Type().Implements(readerType) && !f.IsNil()
-}
-
-// print writes line once for the life of h.
-func (h *Hint) print(line string) {
+// print writes the hint for the operation once for the life of h.
+func (h *Hint) print(service, op, region string) {
 	h.once.Do(func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		_, _ = fmt.Fprintln(h.out, line)
+		_, _ = fmt.Fprintln(h.out, lineWith(service, op, region, h.advice))
 	})
 }
