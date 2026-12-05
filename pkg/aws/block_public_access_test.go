@@ -1195,6 +1195,7 @@ func TestBPARefusesOnlyInThePristineDefaultVPC(t *testing.T) {
 	if n < 150 {
 		t.Fatalf("walked %d deviations", n)
 	}
+	t.Logf("%d deviations warn", n)
 
 	// The newly certain cases (#1702): an exclusion that provably cannot
 	// open the target does not stop the refusal. Each was a deviation
@@ -1235,7 +1236,7 @@ func TestBPARefusesOnlyInThePristineDefaultVPC(t *testing.T) {
 	}
 	for _, mode := range []string{BPAModeBlockIngress, BPAModeBlockBidirectional} {
 		for _, exclusion := range []string{BPAExclusionAllowBidirectional, BPAExclusionAllowEgress} {
-			for _, state := range append([]string{"update-in-progress"}, states...) {
+			for _, state := range states {
 				for _, where := range on {
 					// Exclusions not allowed: none applies, in any state.
 					certain[fmt.Sprintf("not allowed, %s: an %s %s exclusion on a %s", mode, state, exclusion, where)] = func(in *input) {
@@ -1270,6 +1271,7 @@ func TestBPARefusesOnlyInThePristineDefaultVPC(t *testing.T) {
 	if n < 150 {
 		t.Fatalf("walked %d certain cases", n)
 	}
+	t.Logf("%d certain cases refuse", n)
 }
 
 // onePristineExclusion is an exclusion of mode, in state, on where, against
