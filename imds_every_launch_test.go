@@ -24,8 +24,45 @@ import (
 // (TestApplyLaunchSettingsAlwaysRequiresIMDSv2 holds that half). A DryRun
 // literal launches nothing and is exempt.
 func TestEveryRunInstancesRequiresIMDSv2(t *testing.T) {
+	for _, m := range runInstancesMissing(t, "MetadataOptions") {
+		t.Errorf("%s: %s builds an ec2.RunInstancesInput without MetadataOptions: every launch must "+
+			"require IMDSv2 (spawnaws.IMDSMetadataOptions, #1588)", m.pos, m.fn)
+	}
+}
+
+// Every RunInstances spawn makes decides what a shutdown from inside the
+// instance does (#1695). EC2's default is stop, so a spore that cannot reach
+// the EC2 API to end itself and shuts down instead was left stopped, its
+// volumes billing. The same discovery as the IMDS gate above: the function
+// building each literal sets InstanceInitiatedShutdownBehavior, in the literal
+// or by assignment, or calls applyLaunchSettings, which sets it from the
+// instance's lifecycle (TestLaunchShutdownBehaviorFollowsTheLifecycle holds
+// that half).
+func TestEveryRunInstancesDecidesItsShutdownBehavior(t *testing.T) {
+	for _, m := range runInstancesMissing(t, "InstanceInitiatedShutdownBehavior") {
+		t.Errorf("%s: %s builds an ec2.RunInstancesInput without InstanceInitiatedShutdownBehavior: set "+
+			"terminate for a lifecycle that ends in terminate, or compose it through applyLaunchSettings (#1695)", m.pos, m.fn)
+	}
+}
+
+// missingField is an ec2.RunInstancesInput literal whose function does not set
+// the field a gate asks for.
+type missingField struct {
+	pos token.Position
+	fn  string
+}
+
+// runInstancesMissing discovers every ec2.RunInstancesInput composite literal
+// in the repo's non-test Go code and returns those whose function sets field
+// neither in the literal nor by assignment, and does not call
+// applyLaunchSettings (pkg/aws), which sets every field these gates ask for. A
+// DryRun literal launches nothing and is exempt. It fails the test when it
+// finds no literal at all.
+func runInstancesMissing(t *testing.T, field string) []missingField {
+	t.Helper()
 	fset := token.NewFileSet()
 	found := 0
+	var missing []missingField
 	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
 		if treewalk.Vanished(".", path, err) {
 			return nil
@@ -62,7 +99,7 @@ func TestEveryRunInstancesRequiresIMDSv2(t *testing.T) {
 					}
 				case *ast.AssignStmt:
 					for _, l := range x.Lhs {
-						if sel, ok := l.(*ast.SelectorExpr); ok && sel.Sel.Name == "MetadataOptions" {
+						if sel, ok := l.(*ast.SelectorExpr); ok && sel.Sel.Name == field {
 							setsInBody = true
 						}
 					}
@@ -75,11 +112,10 @@ func TestEveryRunInstancesRequiresIMDSv2(t *testing.T) {
 			})
 			for _, lit := range lits {
 				found++
-				if setsInBody || litHasKey(lit, "MetadataOptions") || litHasKey(lit, "DryRun") {
+				if setsInBody || litHasKey(lit, field) || litHasKey(lit, "DryRun") {
 					continue
 				}
-				t.Errorf("%s: %s builds an ec2.RunInstancesInput without MetadataOptions: every launch must "+
-					"require IMDSv2 (spawnaws.IMDSMetadataOptions, #1588)", fset.Position(lit.Pos()), fn.Name.Name)
+				missing = append(missing, missingField{pos: fset.Position(lit.Pos()), fn: fn.Name.Name})
 			}
 		}
 		return nil
@@ -90,6 +126,7 @@ func TestEveryRunInstancesRequiresIMDSv2(t *testing.T) {
 	if found == 0 {
 		t.Fatal("found no ec2.RunInstancesInput literal: the discovery is broken, not the repo")
 	}
+	return missing
 }
 
 func litHasKey(lit *ast.CompositeLit, key string) bool {

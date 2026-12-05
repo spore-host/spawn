@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/spore-host/spawn/pkg/provider"
 )
 
 // ReloadMarker is what the running daemon publishes when it starts taking
@@ -102,6 +104,16 @@ func (a *Agent) handleReloadRequest(ctx context.Context) {
 	}
 	a.reloadSeq++
 	a.publishReloadMarker(err)
+	// A reload is how `spored config set` reaches the daemon, and on-complete,
+	// idle-timeout and hibernate can each move the lifecycle between one that
+	// stops and one that terminates (#1695). The check makes AWS calls, so it
+	// runs after the marker `spored config set` waits for, in the background.
+	if err == nil {
+		if _, ok := a.provider.(provider.ShutdownBehaviorSetter); ok {
+			log.Printf("Reload published; checking the shutdown behaviour in the background (#1695)")
+		}
+		a.requestShutdownSync(ctx)
+	}
 	if a.reloadHandled != nil {
 		a.reloadHandled()
 	}

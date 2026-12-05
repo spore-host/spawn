@@ -94,7 +94,11 @@ import (
 //	   spawn:iam-user and spawn:nested-parent added to reaperControlTagKeys.
 //	3  spored-policy no longer reads the wildcard TLS key (spawn-certs-*), and
 //	   Denies it: app launches read it with their own role (app_role.go).
-const sporedPolicySchema = 3
+//	4  spored-policy grants the calling instance ec2:DescribeInstanceAttribute
+//	   on itself and ec2:ModifyInstanceAttribute of its
+//	   InstanceInitiatedShutdownBehavior only (iam.go
+//	   sporedShutdownBehaviorStatements, #1695).
+const sporedPolicySchema = 4
 
 // The unversioned policy names, which every CLI up to v0.161.0 overwrites on
 // every launch. This CLI writes them only as the base of its versioned names

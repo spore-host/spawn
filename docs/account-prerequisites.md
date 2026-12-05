@@ -85,10 +85,15 @@ increasingly turn it on too.
 
 Under `block-ingress`, a spore with a public IP in the default VPC can't reach
 S3. Its bootstrap can't download spored, and the instance retires at boot. It
-can't reach EC2 to terminate itself either, so it shuts down, which stops it,
-and its volumes bill until it's terminated
-([spawn#1695](https://github.com/spore-host/spawn/issues/1695) tracks making
-it terminate instead):
+can't reach EC2 to terminate itself either, so it shuts down. What the shutdown
+does depends on the lifecycle
+([spawn#1695](https://github.com/spore-host/spawn/issues/1695)). When the
+lifecycle ends in terminate (a `--ttl` alone, `--on-complete terminate`, an
+idle timeout that terminates), spawn launches the instance to terminate on a
+shutdown, so the shutdown ends it. When the lifecycle stops or hibernates (an
+idle or on-complete stop or hibernate, including the 1h idle default of a
+launch with no `--ttl`, or `--hibernate`), the shutdown stops it, and its
+volumes bill until it's terminated:
 
 ```
 curl: (28) Connection timed out after 10001 ms
@@ -225,4 +230,5 @@ the instance. Every command that launches accepts it. From Go, set
 for a task. spawn still prints what's blocked. Use it only when you know
 better than the check: for example, when an exclusion is about to finish being
 created. An instance that BPA does block retires at boot as described above,
-and you pay for the boot and its stopped volumes.
+and you pay for the boot, and for its volumes until it's terminated when its
+lifecycle stops or hibernates.

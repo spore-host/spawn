@@ -433,11 +433,16 @@ LOCAL_SSH_KEY_BASE64=%s
 // equals ${ec2:SourceInstanceARN}, i.e. only the caller itself), which every
 // spored role carries, with the instance ID and region from IMDSv2. Retried
 // briefly, bounded by the CLI's own timeouts. When that cannot work (no aws
-// CLI on the AMI, no egress, a caller-supplied profile without the grant) it
-// falls back to an OS shutdown. spawn sets no InstanceInitiatedShutdownBehavior,
-// so that STOPS the instance rather than terminating it: its volumes still
-// bill, but stopped is far cheaper than running, and the log line says which
-// happened.
+// CLI on the AMI, no egress, as under VPC Block Public Access, a
+// caller-supplied profile without the grant) it falls back to an OS shutdown.
+// What that does is the instance's InstanceInitiatedShutdownBehavior, which
+// the launch sets from the lifecycle (#1695, pkg/shutdownbehavior): a spore
+// whose lifecycle ends in terminate is launched to terminate on a shutdown, so
+// the fallback ends it without the EC2 API. One whose lifecycle stops or
+// hibernates (an idle stop, the 1h default among them; --on-complete stop or
+// hibernate; --hibernate) keeps EC2's stop, so the fallback STOPS it and its
+// volumes bill until it is terminated. The bootstrap cannot read the
+// attribute without the API it lacks, so the log line names both.
 //
 // After spored is up (#1484) the guard no longer retires: spored enforces the
 // TTL. But the body runs on under set -e (the user, its key and sudoers, the
@@ -481,8 +486,8 @@ spawn_fatal_retire() {
             sleep 5
         done
     fi
-    # No InstanceInitiatedShutdownBehavior is set, so this STOPS the instance.
-    spawn_fatal_say "could not terminate this instance (no aws CLI, instance ID or permission); shutting down instead, which STOPS it (spawn sets no InstanceInitiatedShutdownBehavior): its volumes still bill, it no longer runs"
+    # The launch set InstanceInitiatedShutdownBehavior from the lifecycle (#1695).
+    spawn_fatal_say "could not terminate this instance (no aws CLI, instance ID, route or permission); shutting down instead, which terminates it, or STOPS it if its lifecycle stops or hibernates: then its volumes bill until it is terminated"
     shutdown -h now 2>/dev/null || poweroff 2>/dev/null || true
     exit 1
 }
