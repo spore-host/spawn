@@ -75,13 +75,16 @@ import (
 //   - a launch with a public IP into the default VPC: no subnet named, or
 //     one that is its AZ's default subnet;
 //   - a VPC this account owns (the subnets are not shared through AWS RAM);
-//   - BPA block-ingress or block-bidirectional, and no exclusion, in any
-//     state but delete-complete, on the VPC or a subnet in it, except one
-//     that provably cannot open the instance's way out (#1702): any, where
-//     exclusions are not allowed; an allow-egress exclusion under
-//     block-ingress, which AWS ignores (unless an update may be changing
-//     its mode); one on a subnet that no longer exists; and, for a launch
-//     that names its default subnet, one on another subnet;
+//   - BPA block-ingress or block-bidirectional, its settings not being
+//     updated, and no exclusion, in any state but delete-complete, on the
+//     VPC or a subnet in it, except one that provably cannot open the
+//     instance's way out (#1702): where exclusions are not allowed, one
+//     that is disable-complete; a settled (create-complete or
+//     update-complete) allow-egress exclusion under block-ingress, which
+//     AWS ignores; one on a subnet that no longer exists; and, for a launch
+//     that names its default subnet itself, one on another subnet. An
+//     exclusion in transition, or whose last change failed, may be in any
+//     mode, so it counts (exclusionTouch);
 //   - route tables with only local routes and 0.0.0.0/0 to an internet
 //     gateway (no more specific route, prefix list, IPv6 route, or route to
 //     anything else);
@@ -469,6 +472,11 @@ type BPATarget struct {
 	Subnets []string
 	// Pinned is a launch that names its subnet.
 	Pinned bool
+	// chosen: spawn chose the pinned subnet (a multi-EFA launch naming no
+	// subnet, SubnetInAZ's choice), not the caller (#1702 review). An
+	// exclusion on another subnet is one the caller could have launched
+	// into, so it still counts against an untouched default VPC.
+	chosen bool
 	// AvailabilityZone is the launch's AZ, if it names one.
 	AvailabilityZone string
 	// Unread is what spawn could not read about the target, and why.
@@ -508,18 +516,9 @@ type BPACheck struct {
 	// By is the exclusion that opens the target, when BPA is on and does not
 	// block it.
 	By *BPAExclusion
-	// Remedies is which ways out the messages name: the launch's
-	// LaunchConfig.BlockPublicAccessRemedies (#1702).
+	// Remedies is which ways out the messages name, Unknown's included:
+	// the launch's LaunchConfig.BlockPublicAccessRemedies (#1702).
 	Remedies BPARemedies
-}
-
-// unknown is Unknown, with where to launch instead when an exclusion opens
-// some of the target's subnets and the caller can choose one.
-func (c BPACheck) unknown() string {
-	if len(c.Open) > 0 && !c.Remedies.NoSubnetChoice {
-		return fmt.Sprintf("%s, so launch into it (%s)", c.Unknown, useSubnet(c.Open[0]))
-	}
-	return c.Unknown
 }
 
 // exclusionVerdict is the exclusion half of the verdict on an instance with
@@ -530,8 +529,8 @@ func (c BPACheck) unknown() string {
 // in the untouched default VPC, and makes it Likely, a warning, anywhere
 // else. A launch that may land in an open subnet or a blocked one is
 // unknown. Pure.
-func exclusionVerdict(b BlockPublicAccess, t BPATarget) BPACheck {
-	c := BPACheck{BPA: b, Target: t}
+func exclusionVerdict(b BlockPublicAccess, t BPATarget, r BPARemedies) BPACheck {
+	c := BPACheck{BPA: b, Target: t, Remedies: r}
 	switch {
 	case !b.On() || t.NoDefaultVPC || t.NoDefaultSubnet:
 		return c
@@ -564,8 +563,10 @@ func exclusionVerdict(b BlockPublicAccess, t BPATarget) BPACheck {
 		return c
 	}
 	if len(c.Open) > 0 {
-		// Where to launch instead is the caller's to say (unknown()).
 		c.Unknown = fmt.Sprintf("an exclusion opens %s but not the other subnets EC2 may pick", strings.Join(c.Open, ", "))
+		if !r.NoSubnetChoice {
+			c.Unknown += fmt.Sprintf(", so launch into it (%s)", useSubnet(c.Open[0]))
+		}
 		return c
 	}
 	if t.VPCID == "" && b.vpcExclusionCould(igwOpen) {
@@ -714,10 +715,12 @@ func (c BPACheck) exclusionNotes() []string {
 			continue
 		}
 		// An allow-egress exclusion never opens a public IP's traffic, so
-		// waiting for one to complete does not help (#1702); one being
-		// updated may be changing its mode.
-		allowEgress := e.Mode == BPAExclusionAllowEgress &&
-			types.VpcBlockPublicAccessExclusionState(e.State) != types.VpcBlockPublicAccessExclusionStateUpdateInProgress
+		// waiting for one being created does not help (#1702); one being
+		// updated may be changing its mode, and one whose update failed
+		// may be in its earlier mode.
+		state := types.VpcBlockPublicAccessExclusionState(e.State)
+		allowEgress := e.Mode == BPAExclusionAllowEgress && state != types.VpcBlockPublicAccessExclusionStateUpdateInProgress &&
+			state != types.VpcBlockPublicAccessExclusionStateUpdateFailed
 		switch {
 		case !b.exclusionsAllowed():
 			out = append(out, fmt.Sprintf("Exclusion %s (%s, %s) is not in effect: exclusions are not allowed here.", e.ID, e.Mode, e.resource()))
@@ -730,6 +733,9 @@ func (c BPACheck) exclusionNotes() []string {
 				"once it is complete either.", e.ID, e.resource(), e.State))
 		case e.pending():
 			out = append(out, fmt.Sprintf("Exclusion %s (%s, %s) is %s, not yet in effect: launch again once it is complete.", e.ID, e.Mode, e.resource(), e.State))
+		case state == types.VpcBlockPublicAccessExclusionStateUpdateFailed:
+			out = append(out, fmt.Sprintf("Exclusion %s (%s, %s) is update-failed: a failed update may leave it in its earlier mode, so spawn "+
+				"cannot tell whether it is in effect.", e.ID, e.Mode, e.resource()))
 		case !e.inEffect():
 			out = append(out, fmt.Sprintf("Exclusion %s (%s, %s) is %s, so not in effect.", e.ID, e.Mode, e.resource(), e.State))
 		}
@@ -818,7 +824,7 @@ func (c BPACheck) Summary() string {
 			"endpoints and exclusions. %s",
 			b.settings(), orRegion(b.Region), t.where(), c.Unknown, BlockPublicAccessDocURL)
 	case c.Unknown != "":
-		return fmt.Sprintf("%s in %s; spawn cannot tell whether it blocks a launch: %s", b.Mode, orRegion(b.Region), c.unknown())
+		return fmt.Sprintf("%s in %s; spawn cannot tell whether it blocks a launch: %s", b.Mode, orRegion(b.Region), c.Unknown)
 	case c.Blocked:
 		var s strings.Builder
 		fmt.Fprintf(&s, "%s in %s blocks a launch with a public IP into %s: the instance cannot reach S3 or EC2 and retires at boot. ",
@@ -1146,10 +1152,11 @@ func (c *Client) CheckLaunchBlockPublicAccess(ctx context.Context, cfg LaunchCon
 	// resolveEFASubnet), not into a default subnet EC2 picks: judge that
 	// subnet (#1691 review). The choice is deterministic (most free IPs,
 	// ties to the lowest ID), so it is the one the launch makes.
+	chosen := false
 	if multiEFAWithoutSubnet(cfg) {
 		choice, err := c.SubnetInAZ(ctx, cfg.Region, cfg.AvailabilityZone, cfg.VPCID)
 		if err == nil {
-			cfg.SubnetID = choice.SubnetID
+			cfg.SubnetID, chosen = choice.SubnetID, true
 		}
 	}
 	key := strings.Join([]string{cfg.Region, cfg.SubnetID, cfg.AvailabilityZone}, "|")
@@ -1162,8 +1169,8 @@ func (c *Client) CheckLaunchBlockPublicAccess(ctx context.Context, cfg LaunchCon
 			bpaStore(&c.bpaTargets, key, t)
 		}
 	}
-	check := exclusionVerdict(b, t)
-	check.Remedies = cfg.BlockPublicAccessRemedies
+	t.chosen = chosen
+	check := exclusionVerdict(b, t, cfg.BlockPublicAccessRemedies)
 	if check.Blocked {
 		if why := c.notPristine(ctx, b, t); why != "" {
 			check.Blocked, check.Likely, check.Unknown = false, true, why
@@ -1260,17 +1267,18 @@ func readPristine(ctx context.Context, api pristineAPI, vpcID string, subnets []
 // tests.
 var bpaCallerAccount = func(ctx context.Context, c *Client) (string, error) { return c.accountIDCached(ctx) }
 
-// accountIDCached is GetAccountID, kept on the client once it answers: the
+// accountIDCached is GetAccountID, kept on the client once STS answers: the
 // account a client's credentials belong to does not change, and the BPA
 // check reads it for every refusal and every job array member, where one
 // throttled read would turn the refusal into a warning (#1702). A failed
-// read is not kept.
+// read is not kept, nor the IMDS fallback's answer, which is the host's
+// account and need not be the credentials' (#1702 review).
 func (c *Client) accountIDCached(ctx context.Context) (string, error) {
 	if v, ok := c.callerAccount.Load("id"); ok {
 		return v.(string), nil
 	}
-	id, err := c.GetAccountID(ctx)
-	if err == nil && id != "" {
+	id, fromSTS, err := c.accountID(ctx)
+	if err == nil && fromSTS && id != "" {
 		c.callerAccount.Store("id", id)
 	}
 	return id, err
@@ -1321,13 +1329,14 @@ func pristineReason(b BlockPublicAccess, t BPATarget, caller string, callerErr e
 	case !t.DefaultVPC:
 		return orVPC(t.VPCID) + " is not the default VPC"
 	}
-	// With exclusions not allowed (a declarative policy) none applies, in
-	// any state, as modeFor already holds (#1702).
-	if b.exclusionsAllowed() {
-		for _, e := range b.Exclusions {
-			if why := exclusionTouch(b, t, e); why != "" {
-				return why
-			}
+	// Settings being updated may be changing the mode, or whether
+	// exclusions are allowed: in transition, so not certain (#1702 review).
+	if b.State == string(types.VpcBlockPublicAccessStateUpdateInProgress) {
+		return fmt.Sprintf("VPC Block Public Access in %s is being updated (update-in-progress), so its mode may be changing", orRegion(b.Region))
+	}
+	for _, e := range b.Exclusions {
+		if why := exclusionTouch(b, t, e); why != "" {
+			return why
 		}
 	}
 	if !read {
@@ -1366,26 +1375,46 @@ func pristineReason(b BlockPublicAccess, t BPATarget, caller string, callerErr e
 // exclusionTouch is why exclusion e keeps t, a launch into the default VPC,
 // from being the network as AWS creates it, or "" when e is on neither its
 // VPC nor a subnet in it, or provably cannot open its internet gateway
-// (#1702):
+// (#1702). Only a settled exclusion is provable; one in transition, or one
+// whose last change failed, may be in any mode, so it counts (#1702 review):
 //
 //   - delete-complete: it is gone;
-//   - allow-egress under block-ingress, which AWS ignores, in any state but
-//     update-in-progress (an update may be changing its mode);
+//   - where exclusions are not allowed (a declarative policy),
+//     disable-complete: AWS has disabled it. In any other state it may
+//     still apply, so it counts;
+//   - an allow-egress exclusion under block-ingress, which AWS ignores,
+//     when settled (create-complete or update-complete). A failed update
+//     may have left it in its earlier mode, allow-bidirectional among them;
 //   - on a subnet the read found no longer exists;
 //   - for a launch that names its subnet, on any other subnet: the
 //     instance's traffic leaves through its own subnet, whose route table
-//     has only the internet gateway.
+//     has only the internet gateway. Not when spawn chose the subnet
+//     (BPATarget.chosen): the other subnet is one the caller could launch
+//     into.
 //
 // Any other exclusion on a subnet whose VPC could not be read counts, with
 // why it could not be read.
 func exclusionTouch(b BlockPublicAccess, t BPATarget, e BPAExclusion) string {
 	state := types.VpcBlockPublicAccessExclusionState(e.State)
+	settled := state == types.VpcBlockPublicAccessExclusionStateCreateComplete || state == types.VpcBlockPublicAccessExclusionStateUpdateComplete
 	switch {
 	case state == types.VpcBlockPublicAccessExclusionStateDeleteComplete:
 		return ""
-	case b.Mode == BPAModeBlockIngress && e.Mode == BPAExclusionAllowEgress && state != types.VpcBlockPublicAccessExclusionStateUpdateInProgress:
+	case !b.exclusionsAllowed() && state == types.VpcBlockPublicAccessExclusionStateDisableComplete:
+		return ""
+	case b.Mode == BPAModeBlockIngress && e.Mode == BPAExclusionAllowEgress && settled:
 		return ""
 	}
+	why := exclusionOnTarget(t, e)
+	if why != "" && !b.exclusionsAllowed() {
+		why += fmt.Sprintf("; exclusions are not allowed here, but it is %s, not disable-complete, so it may still apply", e.State)
+	}
+	return why
+}
+
+// exclusionOnTarget is why e is on t's VPC or a subnet that could carry its
+// traffic (exclusionTouch), or "" when it is not.
+func exclusionOnTarget(t BPATarget, e BPAExclusion) string {
 	on := fmt.Sprintf("exclusion %s (%s, %s) is on %s", e.ID, e.Mode, e.State, e.resource())
 	if e.VPCID != "" {
 		if e.VPCID == t.VPCID {
@@ -1402,7 +1431,7 @@ func exclusionTouch(b BlockPublicAccess, t BPATarget, e BPAExclusion) string {
 		}
 	}
 	switch {
-	case t.Pinned, e.onNoSubnet():
+	case t.Pinned && !t.chosen, e.onNoSubnet():
 		return ""
 	case e.SubnetVPCID == t.VPCID:
 		return on
@@ -1447,7 +1476,7 @@ func (c *Client) PreflightBlockPublicAccess(ctx context.Context, cfg *LaunchConf
 		c.reportPreflightOnce(out, "⚠️  %s\n", check.Warning())
 	case check.Unknown != "":
 		c.reportPreflightOnce(out, "⚠️  VPC Block Public Access is %s in %s, and %s. If it blocks this launch, the instance "+
-			"cannot reach S3 or EC2 and retires at boot. More: %s\n", check.BPA.Mode, region, check.unknown(), BlockPublicAccessDocURL)
+			"cannot reach S3 or EC2 and retires at boot. More: %s\n", check.BPA.Mode, region, check.Unknown, BlockPublicAccessDocURL)
 	case check.BPA.On() && (check.Target.NoDefaultVPC || check.Target.NoDefaultSubnet):
 		c.reportPreflightOnce(out, "⚠️  VPC Block Public Access: %s\n", check.Summary())
 	case check.BPA.On():

@@ -50,6 +50,11 @@ func addAllowBlockPublicAccessFlag(c *cobra.Command) {
 // text, which is not printed twice.
 var defaultVPCOnlyRemedies = aws.BPARemedies{NoSubnetChoice: true, PublicIPOnly: true}
 
+// publicIPOnlyRemedies are the BPA remedies of a command that can choose
+// the subnet (--subnet-id) but has no --no-public-ip or egress proxy
+// (#1702 review): `spawn burst` and `spawn service`.
+var publicIPOnlyRemedies = aws.BPARemedies{PublicIPOnly: true}
+
 // warmSeedRemedies are `spawn image import`'s for its warm seed, which
 // launches into the default VPC with a public IP: its --subnet-id is Image
 // Builder's, not the seed's. --no-warm builds no seed.

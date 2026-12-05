@@ -66,9 +66,9 @@ type Client struct {
 	// the owner is tagged only when it is known without an extra call.
 	callerUserID sync.Map
 	// callerAccount is the caller's account ID once accountIDCached has read
-	// it: the BPA check needs it for every refusal and every job array
-	// member, and an uncached read that a throttle fails turns a refusal into
-	// a warning (#1702). A failed read is not kept.
+	// it from STS: the BPA check needs it for every refusal and every job
+	// array member, and an uncached read that a throttle fails turns a
+	// refusal into a warning (#1702). A failed read is not kept, nor IMDS's.
 	callerAccount sync.Map
 }
 
@@ -1809,21 +1809,28 @@ func (c *Client) StartInstance(ctx context.Context, region, instanceID string) e
 // GetAccountID returns the AWS account ID of the current credentials, falling
 // back to EC2 instance metadata (IMDS) if STS is unreachable.
 func (c *Client) GetAccountID(ctx context.Context) (string, error) {
+	id, _, err := c.accountID(ctx)
+	return id, err
+}
+
+// accountID is GetAccountID, and whether STS gave it: the IMDS fallback is
+// the host's account, which need not be the credentials' (#1702 review).
+func (c *Client) accountID(ctx context.Context) (id string, fromSTS bool, err error) {
 	stsClient := sts.NewFromConfig(c.cfg)
 	identity, err := stsClient.GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
 	if err == nil && identity.Account != nil {
 		c.recordCallerUserID(identity.UserId)
-		return *identity.Account, nil
+		return *identity.Account, true, nil
 	}
 	// STS failed or returned no account — try IMDS (e.g. STS VPC endpoint with
 	// private DNS that this subnet can't route to, see #33).
 	if doc, derr := imdsIdentity(ctx); derr == nil && doc.AccountID != "" {
-		return doc.AccountID, nil
+		return doc.AccountID, false, nil
 	}
 	if err != nil {
-		return "", fmt.Errorf("failed to get caller identity: %w", err)
+		return "", false, fmt.Errorf("failed to get caller identity: %w", err)
 	}
-	return "", fmt.Errorf("account ID not returned by STS")
+	return "", false, fmt.Errorf("account ID not returned by STS")
 }
 
 // GetCallerIdentityInfo returns account ID and user ARN for per-user isolation.
@@ -1857,7 +1864,7 @@ func (c *Client) GetCallerIdentityInfo(ctx context.Context) (accountID string, u
 // imdsIdentity fetches the EC2 instance identity document via IMDS (IMDSv2),
 // which provides the account ID and region without needing STS reachability.
 // A short client timeout keeps the fallback fast when not on EC2.
-func imdsIdentity(ctx context.Context) (imds.InstanceIdentityDocument, error) {
+var imdsIdentity = func(ctx context.Context) (imds.InstanceIdentityDocument, error) {
 	client := imds.New(imds.Options{})
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()

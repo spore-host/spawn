@@ -170,17 +170,19 @@ func serviceAddrArgsFor(cmd *cobra.Command) string {
 // no use to a launcher.
 func serviceLaunchConfig(name, region string) aws.LaunchConfig {
 	return aws.LaunchConfig{
-		// --allow-block-public-access (#1691).
-		AllowBlockPublicAccess: allowBlockPublicAccess,
-		InstanceType:           serviceInstanceType,
-		Region:                 region,
-		AMI:                    serviceAMI,
-		Name:                   name,
-		Spot:                   serviceSpot,
-		TTL:                    serviceTTL,
-		IdleTimeout:            serviceIdleTimeout,
-		SubnetID:               serviceSubnetID,
-		SecurityGroupIDs:       serviceSecurityGroup,
+		// --allow-block-public-access (#1691), and this command's remedies:
+		// it has no --no-public-ip (#1702).
+		AllowBlockPublicAccess:    allowBlockPublicAccess,
+		BlockPublicAccessRemedies: publicIPOnlyRemedies,
+		InstanceType:              serviceInstanceType,
+		Region:                    region,
+		AMI:                       serviceAMI,
+		Name:                      name,
+		Spot:                      serviceSpot,
+		TTL:                       serviceTTL,
+		IdleTimeout:               serviceIdleTimeout,
+		SubnetID:                  serviceSubnetID,
+		SecurityGroupIDs:          serviceSecurityGroup,
 		// A service does not "complete" — it serves until its lifetime ends — so
 		// the TTL is what ends it, and it must terminate rather than stop: a
 		// stopped instance still holds a billable EBS volume, and "everything dies

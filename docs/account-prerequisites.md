@@ -110,14 +110,16 @@ FATAL: no verified bootstrap body for spawn ...
   - the launch names no subnet, or names a default subnet of the default VPC;
   - your account owns the VPC (its subnets aren't shared with you through AWS
     RAM);
-  - BPA is `block-ingress` or `block-bidirectional`, and there's no exclusion,
-    in any state but `delete-complete`, on the VPC or a subnet in it. An
-    exclusion that can't open the instance's way out doesn't count: any
-    exclusion where a declarative policy doesn't allow them, an
-    `allow-egress` exclusion under `block-ingress` (AWS ignores it; one being
-    updated still counts, since its mode may be changing), one on a subnet
-    that no longer exists, and, when you name the default subnet, one on
-    another subnet;
+  - BPA is `block-ingress` or `block-bidirectional`, its settings aren't
+    being updated, and there's no exclusion, in any state but
+    `delete-complete`, on the VPC or a subnet in it. An exclusion that
+    provably can't open the instance's way out doesn't count: where a
+    declarative policy doesn't allow exclusions, one that's
+    `disable-complete`; an `allow-egress` exclusion under `block-ingress`
+    that's `create-complete` or `update-complete` (AWS ignores it); one on
+    a subnet that no longer exists; and, when you name the default subnet
+    yourself, one on another subnet. An exclusion in transition, or whose
+    last change failed, counts, since its mode may be changing;
   - the subnets' route tables have only local routes and 0.0.0.0/0 to the
     internet gateway;
   - the VPC has no VPC endpoints, apart from deleted, rejected, failed or
@@ -211,7 +213,9 @@ asks them to build something, so ask for the narrowest one that works.
    `spawn app launch`, `spawn pool create` and `spawn image import`'s warm
    seed can't choose the subnet (image import's `--subnet-id` is Image
    Builder's), so for them only the VPC's exclusion works, and spawn asks
-   only for that. `spawn image import --no-warm` builds no warm seed. The
+   only for that. `spawn image import --no-warm` builds no warm seed.
+   `spawn burst` and `spawn service` can choose the subnet, but have no
+   `--no-public-ip`, so only an exclusion works for them. The
    exclusion takes effect a few minutes after it's created, once its state is
    `create-complete`; until then spawn warns that BPA may still block the
    launch. If the settings are

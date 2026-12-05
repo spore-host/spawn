@@ -87,6 +87,8 @@ type fakeEC2 struct {
 	// exclusionSubnetsDenied refuses a DescribeSubnets filtered by
 	// subnet-id: the read of each BPA exclusion's subnet's VPC (#1702).
 	exclusionSubnetsDenied bool
+	// stsDenied refuses GetCallerIdentity (#1702 review).
+	stsDenied bool
 }
 
 type fakeSubnet struct {
@@ -138,6 +140,11 @@ func (f *fakeEC2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	const ns = `xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"`
 	switch form.Get("Action") {
 	case "GetCallerIdentity":
+		if f.stsDenied {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<ErrorResponse><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>denied</Message></Error><RequestId>r</RequestId></ErrorResponse>`))
+			return
+		}
 		_, _ = w.Write([]byte(`<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult>` +
 			`<Arn>arn:aws:iam::123456789012:user/t</Arn><UserId>U</UserId><Account>123456789012</Account>` +
 			`</GetCallerIdentityResult><ResponseMetadata><RequestId>r</RequestId></ResponseMetadata></GetCallerIdentityResponse>`))

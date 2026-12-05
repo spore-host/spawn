@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`LaunchConfig.BlockPublicAccessRemedies`** (`BPARemedies`), for Go
+  callers (#1702). It says which ways out of a VPC Block Public Access
+  refusal or warning the caller can take: `NoSubnetChoice`, `PublicIPOnly`,
+  and `Also`, the caller's own. The messages, `BPACheck.Unknown` included,
+  then name only those. The zero value names every one, as before.
+  `BPACheck.Remedies` carries them, and `BPAExclusion` gains
+  `SubnetVPCUnread` and `SubnetGone`, for an excluded subnet whose VPC
+  couldn't be read, or that no longer exists.
+
 - **spawn now tells you when something is wrong, and points you at `spawn
   doctor`** (#1699). A tester's `--dry-run` passed, the launch then retired
   at boot, and `spawn list` sat silent until Ctrl-C. Nothing mentioned doctor.
@@ -88,31 +97,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **VPC Block Public Access: more launches into the untouched default VPC are
   refused instead of warned about, and the messages fit the command**
-  (#1702). spawn still refuses only in the default VPC as AWS creates it.
-  These cases are certain, but only got a warning before, and the instance
-  retired at boot:
-  - any exclusion, when a declarative policy doesn't allow exclusions;
-  - an `allow-egress` exclusion under `block-ingress`, which AWS ignores (one
-    being updated still only warns, since its mode may be changing);
+  (#1702). spawn still refuses only in the default VPC as AWS creates it,
+  and only when it's certain. These cases are certain, but only got a
+  warning before, and the instance retired at boot:
+  - an exclusion AWS has disabled (`disable-complete`) where a declarative
+    policy doesn't allow exclusions;
+  - an `allow-egress` exclusion under `block-ingress` that is
+    `create-complete` or `update-complete`, which AWS ignores;
   - an exclusion on a subnet that no longer exists;
   - with `--subnet-id` naming the default subnet, an exclusion on another
     subnet;
   - VPC endpoints that are deleted, rejected, failed or expired.
 
+  Anything in transition still only warns, because its mode may be
+  changing. That covers BPA settings being updated (`update-in-progress`),
+  an exclusion being created, updated, deleted or disabled, one whose last
+  change failed, and, where exclusions aren't allowed, one that isn't
+  `disable-complete` yet. It also covers a multi-EFA launch's subnet, which
+  spawn picks: an exclusion on another subnet you could launch into still
+  makes it a warning.
+
   Also:
   - If spawn can't read the VPC of a subnet that has an exclusion, the
     warning says which read failed, and the result isn't cached for the
     next minute.
-  - Your account ID is read once per run. Before, a throttled STS call on
-    a later check could turn a refusal into a warning.
+  - Your account ID is read from STS once per run. Before, a throttled STS
+    call on a later check could turn a refusal into a warning. An account
+    read from instance metadata, when STS fails, isn't kept, because it's
+    the host's account.
   - The warning's "To check" commands include the VPC's main route table,
     which default subnets use. The subnet filter finds nothing for them.
   - `spawn app launch`, `spawn pool create` and `spawn image import`'s warm
     seed no longer suggest `--subnet-id`, `--no-public-ip` or the egress
     proxy, which they don't have (image import's `--subnet-id` is Image
     Builder's). They ask only for an exclusion on the VPC, and image import
-    also suggests `--no-warm`. Go callers can set this with
-    `LaunchConfig.BlockPublicAccessRemedies`.
+    also suggests `--no-warm`. `spawn burst` and `spawn service` keep
+    `--subnet-id` but no longer suggest `--no-public-ip` or the proxy.
+    `spawn pipeline launch`'s stage warning no longer suggests a subnet.
   - With `--allow-block-public-access`, the printed refusal no longer tells
     you to pass `--allow-block-public-access`.
 
