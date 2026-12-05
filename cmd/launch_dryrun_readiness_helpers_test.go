@@ -15,7 +15,8 @@ func withSetUpAccount(t *testing.T) {
 	t.Helper()
 	prev := dryRunBoundaryFor
 	dryRunBoundaryFor = func(context.Context, *aws.Client) (aws.BoundaryStatus, error) {
-		return aws.BoundaryStatus{ARN: "arn:aws:iam::123456789012:policy/spore-host/spawn-instance-boundary", Exists: true, Schema: 1, Want: 1}, nil
+		matches := true
+		return aws.BoundaryStatus{ARN: "arn:aws:iam::123456789012:policy/spore-host/spawn-instance-boundary", Exists: true, Matches: &matches}, nil
 	}
 	t.Cleanup(func() { dryRunBoundaryFor = prev })
 }

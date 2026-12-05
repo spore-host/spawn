@@ -19,18 +19,23 @@ verdict line:
 `spawn setup-account` provisions two things. The **permissions boundary**
 (`spore-host/spawn-instance-boundary`) caps every role spawn creates. Without
 it, a launch that creates or updates an instance role is refused, unless your
-credentials may create IAM policies. The **user lifecycle policy**
+credentials may create IAM policies, in which case the launch creates it.
+Doctor treats a missing boundary as a blocker only when it can show your
+credentials may not create it, using IAM's policy simulator. The **user lifecycle policy**
 (`spore-host/spawn-user-lifecycle`) lets launches mark the account's lifecycle
 lease. Launches work without it, but the account is never idle-torn-down.
 
 `spawn launch --dry-run` makes the same account checks the launch depends on:
-credentials, region, the permissions boundary, VPC Block Public Access, and
-the subnet and endpoints. It says `Not ready: …` when the launch would be
+credentials, region, the permissions boundary (unless `--instance-profile`
+means no role is touched), VPC Block Public Access, and the subnet and
+endpoints. When an override lets a blocker through, it reports `Not ready
+(overridden): …`. It says `Not ready: …` when the launch would be
 refused or retire at boot. It also lists what a dry run can't prove: capacity,
 the launch's own IAM writes, and SCPs and network ACLs.
 
 When an AWS call is still waiting after 15 seconds, spawn prints `still waiting
-on <operation> in <region>… if this hangs, run 'spawn doctor'`. An error about
+on <service> <operation> in <region>… if this hangs, run 'spawn doctor'`. An
+upload is not counted: it takes as long as its data. An error about
 credentials, permissions, the network or an endpoint ends with the same
 pointer.
 

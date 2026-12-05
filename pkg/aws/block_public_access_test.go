@@ -1315,3 +1315,24 @@ func TestPrivateNetworkCacheExpires(t *testing.T) {
 		t.Errorf("a failed read was cached: %d reads, want 2", n)
 	}
 }
+
+// #1699 review, finding 10: what --allow-block-public-access lets through on
+// a --no-public-ip launch is returned on the check, so a dry run can say the
+// launch is not ready though it passes.
+func TestPreflightNoPublicIPReturnsWhatTheOverrideLetThrough(t *testing.T) {
+	f := privateFake("", natRouteXML)
+	f.bpaMode = BPAModeBlockBidirectional
+	c := newFakeEC2Client(t, f)
+	cfg := privateCfg
+	cfg.AllowBlockPublicAccess = true
+	check, err := c.PreflightNoPublicIP(context.Background(), &cfg, nil, io.Discard)
+	if err != nil || len(check.BPAOverridden) != 1 || !strings.Contains(check.BPAOverridden[0], "blocks NAT gateway traffic") {
+		t.Errorf("overridden: %+v, %v", check.BPAOverridden, err)
+	}
+	cfg = privateCfg
+	f2 := privateFake("", natRouteXML)
+	f2.bpaMode = BPAModeBlockIngress
+	if check, _ := newFakeEC2Client(t, f2).PreflightNoPublicIP(context.Background(), &cfg, nil, io.Discard); len(check.BPAOverridden) != 0 {
+		t.Errorf("nothing overridden, but recorded %v", check.BPAOverridden)
+	}
+}

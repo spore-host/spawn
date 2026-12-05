@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/spore-host/spawn/pkg/aws"
+	"github.com/spore-host/spawn/pkg/footprintspawn"
 )
 
 // #1699: the text report ends with exactly one summary line, the verdict,
@@ -31,7 +32,7 @@ func TestVerdict(t *testing.T) {
 			p:       mockProber{acct: "1", boundaryErr: boundaryMissing, bpaDetail: "block-ingress in us-east-1", bpaErr: bpaBlocked},
 			verdict: "Not ready: the spawn permissions boundary is missing (permissions boundary)", blockers: []string{"permissions boundary", "VPC Block Public Access"}},
 		{name: "a core permission fails", p: mockProber{acct: "1", ec2LaunchErr: errors.New("UnauthorizedOperation")},
-			verdict: "Not ready: grant ec2:RunInstances (see the IAM baseline) (EC2 launch permission)", blockers: []string{"EC2 launch permission"}},
+			verdict: "Not ready: these credentials may not launch EC2 instances (EC2 launch permission)", blockers: []string{"EC2 launch permission"}},
 		{name: "the lifecycle policy is missing: launches still work", p: mockProber{acct: "1", lifecycleErr: lifecycleMissing}, verdict: VerdictReady},
 		{name: "a boundary that cannot be read", p: mockProber{acct: "1", boundaryErr: errors.New("could not read it")}, verdict: VerdictReady},
 	}
@@ -101,21 +102,75 @@ func TestSetupAccountChecks(t *testing.T) {
 	}
 }
 
+// #1699 review, findings 8 and 9: a missing boundary blocks only when these
+// credentials are known not to be able to create it (a launch that may,
+// creates it); currency is the document's, not a Description's.
 func TestBoundaryVerdict(t *testing.T) {
 	arn := "arn:aws:iam::1:policy/spore-host/spawn-instance-boundary"
-	if _, err := boundaryVerdict(aws.BoundaryStatus{ARN: arn, Want: 1}, nil); !errors.Is(err, ErrBoundaryMissing) ||
+	yes, no := true, false
+	if _, err := boundaryVerdict(aws.BoundaryStatus{ARN: arn}, nil, &no, ""); !errors.Is(err, ErrBoundaryMissing) ||
 		!strings.Contains(err.Error(), "spawn setup-account") || !strings.Contains(err.Error(), arn) {
-		t.Errorf("missing: %v", err)
+		t.Errorf("missing, may not create it: %v, want the blocker", err)
 	}
-	if d, err := boundaryVerdict(aws.BoundaryStatus{ARN: arn, Exists: true, Schema: 0, Want: 1}, nil); !errors.Is(err, ErrSetupMissing) ||
-		errors.Is(err, ErrBoundaryMissing) || d != "schema v0" {
-		t.Errorf("stale: %q, %v", d, err)
+	if _, err := boundaryVerdict(aws.BoundaryStatus{ARN: arn}, nil, &yes, ""); errors.Is(err, ErrBoundaryMissing) || !errors.Is(err, ErrSetupMissing) ||
+		!strings.Contains(err.Error(), "first launch creates it") {
+		t.Errorf("missing, may create it: %v, want a setup warning that does not block", err)
 	}
-	if d, err := boundaryVerdict(aws.BoundaryStatus{ARN: arn, Exists: true, Schema: 1, Want: 1}, nil); err != nil || !strings.Contains(d, "current") {
+	if _, err := boundaryVerdict(aws.BoundaryStatus{ARN: arn}, nil, nil, "iam:SimulatePrincipalPolicy: AccessDenied"); errors.Is(err, ErrBoundaryMissing) ||
+		!errors.Is(err, ErrSetupMissing) || !strings.Contains(err.Error(), "could not tell") {
+		t.Errorf("missing, creatability unknown: %v, want a setup warning that does not block", err)
+	}
+	if d, err := boundaryVerdict(aws.BoundaryStatus{ARN: arn, Exists: true, Matches: &no}, nil, nil, ""); !errors.Is(err, ErrSetupMissing) ||
+		errors.Is(err, ErrBoundaryMissing) || d != "differs from this spawn's" {
+		t.Errorf("another document: %q, %v", d, err)
+	}
+	if d, err := boundaryVerdict(aws.BoundaryStatus{ARN: arn, Exists: true, Matches: &yes}, nil, nil, ""); err != nil || !strings.Contains(d, "current") {
 		t.Errorf("current: %q, %v", d, err)
 	}
-	if _, err := boundaryVerdict(aws.BoundaryStatus{}, errors.New("AccessDenied")); err == nil || errors.Is(err, ErrSetupMissing) {
+	if d, err := boundaryVerdict(aws.BoundaryStatus{ARN: arn, Exists: true, Unread: "its document could not be read"}, nil, nil, ""); err != nil ||
+		!strings.Contains(d, "could not be read") {
+		t.Errorf("document unreadable: %q, %v, want a pass that says so", d, err)
+	}
+	if _, err := boundaryVerdict(aws.BoundaryStatus{}, errors.New("AccessDenied"), nil, ""); err == nil || errors.Is(err, ErrSetupMissing) {
 		t.Errorf("unreadable: %v, want a plain warning", err)
+	}
+}
+
+// #1699 review, finding 13: setup-account does not create the user
+// lifecycle policy in spore.host's infra account, on purpose: no warning.
+func TestLifecyclePolicyNotUsedInTheInfraAccount(t *testing.T) {
+	d, err := lifecyclePolicyVerdict(aws.LifecyclePolicyStatus{Account: footprintspawn.InfraAccountID, ARN: "arn"}, nil)
+	if err != nil || d != "not used in spore.host's infra account" {
+		t.Errorf("infra account: %q, %v", d, err)
+	}
+}
+
+// #1699 review, finding 16: every check that can block names its blocker
+// explicitly; the verdict never falls back to a fragment of a fix.
+// Discovered: every probe fails, and every Fail or blocking Warn is held.
+func TestEveryBlockingCheckNamesItsBlocker(t *testing.T) {
+	fail := errors.New("boom")
+	shapes := []mockProber{
+		{credErr: fail},
+		{acct: "1", expectedAccount: "2", regionErr: fail, ec2DescribeErr: fail, ec2LaunchErr: fail, iamErr: fail,
+			vpcErr: errors.New("no default VPC and no subnet found"), sweepRoleErr: fmt.Errorf("%w: x", ErrMustRemove),
+			boundaryErr: fmt.Errorf("%w: x", ErrBoundaryMissing), bpaDetail: "block-ingress in us-east-1",
+			bpaErr: fmt.Errorf("%w: x", ErrBlocksDefaultLaunch)},
+	}
+	found := 0
+	for _, p := range shapes {
+		for _, c := range Run(context.Background(), p).Checks {
+			if c.Status != Fail && !c.BlocksDefaultLaunch {
+				continue
+			}
+			found++
+			if c.Blocker == "" {
+				t.Errorf("check %q blocks with no Blocker phrase (fix %q)", c.Name, c.Fix)
+			}
+		}
+	}
+	if found < 9 {
+		t.Fatalf("found %d blocking checks; the discovery has broken", found)
 	}
 }
 

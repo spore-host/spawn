@@ -14,6 +14,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"reflect"
 	"sync"
 	"time"
 
@@ -59,11 +60,38 @@ func (h *Hint) Middleware(stack *middleware.Stack) error {
 	}
 	return stack.Initialize.Add(middleware.InitializeMiddlewareFunc(middlewareID,
 		func(ctx context.Context, in middleware.InitializeInput, next middleware.InitializeHandler) (middleware.InitializeOutput, middleware.Metadata, error) {
+			// An upload (S3 PutObject, UploadPart) streams its body while
+			// the call runs, so a long one is healthy, not stuck: no hint.
+			if StreamsBody(in.Parameters) {
+				return next.HandleInitialize(ctx, in)
+			}
 			service, op, region := awsmiddleware.GetServiceID(ctx), awsmiddleware.GetOperationName(ctx), awsmiddleware.GetRegion(ctx)
 			timer := time.AfterFunc(h.after, func() { h.print(Line(service, op, region)) })
 			defer timer.Stop()
 			return next.HandleInitialize(ctx, in)
 		}), middleware.Before)
+}
+
+// readerType is io.Reader's type, for StreamsBody.
+var readerType = reflect.TypeOf((*io.Reader)(nil)).Elem()
+
+// StreamsBody reports whether params, an SDK operation's input, carries a
+// streaming body: a non-nil io.Reader field named Body (S3 PutObject,
+// UploadPart, and their like in other services). Such a call takes as long
+// as its upload.
+func StreamsBody(params any) bool {
+	v := reflect.ValueOf(params)
+	for v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return false
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return false
+	}
+	f := v.FieldByName("Body")
+	return f.IsValid() && f.Type().Implements(readerType) && !f.IsNil()
 }
 
 // print writes line once for the life of h.

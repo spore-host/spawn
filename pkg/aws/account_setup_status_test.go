@@ -19,6 +19,29 @@ type fakeSetupIAM struct {
 	userGroups map[string][]string
 	groupPols  map[string][]string
 	listErr    error
+	// documents answers GetPolicyVersion, by ARN; absent is AccessDenied.
+	documents map[string]string
+	// simulate answers SimulatePrincipalPolicy with this decision; simErr
+	// refuses it. simSource records the PolicySourceArn asked about.
+	simulate  string
+	simErr    error
+	simSource string
+}
+
+func (f *fakeSetupIAM) GetPolicyVersion(_ context.Context, in *iam.GetPolicyVersionInput, _ ...func(*iam.Options)) (*iam.GetPolicyVersionOutput, error) {
+	doc, ok := f.documents[aws.ToString(in.PolicyArn)]
+	if !ok {
+		return nil, errors.New("AccessDenied")
+	}
+	return &iam.GetPolicyVersionOutput{PolicyVersion: &iamtypes.PolicyVersion{Document: aws.String(doc)}}, nil
+}
+
+func (f *fakeSetupIAM) SimulatePrincipalPolicy(_ context.Context, in *iam.SimulatePrincipalPolicyInput, _ ...func(*iam.Options)) (*iam.SimulatePrincipalPolicyOutput, error) {
+	f.simSource = aws.ToString(in.PolicySourceArn)
+	if f.simErr != nil {
+		return nil, f.simErr
+	}
+	return &iam.SimulatePrincipalPolicyOutput{EvaluationResults: []iamtypes.EvaluationResult{{EvalDecision: iamtypes.PolicyEvaluationDecisionType(f.simulate)}}}, nil
 }
 
 func (f *fakeSetupIAM) GetPolicy(_ context.Context, in *iam.GetPolicyInput, _ ...func(*iam.Options)) (*iam.GetPolicyOutput, error) {
@@ -60,25 +83,58 @@ func (f *fakeSetupIAM) ListAttachedGroupPolicies(_ context.Context, in *iam.List
 	return &iam.ListAttachedGroupPoliciesOutput{AttachedPolicies: attached(f.groupPols[aws.ToString(in.GroupName)])}, f.listErr
 }
 
-// #1699: the boundary is present or not, and current by the schema its
-// Description carries (spawnInstanceBoundaryDescription).
+// #1699 review, finding 8: the boundary is present or not, and current by
+// its default version's document, the comparison EnsureSpawnInstanceBoundary
+// makes: a Description cannot say, since IAM fixes it at create.
 func TestBoundaryStatus(t *testing.T) {
 	arn := spawnInstanceBoundaryARN("111122223333")
 	missing, err := boundaryStatus(context.Background(), &fakeSetupIAM{}, "111122223333")
-	if err != nil || missing.Exists || missing.Current() || missing.ARN != arn || missing.Want != spawnInstanceBoundarySchema {
+	if err != nil || missing.Exists || missing.Current() || missing.ARN != arn {
 		t.Errorf("missing: %+v, %v", missing, err)
 	}
-	current, err := boundaryStatus(context.Background(), &fakeSetupIAM{policies: map[string]*iamtypes.Policy{
-		arn: {Description: aws.String(spawnInstanceBoundaryDescription())}}}, "111122223333")
-	if err != nil || !current.Current() || current.Schema != spawnInstanceBoundarySchema {
-		t.Errorf("current: %+v, %v", current, err)
+	present := map[string]*iamtypes.Policy{arn: {DefaultVersionId: aws.String("v3"), Description: aws.String("spawn: (schema v0) stale words")}}
+	current, err := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present, documents: map[string]string{arn: spawnInstanceBoundaryDocument}}, "111122223333")
+	if err != nil || !current.Current() {
+		t.Errorf("this spawn's document behind an old Description: %+v, %v; want current", current, err)
 	}
-	old, _ := boundaryStatus(context.Background(), &fakeSetupIAM{policies: map[string]*iamtypes.Policy{arn: {}}}, "111122223333")
-	if !old.Exists || old.Current() || old.Schema != 0 {
-		t.Errorf("a boundary naming no schema: %+v, want existing but not current", old)
+	other, _ := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present, documents: map[string]string{arn: `{"Version":"2012-10-17","Statement":[]}`}}, "111122223333")
+	if !other.Exists || other.Current() || other.Matches == nil || *other.Matches {
+		t.Errorf("another document: %+v, want existing, not current", other)
+	}
+	unread, _ := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present}, "111122223333")
+	if !unread.Exists || unread.Matches != nil || unread.Unread == "" {
+		t.Errorf("a document that cannot be read: %+v, want unknown with a reason", unread)
 	}
 	if _, err := boundaryStatus(context.Background(), &fakeSetupIAM{getErr: errors.New("AccessDenied")}, "111122223333"); err == nil {
 		t.Error("a refused read was not an error")
+	}
+}
+
+// #1699 review, finding 9: whether these credentials may create the
+// boundary is simulated for the caller's role or user; a simulation spawn
+// cannot run is unknown.
+func TestBoundaryCreatable(t *testing.T) {
+	role := "arn:aws:sts::111122223333:assumed-role/Dev/me"
+	for _, c := range []struct {
+		name     string
+		api      *fakeSetupIAM
+		caller   string
+		want     *bool
+		wantFrom string
+	}{
+		{"allowed", &fakeSetupIAM{simulate: "allowed"}, role, boolp(true), "arn:aws:iam::111122223333:role/Dev"},
+		{"implicitly denied", &fakeSetupIAM{simulate: "implicitDeny"}, role, boolp(false), "arn:aws:iam::111122223333:role/Dev"},
+		{"a user", &fakeSetupIAM{simulate: "explicitDeny"}, "arn:aws:iam::111122223333:user/team/dev", boolp(false), "arn:aws:iam::111122223333:user/team/dev"},
+		{"the simulation refused", &fakeSetupIAM{simErr: errors.New("AccessDenied")}, role, nil, "arn:aws:iam::111122223333:role/Dev"},
+		{"root", &fakeSetupIAM{simulate: "allowed"}, "arn:aws:iam::111122223333:root", nil, ""},
+	} {
+		got, why := boundaryCreatable(context.Background(), c.api, "111122223333", c.caller)
+		if (got == nil) != (c.want == nil) || (got != nil && *got != *c.want) || c.api.simSource != c.wantFrom {
+			t.Errorf("%s: %v (%s), simulated %q; want %v for %q", c.name, got, why, c.api.simSource, c.want, c.wantFrom)
+		}
+		if got == nil && why == "" {
+			t.Errorf("%s: unknown with no reason", c.name)
+		}
 	}
 }
 
@@ -112,6 +168,9 @@ func TestLifecyclePolicyStatus(t *testing.T) {
 	}
 	for _, c := range cases {
 		s, err := lifecyclePolicyStatus(context.Background(), c.api, acct, c.caller)
+		if s.Account != acct {
+			t.Errorf("%s: status names account %q", c.name, s.Account)
+		}
 		if err != nil || s.Exists != c.exists || (s.Attached == nil) != (c.attached == nil) || (c.attached != nil && *s.Attached != *c.attached) {
 			t.Errorf("%s: %+v, %v", c.name, s, err)
 		}

@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 // syncBuffer is a bytes.Buffer safe for the timer's goroutine.
@@ -115,5 +116,39 @@ func TestMiddlewareAddsItselfOnce(t *testing.T) {
 	}
 	if n := len(stack.Initialize.List()); n != 1 {
 		t.Errorf("%d initialize middlewares, want 1", n)
+	}
+}
+
+// #1699 review, finding 15: an upload streams its body while the call runs,
+// so a long one is healthy: no hint for an operation with a streaming body.
+func TestNoHintOnAStreamingUpload(t *testing.T) {
+	for _, c := range []struct {
+		params any
+		want   bool
+	}{
+		{&s3.PutObjectInput{Body: strings.NewReader("data")}, true},
+		{&s3.UploadPartInput{Body: strings.NewReader("data")}, true},
+		{&s3.PutObjectInput{}, false},
+		{&ec2.DescribeInstancesInput{}, false},
+		{nil, false},
+		{"not a struct", false},
+	} {
+		if got := StreamsBody(c.params); got != c.want {
+			t.Errorf("StreamsBody(%T) = %v, want %v", c.params, got, c.want)
+		}
+	}
+	srv, _ := hangingEC2(t)
+	var out syncBuffer
+	h := New(&out, 50*time.Millisecond)
+	client := s3.NewFromConfig(aws.Config{
+		Region: "us-east-1", BaseEndpoint: aws.String(srv.URL), HTTPClient: srv.Client(),
+		Credentials: credentials.NewStaticCredentialsProvider("AKID", "SECRET", ""),
+		APIOptions:  append([]func(*middlewareStack) error(nil), h.Middleware),
+	}, func(o *s3.Options) { o.UsePathStyle = true })
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_, _ = client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("b"), Key: aws.String("k"), Body: strings.NewReader("data")})
+	if out.String() != "" {
+		t.Errorf("a slow upload printed the stuck hint: %q", out.String())
 	}
 }

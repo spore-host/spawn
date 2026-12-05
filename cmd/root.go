@@ -115,16 +115,19 @@ func Execute() {
 // twice (#1470, #1473). An error printed whole is skipped; a wrapped one
 // prints only its context, with the printed part as progress.ShownRef.
 func printCommandError(w io.Writer, err error) {
-	text := progress.Unshown(err)
-	if text == "" {
-		return
-	}
-	_, _ = fmt.Fprintln(w, text)
 	// A credential, permission, network or endpoint failure ends with the
 	// pointer to the command that checks all four (#1699), unless the error
-	// already names it.
-	if p := awsfault.Pointer(awsfault.Classify(err)); p != "" && !strings.Contains(text, "spawn doctor") {
-		_, _ = fmt.Fprintln(w, p)
+	// already names it. Decided on the whole error, before the part a
+	// progress line already printed is dropped: that part may be all of it.
+	pointer := awsfault.Pointer(awsfault.Classify(err))
+	if strings.Contains(err.Error(), "spawn doctor") {
+		pointer = ""
+	}
+	if text := progress.Unshown(err); text != "" {
+		_, _ = fmt.Fprintln(w, text)
+	}
+	if pointer != "" {
+		_, _ = fmt.Fprintln(w, pointer)
 	}
 }
 

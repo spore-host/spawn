@@ -3,8 +3,6 @@ package aws
 import (
 	"context"
 	"fmt"
-	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -23,22 +21,23 @@ import (
 type BoundaryStatus struct {
 	ARN    string
 	Exists bool
-	// Schema is the deployed boundary's schema, read from its Description;
-	// 0 when it names none (written before the schema was recorded).
-	Schema int
-	// Want is this spawn's schema.
-	Want int
+	// Matches says whether the boundary's default version's document is this
+	// spawn's (the comparison EnsureSpawnInstanceBoundary makes before it
+	// writes a new version); nil when the document could not be read, and
+	// Unread says why. A Description cannot say: IAM fixes it at create.
+	Matches *bool
+	Unread  string
 }
 
-// Current reports whether the deployed boundary is this spawn's, or newer.
-func (s BoundaryStatus) Current() bool { return s.Exists && s.Schema >= s.Want }
-
-// boundarySchemaRE reads the schema spawnInstanceBoundaryDescription writes.
-var boundarySchemaRE = regexp.MustCompile(`\(schema v(\d+)\)`)
+// Current reports whether the deployed boundary is known to be this
+// spawn's.
+func (s BoundaryStatus) Current() bool { return s.Exists && s.Matches != nil && *s.Matches }
 
 // accountSetupIAM is the IAM the account-setup reads make.
 type accountSetupIAM interface {
 	GetPolicy(ctx context.Context, in *iam.GetPolicyInput, optFns ...func(*iam.Options)) (*iam.GetPolicyOutput, error)
+	GetPolicyVersion(ctx context.Context, in *iam.GetPolicyVersionInput, optFns ...func(*iam.Options)) (*iam.GetPolicyVersionOutput, error)
+	SimulatePrincipalPolicy(ctx context.Context, in *iam.SimulatePrincipalPolicyInput, optFns ...func(*iam.Options)) (*iam.SimulatePrincipalPolicyOutput, error)
 	ListAttachedRolePolicies(ctx context.Context, in *iam.ListAttachedRolePoliciesInput, optFns ...func(*iam.Options)) (*iam.ListAttachedRolePoliciesOutput, error)
 	ListAttachedUserPolicies(ctx context.Context, in *iam.ListAttachedUserPoliciesInput, optFns ...func(*iam.Options)) (*iam.ListAttachedUserPoliciesOutput, error)
 	ListGroupsForUser(ctx context.Context, in *iam.ListGroupsForUserInput, optFns ...func(*iam.Options)) (*iam.ListGroupsForUserOutput, error)
@@ -46,20 +45,21 @@ type accountSetupIAM interface {
 }
 
 // PermissionsBoundaryStatus reads the account's spawn-instance boundary
-// (iam:GetPolicy). A boundary that does not exist is a status, not an error:
+// (iam:GetPolicy, and iam:GetPolicyVersion for its document). A boundary
+// that does not exist is a status, not an error:
 // without it a launch that creates or updates a role is refused unless the
 // caller may create IAM policies (an administrator's first launch creates
 // it). The error is a read that failed.
 func (c *Client) PermissionsBoundaryStatus(ctx context.Context) (BoundaryStatus, error) {
 	acct, err := c.GetAccountID(ctx)
 	if err != nil {
-		return BoundaryStatus{Want: spawnInstanceBoundarySchema}, fmt.Errorf("resolve the account: %w", err)
+		return BoundaryStatus{}, fmt.Errorf("resolve the account: %w", err)
 	}
 	return boundaryStatus(ctx, iam.NewFromConfig(c.cfg), acct)
 }
 
 func boundaryStatus(ctx context.Context, api accountSetupIAM, account string) (BoundaryStatus, error) {
-	s := BoundaryStatus{ARN: spawnInstanceBoundaryARN(account), Want: spawnInstanceBoundarySchema}
+	s := BoundaryStatus{ARN: spawnInstanceBoundaryARN(account)}
 	out, err := api.GetPolicy(ctx, &iam.GetPolicyInput{PolicyArn: aws.String(s.ARN)})
 	switch {
 	case isNoSuchEntity(err):
@@ -68,19 +68,77 @@ func boundaryStatus(ctx context.Context, api accountSetupIAM, account string) (B
 		return s, fmt.Errorf("iam:GetPolicy %s: %w", s.ARN, err)
 	}
 	s.Exists = true
-	if out.Policy != nil {
-		if m := boundarySchemaRE.FindStringSubmatch(aws.ToString(out.Policy.Description)); m != nil {
-			s.Schema, _ = strconv.Atoi(m[1])
-		}
+	version := "v1"
+	if out.Policy != nil && out.Policy.DefaultVersionId != nil {
+		version = aws.ToString(out.Policy.DefaultVersionId)
 	}
+	gv, err := api.GetPolicyVersion(ctx, &iam.GetPolicyVersionInput{PolicyArn: aws.String(s.ARN), VersionId: aws.String(version)})
+	if err != nil || gv.PolicyVersion == nil {
+		s.Unread = fmt.Sprintf("its document could not be read (iam:GetPolicyVersion: %v)", err)
+		return s, nil
+	}
+	matches := samePolicyDocument(aws.ToString(gv.PolicyVersion.Document), spawnInstanceBoundaryDocument)
+	s.Matches = &matches
 	return s, nil
+}
+
+// BoundaryCreatable reports whether these credentials may create the
+// spawn-instance boundary, as a launch that finds it missing would
+// (iam:SimulatePrincipalPolicy of iam:CreatePolicy on its ARN, for the
+// caller's role or user): nil when spawn cannot tell (the simulation is
+// refused, or the caller is neither), and why. The simulation is IAM's
+// policy evaluation without SCPs, so it decides only whether a missing
+// boundary blocks a launch or warns.
+func (c *Client) BoundaryCreatable(ctx context.Context) (*bool, string) {
+	acct, principal, err := c.GetCallerIdentityInfo(ctx)
+	if err != nil {
+		return nil, fmt.Sprintf("the caller could not be resolved (%v)", err)
+	}
+	return boundaryCreatable(ctx, iam.NewFromConfig(c.cfg), acct, principal)
+}
+
+func boundaryCreatable(ctx context.Context, api accountSetupIAM, account, principalARN string) (*bool, string) {
+	source := principalSourceARN(account, principalARN)
+	if source == "" {
+		return nil, fmt.Sprintf("the caller %s is neither an IAM role nor an IAM user", principalARN)
+	}
+	out, err := api.SimulatePrincipalPolicy(ctx, &iam.SimulatePrincipalPolicyInput{
+		PolicySourceArn: aws.String(source),
+		ActionNames:     []string{"iam:CreatePolicy"},
+		ResourceArns:    []string{spawnInstanceBoundaryARN(account)},
+	})
+	if err != nil {
+		return nil, fmt.Sprintf("iam:SimulatePrincipalPolicy for %s: %v", source, err)
+	}
+	if len(out.EvaluationResults) == 0 {
+		return nil, "iam:SimulatePrincipalPolicy returned no result"
+	}
+	allowed := out.EvaluationResults[0].EvalDecision == "allowed"
+	return &allowed, ""
+}
+
+// principalSourceARN is the IAM ARN a simulation of the STS caller
+// principalARN runs against: its role (without the role's path, which the
+// session ARN does not carry, so a role with one cannot be simulated), or
+// its user. "" for anything else.
+func principalSourceARN(account, principalARN string) string {
+	switch kind, name := callerPrincipal(principalARN); kind {
+	case "role":
+		return "arn:aws:iam::" + account + ":role/" + name
+	case "user":
+		_, res, _ := strings.Cut(principalARN, ":user/")
+		return "arn:aws:iam::" + account + ":user/" + res
+	}
+	return ""
 }
 
 // LifecyclePolicyStatus is the user lifecycle policy as the account has it,
 // and whether it reaches the caller.
 type LifecyclePolicyStatus struct {
-	ARN    string
-	Exists bool
+	// Account is the caller's account.
+	Account string
+	ARN     string
+	Exists  bool
 	// Principal is the caller's IAM role or user, as attachment is judged.
 	Principal string
 	// Attached says whether the policy is attached to the caller's role, or
@@ -110,7 +168,7 @@ func userLifecyclePolicyARN(account string) string {
 }
 
 func lifecyclePolicyStatus(ctx context.Context, api accountSetupIAM, account, principalARN string) (LifecyclePolicyStatus, error) {
-	s := LifecyclePolicyStatus{ARN: userLifecyclePolicyARN(account)}
+	s := LifecyclePolicyStatus{Account: account, ARN: userLifecyclePolicyARN(account)}
 	_, err := api.GetPolicy(ctx, &iam.GetPolicyInput{PolicyArn: aws.String(s.ARN)})
 	switch {
 	case isNoSuchEntity(err):

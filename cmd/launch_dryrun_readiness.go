@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/spore-host/spawn/pkg/aws"
 	"github.com/spore-host/spawn/pkg/awsfault"
@@ -24,6 +25,9 @@ import (
 type launchReadiness struct {
 	Ready  bool             `json:"ready_to_launch"`
 	Checks []readinessCheck `json:"checks"`
+	// Overridden is the verdict when an override let a blocker through:
+	// "Not ready (overridden): …". Empty otherwise.
+	Overridden string `json:"overridden,omitempty"`
 	// NotProven is what a dry run cannot check without launching.
 	NotProven []string `json:"not_proven"`
 }
@@ -51,8 +55,12 @@ var (
 	dryRunBoundaryFor = func(ctx context.Context, c *aws.Client) (aws.BoundaryStatus, error) {
 		return c.PermissionsBoundaryStatus(ctx)
 	}
-	dryRunBPAFor = func(ctx context.Context, c *aws.Client, cfg aws.LaunchConfig) (aws.BPACheck, error) {
+	dryRunCreatableFor = func(ctx context.Context, c *aws.Client) (*bool, string) { return c.BoundaryCreatable(ctx) }
+	dryRunBPAFor       = func(ctx context.Context, c *aws.Client, cfg aws.LaunchConfig) (aws.BPACheck, error) {
 		return c.CheckLaunchBlockPublicAccess(ctx, cfg, noPublicIPInternetNeeds())
+	}
+	dryRunPrivateFor = func(ctx context.Context, c *aws.Client, cfg *aws.LaunchConfig) (aws.PrivateCheck, error) {
+		return preflightNoPublicIPFor(ctx, c, cfg, noPublicIPInternetNeeds(), io.Discard)
 	}
 )
 
@@ -62,34 +70,81 @@ func notReady(reason, check string, err error) error {
 	return fmt.Errorf("Not ready: %s (%s)\n\n%w", reason, check, err)
 }
 
+// accountUnresolved is why the account could not be resolved, by the
+// error's class (awsfault), for the dry run's verdict.
+func accountUnresolved(err error) string {
+	switch awsfault.Classify(err) {
+	case awsfault.Credentials:
+		return "these AWS credentials do not work"
+	case awsfault.Permissions:
+		return "these credentials may not resolve their account"
+	case awsfault.Network, awsfault.Endpoint:
+		return "spawn could not reach AWS"
+	}
+	return "spawn could not resolve the account"
+}
+
+// launchTouchesIAM reports whether the launch would create or update an
+// instance role, which needs the permissions boundary, and why not when it
+// would not: --instance-profile names an existing profile, and a nested
+// spore writes no IAM (ensureIAMProfile).
+func launchTouchesIAM(ctx context.Context, c *aws.Client, cfg *aws.LaunchConfig) (bool, string) {
+	switch {
+	case cfg.IamInstanceProfile != "" || instanceProfile != "":
+		return false, "not needed: --instance-profile names an existing profile, so the launch creates and updates no role"
+	}
+	if arn, err := nestedCallerARN(ctx, c); err == nil {
+		if role, _ := aws.NestedSpawnRoleFromCallerARN(arn); role != "" {
+			return false, "not needed: this is a nested spore, which makes no IAM changes"
+		}
+	}
+	return true, ""
+}
+
 // checkAccountReadiness makes the checks ensureAMIAndPreflight does not:
 // credentials, region and the permissions boundary.
 func checkAccountReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchConfig) (*launchReadiness, error) {
 	r := &launchReadiness{NotProven: dryRunNotProven}
 	acct, err := dryRunAccountFor(ctx, c)
 	if err != nil {
-		return r, notReady("these AWS credentials do not work", "AWS credentials", err)
+		return r, notReady(accountUnresolved(err), "AWS credentials", err)
 	}
 	r.Checks = append(r.Checks, readinessCheck{Name: "AWS credentials", Status: "pass", Detail: "account " + acct})
 	if cfg.Region == "" {
 		return r, notReady("no region is set", "region", errors.New("pass --region, or set AWS_REGION or a profile region"))
 	}
 	r.Checks = append(r.Checks, readinessCheck{Name: "region", Status: "pass", Detail: cfg.Region})
+	if touches, why := launchTouchesIAM(ctx, c, cfg); !touches {
+		r.Checks = append(r.Checks, readinessCheck{Name: "permissions boundary", Status: "pass", Detail: why})
+		return r, nil
+	}
 	s, err := dryRunBoundaryFor(ctx, c)
 	switch {
 	case err != nil:
 		r.Checks = append(r.Checks, readinessCheck{Name: "permissions boundary", Status: "warn",
-			Detail: fmt.Sprintf("could not read it (%v); a launch that creates or updates an instance role needs it", err)})
+			Detail: fmt.Sprintf("could not read it (%v); the launch's instance role setup needs it", err)})
 	case !s.Exists:
-		return r, notReady("the spawn permissions boundary is missing", "permissions boundary", fmt.Errorf(
-			"%s does not exist, so the launch's instance role setup is refused unless these credentials may create IAM policies "+
-				"(an administrator's first launch creates it). An administrator runs `spawn setup-account` once per account; "+
-				"`spawn doctor` checks the rest of the account's setup", s.ARN))
-	case !s.Current():
+		creatable, why := dryRunCreatableFor(ctx, c)
+		switch {
+		case creatable != nil && !*creatable:
+			return r, notReady("the spawn permissions boundary is missing", "permissions boundary", fmt.Errorf(
+				"%s does not exist and these credentials may not create it, so the launch's instance role setup is refused. "+
+					"An administrator runs `spawn setup-account` once per account; `spawn doctor` checks the rest of the account's setup", s.ARN))
+		case creatable != nil:
+			r.Checks = append(r.Checks, readinessCheck{Name: "permissions boundary", Status: "warn",
+				Detail: s.ARN + " does not exist; these credentials may create IAM policies, so this launch creates it"})
+		default:
+			r.Checks = append(r.Checks, readinessCheck{Name: "permissions boundary", Status: "warn",
+				Detail: fmt.Sprintf("%s does not exist, and spawn could not tell whether these credentials may create it (%s); "+
+					"if they may not, the launch's instance role setup is refused (an administrator runs `spawn setup-account`)", s.ARN, why)})
+		}
+	case s.Matches == nil:
+		r.Checks = append(r.Checks, readinessCheck{Name: "permissions boundary", Status: "pass", Detail: "present; " + s.Unread})
+	case !*s.Matches:
 		r.Checks = append(r.Checks, readinessCheck{Name: "permissions boundary", Status: "warn",
-			Detail: fmt.Sprintf("%s is schema v%d, older than this spawn's v%d; an administrator runs `spawn setup-account` to update it", s.ARN, s.Schema, s.Want)})
+			Detail: s.ARN + "'s document differs from this spawn's; if an older spawn wrote it, an administrator runs `spawn setup-account`"})
 	default:
-		r.Checks = append(r.Checks, readinessCheck{Name: "permissions boundary", Status: "pass", Detail: fmt.Sprintf("schema v%d, current", s.Schema)})
+		r.Checks = append(r.Checks, readinessCheck{Name: "permissions boundary", Status: "pass", Detail: "current"})
 	}
 	return r, nil
 }
@@ -109,23 +164,50 @@ func preflightNotReady(err error) error {
 	return err
 }
 
+// overridden records a check an override let through: it is not ready, and
+// the verdict says so (#1699 review). The first one is the verdict's.
+func (r *launchReadiness) overridden(name, reason, detail string) {
+	r.Checks = append(r.Checks, readinessCheck{Name: name, Status: "warn", Detail: detail})
+	if r.Overridden == "" {
+		r.Overridden = fmt.Sprintf("Not ready (overridden): %s (%s)", reason, name)
+	}
+}
+
 // finishReadiness adds what ensureAMIAndPreflight checked: VPC Block Public
 // Access for a public-IP launch (from the client's cache) and the subnet for
-// a --no-public-ip one.
+// a --no-public-ip one. What an override (--allow-block-public-access,
+// --allow-missing-endpoints) let through is a warning, and the verdict is
+// "Not ready (overridden)", never "Ready to launch".
 func finishReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchConfig, r *launchReadiness) {
 	if cfg.NoPublicIP {
-		r.Checks = append(r.Checks, readinessCheck{Name: "subnet & endpoints", Status: "pass",
-			Detail: "subnet " + cfg.SubnetID + " reaches what a private instance needs, VPC Block Public Access counted"})
+		check, err := dryRunPrivateFor(ctx, c, cfg)
+		switch {
+		case err != nil:
+			r.Checks = append(r.Checks, readinessCheck{Name: "subnet & endpoints", Status: "warn", Detail: "could not check it: " + err.Error()})
+		case len(check.BPAOverridden) > 0:
+			r.overridden("subnet & endpoints", "VPC Block Public Access blocks the subnet's way out; the instance will likely retire at boot",
+				strings.Join(check.BPAOverridden, "; ")+" (--allow-block-public-access)")
+		case !check.OK():
+			r.overridden("subnet & endpoints", "the subnet cannot reach what a private instance needs; the instance will likely retire at boot",
+				"subnet "+cfg.SubnetID+" cannot reach: "+strings.Join(check.Missing, "; ")+" (--allow-missing-endpoints)")
+		default:
+			r.Checks = append(r.Checks, readinessCheck{Name: "subnet & endpoints", Status: "pass",
+				Detail: "subnet " + cfg.SubnetID + " reaches what a private instance needs, VPC Block Public Access counted"})
+		}
 	} else if check, err := dryRunBPAFor(ctx, c, *cfg); err != nil {
 		r.Checks = append(r.Checks, readinessCheck{Name: "VPC Block Public Access", Status: "warn", Detail: "could not read it: " + err.Error()})
 	} else {
-		status := "pass"
-		if check.Unknown != "" {
-			status = "warn"
+		switch {
+		case check.Blocked:
+			r.overridden("VPC Block Public Access", "VPC Block Public Access blocks this launch; it will likely retire at boot",
+				check.Summary()+" (--allow-block-public-access)")
+		case check.Unknown != "":
+			r.Checks = append(r.Checks, readinessCheck{Name: "VPC Block Public Access", Status: "warn", Detail: check.Summary()})
+		default:
+			r.Checks = append(r.Checks, readinessCheck{Name: "VPC Block Public Access", Status: "pass", Detail: check.Summary()})
 		}
-		r.Checks = append(r.Checks, readinessCheck{Name: "VPC Block Public Access", Status: status, Detail: check.Summary()})
 	}
-	r.Ready = true
+	r.Ready = r.Overridden == ""
 }
 
 // renderReadiness writes the readiness section and the verdict, last.
@@ -147,5 +229,9 @@ func renderReadiness(out io.Writer, r *launchReadiness) {
 		fmt.Fprintf(out, "  - %s\n", n)
 	}
 	fmt.Fprintln(out)
+	if r.Overridden != "" {
+		fmt.Fprintln(out, r.Overridden)
+		return
+	}
 	fmt.Fprintln(out, doctor.VerdictReady)
 }

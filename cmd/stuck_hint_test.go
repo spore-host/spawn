@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	smithy "github.com/aws/smithy-go"
 
 	spawnconfig "github.com/spore-host/spawn/pkg/config"
+	"github.com/spore-host/spawn/pkg/progress"
 	"github.com/spore-host/spawn/pkg/stuckhint"
 )
 
@@ -84,16 +86,19 @@ func TestListAgainstABlackholedEndpointPrintsTheStuckHint(t *testing.T) {
 // pointer to spawn doctor; any other error, or one that already names
 // doctor, does not.
 func TestCommandErrorsPointAtDoctor(t *testing.T) {
-	denied := fmt.Errorf("list instances: %w", &smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "no"})
+	op := func(err error) error {
+		return &smithy.OperationError{ServiceID: "EC2", OperationName: "DescribeInstances", Err: err}
+	}
+	denied := fmt.Errorf("list instances: %w", op(&smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "no"}))
 	cases := []struct {
 		err  error
 		want bool
 	}{
 		{denied, true},
-		{fmt.Errorf("x: %w", &smithy.GenericAPIError{Code: "ExpiredToken", Message: "expired"}), true},
-		{errors.New("get credentials: failed to refresh cached credentials, no EC2 IMDS role found"), true},
+		{fmt.Errorf("x: %w", op(&smithy.GenericAPIError{Code: "ExpiredToken", Message: "expired"})), true},
+		{op(errors.New("get credentials: failed to refresh cached credentials, no EC2 IMDS role found")), true},
 		{errors.New("--ttl must be positive"), false},
-		{fmt.Errorf("x: %w (run spawn doctor)", &smithy.GenericAPIError{Code: "AccessDenied"}), false},
+		{fmt.Errorf("x: %w (run spawn doctor)", op(&smithy.GenericAPIError{Code: "AccessDenied"})), false},
 	}
 	for _, c := range cases {
 		var out bytes.Buffer
@@ -115,5 +120,21 @@ func TestExecuteInstallsTheStuckHint(t *testing.T) {
 	}
 	if !strings.Contains(body, "stuckhint.New(os.Stderr, stuckhint.DefaultAfter)") || stuckhint.DefaultAfter != 15*time.Second {
 		t.Error("the stuck hint is not 15 s on stderr")
+	}
+}
+
+// #1699 review, finding 11: an error a progress line already printed in full
+// prints nothing more, but still ends with the pointer when it is an AWS
+// credential, permission, network or endpoint failure.
+func TestAPrintedErrorStillPointsAtDoctor(t *testing.T) {
+	err := &smithy.OperationError{ServiceID: "IAM", OperationName: "GetRole", Err: &smithy.GenericAPIError{Code: "AccessDenied", Message: "no"}}
+	prog := progress.NewProgress()
+	prog.SetErrorOutput(io.Discard)
+	prog.Start("Setting up IAM role")
+	prog.Error("Setting up IAM role", err)
+	var out bytes.Buffer
+	printCommandError(&out, err)
+	if got := out.String(); strings.Contains(got, "GetRole") || !strings.Contains(got, "run 'spawn doctor'") {
+		t.Errorf("printed %q, want only the pointer", got)
 	}
 }

@@ -259,27 +259,44 @@ func (p *awsProber) VPCAndSubnet(ctx context.Context) (string, error) {
 }
 
 // PermissionsBoundary checks the account's spawn-instance boundary, which
-// `spawn setup-account` provisions (#1699).
+// `spawn setup-account` provisions (#1699), and, when it is missing, whether
+// these credentials may create it, as a default launch would.
 func (p *awsProber) PermissionsBoundary(ctx context.Context) (string, error) {
 	s, err := p.client.PermissionsBoundaryStatus(ctx)
-	return boundaryVerdict(s, err)
+	var creatable *bool
+	why := ""
+	if err == nil && !s.Exists {
+		creatable, why = p.client.BoundaryCreatable(ctx)
+	}
+	return boundaryVerdict(s, err, creatable, why)
 }
 
-// boundaryVerdict is the PermissionsBoundary probe's result. Pure.
-func boundaryVerdict(s aws.BoundaryStatus, err error) (string, error) {
+// boundaryVerdict is the PermissionsBoundary probe's result. A missing
+// boundary blocks a default launch only when these credentials are known not
+// to be able to create it: a launch that may creates it itself. Pure.
+func boundaryVerdict(s aws.BoundaryStatus, err error, creatable *bool, why string) (string, error) {
 	switch {
 	case err != nil:
 		return "", fmt.Errorf("could not read it (%v). Every role spawn creates is capped with it, and without it a launch that "+
-			"creates or updates an instance role is refused", err)
+			"creates or updates an instance role is refused unless the caller may create it", err)
+	case !s.Exists && creatable != nil && !*creatable:
+		return "", fmt.Errorf("%w: %s does not exist and these credentials may not create it, so a launch that creates or updates "+
+			"an instance role (every launch without --instance-profile) is refused. An administrator runs `spawn setup-account` "+
+			"once per account", ErrBoundaryMissing, s.ARN)
+	case !s.Exists && creatable != nil:
+		return "", fmt.Errorf("%w: %s does not exist. These credentials may create IAM policies, so this identity's first launch "+
+			"creates it; `spawn setup-account` provisions it for everyone else", ErrSetupMissing, s.ARN)
 	case !s.Exists:
-		return "", fmt.Errorf("%w: %s does not exist, so a launch that creates or updates an instance role is refused unless these "+
-			"credentials may create IAM policies (an administrator's first launch creates it). An administrator runs "+
-			"`spawn setup-account` once per account", ErrBoundaryMissing, s.ARN)
-	case !s.Current():
-		return fmt.Sprintf("schema v%d", s.Schema), fmt.Errorf("%w: %s is schema v%d, older than this spawn's v%d, so roles are capped "+
-			"by the old boundary. An administrator runs `spawn setup-account` to update it", ErrSetupMissing, s.ARN, s.Schema, s.Want)
+		return "", fmt.Errorf("%w: %s does not exist, and spawn could not tell whether these credentials may create it (%s). If they "+
+			"may not, a launch that creates or updates an instance role is refused: an administrator runs `spawn setup-account` "+
+			"once per account", ErrSetupMissing, s.ARN, why)
+	case s.Matches == nil:
+		return fmt.Sprintf("%s exists; %s", s.ARN, s.Unread), nil
+	case !*s.Matches:
+		return "differs from this spawn's", fmt.Errorf("%w: %s's document differs from this spawn's. If an older spawn wrote it, "+
+			"an administrator runs `spawn setup-account` to update it", ErrSetupMissing, s.ARN)
 	}
-	return fmt.Sprintf("%s (schema v%d, current)", s.ARN, s.Schema), nil
+	return s.ARN + " (current)", nil
 }
 
 // UserLifecyclePolicy checks the account's user lifecycle policy, which
@@ -297,6 +314,9 @@ func lifecyclePolicyVerdict(s aws.LifecyclePolicyStatus, err error) (string, err
 	switch {
 	case err != nil:
 		return "", fmt.Errorf("could not read it (%v). Launches do not depend on it; it lets them mark the account's lifecycle lease", err)
+	case s.Account == footprintspawn.InfraAccountID:
+		// setup-account does not create it there, on purpose (spawn#1672).
+		return "not used in spore.host's infra account", nil
 	case !s.Exists:
 		return "", fmt.Errorf("%w: %s does not exist. Launches still work, but none can mark the account's lifecycle lease, so the "+
 			"idle teardown never judges the account. An administrator runs `spawn setup-account`, which creates it", ErrSetupMissing, s.ARN)

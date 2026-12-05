@@ -75,7 +75,7 @@ type Check struct {
 	SetupAccount bool `json:"setup_account,omitempty"`
 	// Blocker is what the verdict says about this check when it keeps the
 	// report from being ready (a Fail, or BlocksDefaultLaunch): a phrase,
-	// not the fix. Empty: the fix's first clause.
+	// not the fix. Every check that can block sets one.
 	Blocker string `json:"-"`
 }
 
@@ -97,9 +97,8 @@ func (r *Report) Blockers() []Blocker {
 		}
 		reason := c.Blocker
 		if reason == "" {
-			reason = firstClause(c.Fix)
-		}
-		if reason == "" {
+			// Every check that can block names its blocker
+			// (TestEveryBlockingCheckNamesItsBlocker); this is the backstop.
 			reason = c.Name + " failed"
 		}
 		out = append(out, Blocker{Check: c.Name, Reason: reason, SetupAccount: c.SetupAccount})
@@ -129,23 +128,6 @@ func (r *Report) Verdict() string {
 		return VerdictSetupMissing
 	}
 	return fmt.Sprintf("Not ready: %s (%s)", b[0].Reason, b[0].Check)
-}
-
-// firstClause is s up to its first ": " or sentence end, for a verdict.
-func firstClause(s string) string {
-	s = strings.TrimSpace(oneLineText(s))
-	cut := len(s)
-	for _, sep := range []string{": ", ". ", "; "} {
-		if i := strings.Index(s, sep); i >= 0 && i < cut {
-			cut = i
-		}
-	}
-	return strings.TrimSuffix(s[:cut], ".")
-}
-
-// oneLineText folds s onto one line.
-func oneLineText(s string) string {
-	return strings.Join(strings.Fields(s), " ")
 }
 
 // Report is the full set of checks plus a derived summary.
@@ -321,6 +303,7 @@ func Run(ctx context.Context, p Prober) *Report {
 	acct, credErr := p.Credentials(ctx)
 	if credErr != nil {
 		add("AWS credentials", Fail, "", "run `aws login` (or configure a profile/keys): "+errText(credErr))
+		r.Checks[len(r.Checks)-1].Blocker = "these AWS credentials do not work"
 		// Everything AWS-dependent is skipped. TestSkippedListNamesEveryAWSCheck
 		// derives the expected set from a passing run, so a new check that is
 		// missing here fails the test (Nitro fleet was, #1161).
@@ -339,6 +322,7 @@ func Run(ctx context.Context, p Prober) *Report {
 	// Account (+ optional expected-account match).
 	if want := p.ExpectedAccount(); want != "" && want != acct {
 		add("account", Fail, acct, fmt.Sprintf("resolved account %s does not match the expected account %s (SPORE_ACCOUNT/--account) — you may be pointed at the wrong account", acct, want))
+		r.Checks[len(r.Checks)-1].Blocker = fmt.Sprintf("these credentials are for account %s, not the expected %s", acct, want)
 	} else {
 		detail := acct
 		if want != "" {
@@ -351,21 +335,26 @@ func Run(ctx context.Context, p Prober) *Report {
 	region, regErr := p.Region(ctx)
 	if regErr != nil {
 		add("region", Fail, "", "set a region (--region, AWS_REGION, or profile default): "+errText(regErr))
+		r.Checks[len(r.Checks)-1].Blocker = "no region is set"
 	} else {
 		add("region", Pass, region, "")
 	}
 
 	// Permission probes.
-	checkErr := func(name string, err error, fix string) {
+	checkErr := func(name string, err error, fix, blocker string) {
 		if err != nil {
 			add(name, Fail, "", fix+": "+errText(err))
+			r.Checks[len(r.Checks)-1].Blocker = blocker
 		} else {
 			add(name, Pass, "", "")
 		}
 	}
-	checkErr("EC2 describe permission", p.EC2Describe(ctx), "grant ec2:Describe* (see the IAM baseline)")
-	checkErr("EC2 launch permission", p.EC2LaunchPermission(ctx), "grant ec2:RunInstances (see the IAM baseline)")
-	checkErr("IAM instance-profile permission", p.IAMInstanceProfileAccess(ctx), "grant iam:* on spored* + iam:PassRole (see the IAM baseline)")
+	checkErr("EC2 describe permission", p.EC2Describe(ctx), "grant ec2:Describe* (see the IAM baseline)",
+		"these credentials may not describe EC2")
+	checkErr("EC2 launch permission", p.EC2LaunchPermission(ctx), "grant ec2:RunInstances (see the IAM baseline)",
+		"these credentials may not launch EC2 instances")
+	checkErr("IAM instance-profile permission", p.IAMInstanceProfileAccess(ctx), "grant iam:* on spored* + iam:PassRole (see the IAM baseline)",
+		"these credentials may not manage spawn's instance profiles")
 
 	if detail, err := p.SporedRolePresent(ctx); err != nil {
 		add("spored role", Warn, "", "spored instance profile not found yet; spawn will create it on first launch if IAM permits: "+errText(err))
@@ -402,6 +391,7 @@ func Run(ctx context.Context, p Prober) *Report {
 		add("VPC & subnet", Warn, "", errText(err)+"; pass --subnet-id on every launch (placement.subnet_id in a TaskSpec), or create a default VPC (aws ec2 create-default-vpc)")
 	} else if err != nil {
 		add("VPC & subnet", Fail, "", "no usable VPC/subnet in this region; create a default VPC, or a subnet to pass with --subnet-id: "+errText(err))
+		r.Checks[len(r.Checks)-1].Blocker = "the region has no usable VPC or subnet"
 	} else {
 		add("VPC & subnet", Pass, detail, "")
 	}
@@ -439,6 +429,7 @@ func Run(ctx context.Context, p Prober) *Report {
 	// first detached sweep creates it; a Fail only where it must not exist.
 	if detail, err := p.SweepCrossAccountRole(ctx); errors.Is(err, ErrMustRemove) {
 		add("sweep cross-account role", Fail, "", errText(err))
+		r.Checks[len(r.Checks)-1].Blocker = "a sweep cross-account role exists that must be removed"
 	} else if err != nil {
 		add("sweep cross-account role", Warn, "", errText(err))
 	} else {

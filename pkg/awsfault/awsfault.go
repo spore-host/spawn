@@ -55,9 +55,18 @@ var credentialText = []string{
 // endpointText is what the SDK says when it cannot find an endpoint to call.
 var endpointText = []string{"failed to resolve service endpoint", "endpoint rule error", "resolve endpoint"}
 
-// Classify is err's class, or None.
+// Classify is err's class, or None. Only an error from an AWS SDK call is
+// classed: one wrapping a smithy OperationError (every SDK operation's) or a
+// RequestSendError. A bare context deadline, or a network error from a
+// connection that is not AWS's (a webhook, a DNS updater), is None: doctor
+// cannot explain it.
 func Classify(err error) Class {
 	if err == nil {
+		return None
+	}
+	var op *smithy.OperationError
+	var sent *smithyhttp.RequestSendError
+	if !errors.As(err, &op) && !errors.As(err, &sent) {
 		return None
 	}
 	var api smithy.APIError
