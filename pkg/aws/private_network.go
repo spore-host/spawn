@@ -272,6 +272,12 @@ type PrivateCheck struct {
 	// ViaEgressProxy are the needs Met counts as reached through the spawn
 	// egress proxy (#1515): a launch with any must have one before it starts.
 	ViaEgressProxy []string
+	// BPARead is whether [Client.PreflightNoPublicIP] read the region's VPC
+	// Block Public Access settings; BPAWarnings are what it warned about
+	// them: a failed read, what it cannot tell, and what BPA may block of a
+	// way out the check counted on (#1699). The check never counts them.
+	BPARead     bool
+	BPAWarnings []string
 }
 
 // proxyWouldServe reports whether a missing need names the egress proxy as
@@ -973,7 +979,7 @@ func (c *Client) PreflightNoPublicIP(ctx context.Context, cfg *LaunchConfig, int
 	// is warned about, or added to the refusal's message. Only the egress
 	// proxy's subnets are narrowed to those an exclusion opens, which only
 	// helps.
-	bpa, blocks := c.reportBlockPublicAccess(ctx, *cfg, &n, out)
+	bpa, blocks, bpaRead, bpaWarnings := c.reportBlockPublicAccess(ctx, *cfg, &n, out)
 	// The AWS CLI download is a need only where nothing else reaches the
 	// internet, and only for an image that may have no aws CLI: an image read
 	// is spent only then (#1515 phase 7).
@@ -987,6 +993,8 @@ func (c *Client) PreflightNoPublicIP(ctx context.Context, cfg *LaunchConfig, int
 		}
 	}
 	check := CheckPrivateNetwork(n, *cfg, internet)
+	check.BPARead, check.BPAWarnings = bpaRead, bpaWarnings
+	check.BPAWarnings = append(check.BPAWarnings, blocks.reliedOn(check)...)
 	for _, w := range check.Warnings {
 		c.reportPreflightOnce(out, "⚠️  --no-public-ip: %s\n", w)
 	}

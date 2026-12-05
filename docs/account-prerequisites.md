@@ -31,9 +31,10 @@ lease. Launches work without it, but the account is never idle-torn-down.
 credentials, region, the permissions boundary (unless `--instance-profile`
 means no role is touched), VPC Block Public Access, and the subnet and
 endpoints. When an override lets a blocker through, it reports `Not ready
-(overridden): …`. It says `Not ready: …` when the launch would be
-refused or retire at boot. It also lists what a dry run can't prove: capacity,
-the launch's own IAM writes, and SCPs and network ACLs.
+(overridden): …`. It says `Not ready: …` when the launch would be refused.
+For VPC Block Public Access that's only the untouched default VPC; anywhere
+else, what BPA may block is a warning. It also lists what a dry run can't
+prove: capacity, the launch's own IAM writes, and SCPs and network ACLs.
 
 When an AWS call is still waiting after 15 seconds, spawn prints `still waiting
 on <service> <operation> in <region>… if this hangs, run 'spawn doctor'`.

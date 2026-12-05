@@ -57,7 +57,7 @@ var (
 	}
 	dryRunCreatableFor = func(ctx context.Context, c *aws.Client) (*bool, string) { return c.BoundaryCreatable(ctx) }
 	dryRunBPAFor       = func(ctx context.Context, c *aws.Client, cfg aws.LaunchConfig) (aws.BPACheck, error) {
-		return c.CheckLaunchBlockPublicAccess(ctx, cfg, noPublicIPInternetNeeds())
+		return c.CheckLaunchBlockPublicAccess(ctx, cfg)
 	}
 	dryRunPrivateFor = func(ctx context.Context, c *aws.Client, cfg *aws.LaunchConfig) (aws.PrivateCheck, error) {
 		return preflightNoPublicIPFor(ctx, c, cfg, noPublicIPInternetNeeds(), io.Discard)
@@ -196,7 +196,10 @@ func (r *launchReadiness) overridden(name, reason, detail string) {
 // Access for a public-IP launch (from the client's cache) and the subnet for
 // a --no-public-ip one. What an override (--allow-block-public-access,
 // --allow-missing-endpoints) let through is a warning, and the verdict is
-// "Not ready (overridden)", never "Ready to launch".
+// "Not ready (overridden)", never "Ready to launch". For BPA that is only
+// the case a launch is refused in, the untouched default VPC (#1691 fourth
+// review); what BPA may block anywhere else, and on a --no-public-ip
+// launch, is a warning that leaves the dry run ready.
 func finishReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchConfig, r *launchReadiness) {
 	if cfg.NoPublicIP {
 		check, err := dryRunPrivateFor(ctx, c, cfg)
@@ -212,9 +215,6 @@ func finishReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchConfig, 
 		switch {
 		case err != nil:
 			r.Checks = append(r.Checks, readinessCheck{Name: "subnet & endpoints", Status: "warn", Detail: "could not check it: " + err.Error()})
-		case len(check.BPAOverridden) > 0:
-			r.overridden("subnet & endpoints", "VPC Block Public Access blocks the subnet's way out; the instance will likely retire at boot",
-				strings.Join(check.BPAOverridden, "; ")+" (--allow-block-public-access)")
 		case !check.OK():
 			r.overridden("subnet & endpoints", "the subnet cannot reach what a private instance needs; the instance will likely retire at boot",
 				"subnet "+cfg.SubnetID+" cannot reach: "+strings.Join(check.Missing, "; ")+" (--allow-missing-endpoints)")

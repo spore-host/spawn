@@ -30,7 +30,7 @@ func dryRunOn(t *testing.T, boundary aws.BoundaryStatus, boundaryErr, bpaErr err
 	}
 	prevB, prevP, prevC := dryRunBoundaryFor, preflightBlockPublicAccessFor, dryRunBPAFor
 	dryRunBoundaryFor = func(context.Context, *aws.Client) (aws.BoundaryStatus, error) { return boundary, boundaryErr }
-	preflightBlockPublicAccessFor = func(context.Context, *aws.Client, *aws.LaunchConfig, []string, io.Writer) (aws.BPACheck, error) {
+	preflightBlockPublicAccessFor = func(context.Context, *aws.Client, *aws.LaunchConfig, io.Writer) (aws.BPACheck, error) {
 		return aws.BPACheck{}, bpaErr
 	}
 	dryRunBPAFor = func(context.Context, *aws.Client, aws.LaunchConfig) (aws.BPACheck, error) {
@@ -178,18 +178,51 @@ func TestDryRunOverrideIsNotReady(t *testing.T) {
 		t.Errorf("rendered:\n%s", out.String())
 	}
 
+	// --no-public-ip: only --allow-missing-endpoints lets a blocker through;
+	// BPA is a warning there (#1691 fourth review), never a blocker.
 	prevP := dryRunPrivateFor
 	t.Cleanup(func() { dryRunPrivateFor = prevP })
-	for name, check := range map[string]aws.PrivateCheck{
-		"--allow-block-public-access": {BPAOverridden: []string{"VPC Block Public Access (block-bidirectional) blocks NAT gateway traffic"}},
-		"--allow-missing-endpoints":   {Missing: []string{"s3: no gateway or interface endpoint"}},
-	} {
-		dryRunPrivateFor = func(context.Context, *aws.Client, *aws.LaunchConfig) (aws.PrivateCheck, error) { return check, nil }
-		r := &launchReadiness{}
-		finishReadiness(context.Background(), nil, &aws.LaunchConfig{Region: "us-east-1", NoPublicIP: true, SubnetID: "subnet-1"}, r)
-		if r.Ready || !strings.HasPrefix(r.Overridden, "Not ready (overridden): ") || !strings.Contains(r.Overridden, "(subnet & endpoints)") {
-			t.Errorf("%s: %+v", name, r)
-		}
+	dryRunPrivateFor = func(context.Context, *aws.Client, *aws.LaunchConfig) (aws.PrivateCheck, error) {
+		return aws.PrivateCheck{Missing: []string{"s3: no gateway or interface endpoint"}}, nil
+	}
+	r = &launchReadiness{}
+	finishReadiness(context.Background(), nil, &aws.LaunchConfig{Region: "us-east-1", NoPublicIP: true, SubnetID: "subnet-1"}, r)
+	if r.Ready || !strings.HasPrefix(r.Overridden, "Not ready (overridden): ") || !strings.Contains(r.Overridden, "(subnet & endpoints)") {
+		t.Errorf("--allow-missing-endpoints: %+v", r)
+	}
+}
+
+// #1691 fourth review, applied to the dry run: BPA makes it "Not ready" only
+// in the case a launch is refused (Blocked, the untouched default VPC).
+// Where BPA may block anywhere else (Likely), and when a --no-public-ip
+// launch counts on a NAT route BPA may block, the dry run warns and stays
+// ready.
+func TestDryRunBPANotReadyOnlyWhereALaunchIsRefused(t *testing.T) {
+	prev, prevP := dryRunBPAFor, dryRunPrivateFor
+	t.Cleanup(func() { dryRunBPAFor, dryRunPrivateFor = prev, prevP })
+	bpa := aws.BlockPublicAccess{Region: "us-east-1", Mode: aws.BPAModeBlockIngress}
+	dryRunBPAFor = func(context.Context, *aws.Client, aws.LaunchConfig) (aws.BPACheck, error) {
+		return aws.BPACheck{BPA: bpa, Target: aws.BPATarget{VPCID: "vpc-1", Subnets: []string{"subnet-1"}, Pinned: true},
+			Likely: true, Unknown: "subnet subnet-1 is not a default subnet of the default VPC"}, nil
+	}
+	r := &launchReadiness{}
+	finishReadiness(context.Background(), nil, &aws.LaunchConfig{Region: "us-east-1", SubnetID: "subnet-1"}, r)
+	var out bytes.Buffer
+	renderReadiness(&out, r)
+	if !r.Ready || !strings.Contains(out.String(), "⚠ VPC Block Public Access:") || !strings.Contains(out.String(), "cannot be sure") ||
+		!strings.HasSuffix(strings.TrimSpace(out.String()), "Ready to launch") {
+		t.Errorf("not the untouched default VPC: ready %v\n%s", r.Ready, out.String())
+	}
+	dryRunPrivateFor = func(context.Context, *aws.Client, *aws.LaunchConfig) (aws.PrivateCheck, error) {
+		return aws.PrivateCheck{BPARead: true, BPAWarnings: []string{"VPC Block Public Access (block-bidirectional) blocks NAT gateway traffic"}}, nil
+	}
+	r = &launchReadiness{}
+	finishReadiness(context.Background(), nil, &aws.LaunchConfig{Region: "us-east-1", NoPublicIP: true, SubnetID: "subnet-1"}, r)
+	out.Reset()
+	renderReadiness(&out, r)
+	if !r.Ready || !strings.Contains(out.String(), "⚠ VPC Block Public Access: VPC Block Public Access (block-bidirectional) blocks NAT gateway traffic") ||
+		strings.Contains(out.String(), "VPC Block Public Access counted") {
+		t.Errorf("--no-public-ip with a NAT route BPA may block: ready %v\n%s", r.Ready, out.String())
 	}
 }
 
