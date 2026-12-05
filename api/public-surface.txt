@@ -32,6 +32,7 @@ const EFASecondaryTypeEFAOnly
 const ElasticIPInstanceTagKey
 const ElasticIPPurpose
 const ElasticIPQuotaCode
+const ForeignPartitionIssue
 const HeartbeatTag
 const IAMBaselineURL
 const IMDSHopLimit
@@ -140,6 +141,7 @@ field BoundaryOutcome.Updated bool
 field BoundaryStatus.ARN string
 field BoundaryStatus.Exists bool
 field BoundaryStatus.Matches *bool
+field BoundaryStatus.Partition string
 field BoundaryStatus.Unread string
 field BuildSnapshotInput.Description string
 field BuildSnapshotInput.Encrypted bool
@@ -993,6 +995,7 @@ var ErrNoEgressProxy
 var ErrNoPublicIPNeedsSubnet
 var ErrNotSpawnManagedAMI
 var ErrPrivateNetworkIncomplete
+var ErrPrivateNetworkUnread
 var ErrS3NoSuchKey
 var ErrSSMUnreachable
 var ErrSweepRoleUnknown

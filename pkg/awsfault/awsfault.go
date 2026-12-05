@@ -104,9 +104,16 @@ func Classify(err error) Class {
 	}
 	var netErr net.Error
 	var send *smithyhttp.RequestSendError
+	var opErr *net.OpError
 	switch {
 	case errors.Is(err, context.Canceled) && !errors.As(err, &send):
 		return None // the user stopped it
+	case errors.Is(err, context.DeadlineExceeded) && !errors.As(err, &send) && !errors.As(err, &opErr):
+		// The caller's own deadline, which context.DeadlineExceeded's
+		// net.Error methods would otherwise class as the network's (#1699
+		// final review): only a request that never got through, or a real
+		// network operation, is.
+		return None
 	case errors.As(err, &netErr), errors.As(err, &send),
 		errors.Is(err, syscall.ECONNREFUSED), errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EHOSTUNREACH),
 		errors.Is(err, syscall.ENETUNREACH):

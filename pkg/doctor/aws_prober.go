@@ -276,6 +276,13 @@ func (p *awsProber) PermissionsBoundary(ctx context.Context) (string, error) {
 // boundary blocks a default launch only when these credentials are known not
 // to be able to create it: a launch that may creates it itself. Pure.
 func boundaryVerdict(s aws.BoundaryStatus, err error, creatable *bool, why string) (string, error) {
+	if err == nil && s.Partition != "" && s.Partition != "aws" {
+		// The ARN read is the launch's, which is in the aws partition only
+		// (#1701): whatever it says, a launch here is not supported yet.
+		return s.ARN, unverified("launches outside the aws partition are not supported yet ("+aws.ForeignPartitionIssue+")",
+			fmt.Errorf("these credentials are in the %s partition, and spawn builds its launches' IAM ARNs in the aws partition "+
+				"only, so launches here are not supported yet (%s)", s.Partition, aws.ForeignPartitionIssue))
+	}
 	switch {
 	case err != nil && (awsfault.Classify(err) == awsfault.Permissions || awsfault.Classify(err) == awsfault.Credentials):
 		// A launch reads it before it creates or updates a role, and is
@@ -284,8 +291,9 @@ func boundaryVerdict(s aws.BoundaryStatus, err error, creatable *bool, why strin
 			"--instance-profile) reads it first and is refused the same way: grant iam:GetPolicy on it (see the IAM baseline)",
 			ErrBoundaryUnreadable, err)
 	case err != nil:
-		return "", fmt.Errorf("could not read it (%v). Every role spawn creates is capped with it, and without it a launch that "+
-			"creates or updates an instance role is refused unless the caller may create it", err)
+		return "", unverified("the spawn permissions boundary could not be read", fmt.Errorf("could not read it (%v). Every role "+
+			"spawn creates is capped with it, and without it a launch that creates or updates an instance role is refused unless "+
+			"the caller may create it", err))
 	case !s.Exists && creatable != nil && !*creatable:
 		return "", fmt.Errorf("%w: %s does not exist and these credentials may not create it, so a launch that creates or updates "+
 			"an instance role (every launch without --instance-profile) is refused. An administrator runs `spawn setup-account` "+
@@ -294,9 +302,10 @@ func boundaryVerdict(s aws.BoundaryStatus, err error, creatable *bool, why strin
 		return "", fmt.Errorf("%w: %s does not exist. These credentials may create IAM policies, so this identity's first launch "+
 			"creates it; `spawn setup-account` provisions it for everyone else", ErrSetupMissing, s.ARN)
 	case !s.Exists:
-		return "", fmt.Errorf("%w: %s does not exist, and spawn could not tell whether these credentials may create it (%s). If they "+
-			"may not, a launch that creates or updates an instance role is refused: an administrator runs `spawn setup-account` "+
-			"once per account", ErrSetupMissing, s.ARN, why)
+		return "", unverified("spawn could not tell whether these credentials may create the missing permissions boundary",
+			fmt.Errorf("%w: %s does not exist, and spawn could not tell whether these credentials may create it (%s). If they "+
+				"may not, a launch that creates or updates an instance role is refused: an administrator runs `spawn setup-account` "+
+				"once per account", ErrSetupMissing, s.ARN, why))
 	case s.Matches == nil:
 		// Unknown, not current (#1699 third review): a warning.
 		return s.ARN + " exists", fmt.Errorf("spawn could not tell whether it is this spawn's: %s. If an older spawn wrote it, "+
@@ -388,13 +397,14 @@ func (p *awsProber) BlockPublicAccess(ctx context.Context) (string, error) {
 func bpaVerdict(check aws.BPACheck, err error) (string, error) {
 	switch {
 	case err != nil:
-		return "", fmt.Errorf("could not read it (%v). If it is on, a launch it blocks cannot reach S3 or EC2 and retires at boot "+
-			"(spawn launch warns and goes on); the IAM baseline grants ec2:DescribeVpcBlockPublicAccessOptions and "+
-			"ec2:DescribeVpcBlockPublicAccessExclusions. %s", err, aws.BlockPublicAccessDocURL)
+		return "", unverified("VPC Block Public Access could not be read", fmt.Errorf("could not read it (%v). If it is on, a "+
+			"launch it blocks cannot reach S3 or EC2 and retires at boot (spawn launch warns and goes on); the IAM baseline grants "+
+			"ec2:DescribeVpcBlockPublicAccessOptions and ec2:DescribeVpcBlockPublicAccessExclusions. %s", err, aws.BlockPublicAccessDocURL))
 	case check.Blocked:
 		return check.BPA.Mode + " in " + check.BPA.Region, fmt.Errorf("%w: %s", ErrBlocksDefaultLaunch, check.Summary())
 	case check.Unknown != "":
-		return check.BPA.Mode + " in " + check.BPA.Region, errors.New(check.Summary())
+		return check.BPA.Mode + " in " + check.BPA.Region, unverified("spawn could not tell whether VPC Block Public Access blocks a default launch",
+			errors.New(check.Summary()))
 	case check.BPA.On() && (check.Target.NoDefaultVPC || check.Target.NoDefaultSubnet):
 		what := "no default VPC"
 		if check.Target.NoDefaultSubnet {

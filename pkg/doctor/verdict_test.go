@@ -330,3 +330,49 @@ func TestLifecycleVerdictFollowsTheSimulatedLeaseActions(t *testing.T) {
 		t.Errorf("missing, the simulation refused: %v", err)
 	}
 }
+
+// #1699 final review, finding 3: a check spawn could not verify (a boundary
+// read that failed for a reason that does not refuse a launch, a BPA read
+// that failed) leaves the report ready, since nothing is certain to refuse
+// the launch, but the verdict says what is unverified.
+func TestUnverifiedVerdict(t *testing.T) {
+	throttled := &smithy.OperationError{ServiceID: "IAM", OperationName: "GetPolicy", Err: &smithy.GenericAPIError{Code: "Throttling"}}
+	_, boundaryErr := boundaryVerdict(aws.BoundaryStatus{}, throttled, nil, "")
+	r := Run(context.Background(), mockProber{acct: "1", boundaryErr: boundaryErr})
+	if v := r.Verdict(); v != "Ready to launch, unverified: the spawn permissions boundary could not be read (permissions boundary)" {
+		t.Errorf("verdict %q", v)
+	}
+	var js bytes.Buffer
+	if err := RenderJSON(&js, r); err != nil || !strings.Contains(js.String(), `"ready_to_launch": true`) ||
+		!strings.Contains(js.String(), `"unverified": "the spawn permissions boundary could not be read"`) {
+		t.Errorf("json: %v\n%s", err, js.String())
+	}
+	_, bpaErr := bpaVerdict(aws.BPACheck{}, errors.New("denied"))
+	if v := Run(context.Background(), mockProber{acct: "1", bpaErr: bpaErr}).Verdict(); !strings.HasPrefix(v, VerdictUnverifiedPrefix+"VPC Block Public Access could not be read") {
+		t.Errorf("BPA unread: %q", v)
+	}
+	// Creatability that cannot be told is unverified too, not a blocker.
+	_, unknown := boundaryVerdict(aws.BoundaryStatus{ARN: "arn:aws:iam::1:policy/b"}, nil, nil, "implicitDeny")
+	r = Run(context.Background(), mockProber{acct: "1", boundaryErr: unknown})
+	if v := r.Verdict(); !strings.HasPrefix(v, VerdictUnverifiedPrefix+"spawn could not tell whether these credentials may create") {
+		t.Errorf("creatability unknown: %q", v)
+	}
+	// A blocker still wins.
+	if v := Run(context.Background(), mockProber{acct: "1", boundaryErr: unknown, ec2LaunchErr: errors.New("UnauthorizedOperation")}).Verdict(); !strings.HasPrefix(v, "Not ready: ") {
+		t.Errorf("a blocker and an unverified check: %q", v)
+	}
+}
+
+// #1699 final review, finding 1: the boundary read is the launch's own ARN,
+// in the aws partition only; outside it doctor warns, naming #1701.
+func TestBoundaryVerdictOutsideTheAWSPartition(t *testing.T) {
+	yes := true
+	_, err := boundaryVerdict(aws.BoundaryStatus{ARN: "arn:aws:iam::1:policy/b", Exists: true, Matches: &yes, Partition: "aws-us-gov"}, nil, nil, "")
+	if err == nil || !strings.Contains(err.Error(), "aws-us-gov partition") || !strings.Contains(err.Error(), aws.ForeignPartitionIssue) ||
+		errors.Is(err, ErrBoundaryMissing) {
+		t.Errorf("GovCloud: %v, want a warning naming the issue", err)
+	}
+	if _, err := boundaryVerdict(aws.BoundaryStatus{ARN: "arn:aws:iam::1:policy/b", Exists: true, Matches: &yes, Partition: "aws"}, nil, nil, ""); err != nil {
+		t.Errorf("aws: %v", err)
+	}
+}

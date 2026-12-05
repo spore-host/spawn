@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -113,14 +115,36 @@ func TestCommandErrorsPointAtDoctor(t *testing.T) {
 	}
 }
 
-// Execute installs the hint on every AWS config the CLI builds.
+// Execute installs the hint on every AWS config the CLI builds: a call to
+// spawnconfig.SetCLIAPIOptions passing stuckHints.Middleware, inside
+// Execute's body, and stuckHints is stuckhint.New(os.Stderr,
+// stuckhint.DefaultAfter). Matched on the AST, not the text (#1699 final
+// review, CLAUDE.md gate rule 3).
 func TestExecuteInstallsTheStuckHint(t *testing.T) {
-	body := readSourceFile(t, "root.go")
-	if !strings.Contains(body, "spawnconfig.SetCLIAPIOptions(callerAccounts.Middleware, stuckHints.Middleware)") {
-		t.Error("Execute does not install the stuck hint's middleware")
+	f := parseCmdFile(t, "root.go")
+	installed := false
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Name.Name == "Execute" && fd.Recv == nil {
+			installed = callsWithArg(fd.Body, "spawnconfig", "SetCLIAPIOptions", "stuckHints", "Middleware")
+		}
 	}
-	if !strings.Contains(body, "stuckhint.New(os.Stderr, stuckhint.DefaultAfter)") || stuckhint.DefaultAfter != 15*time.Second {
-		t.Error("the stuck hint is not 15 s on stderr")
+	if !installed {
+		t.Error("Execute does not pass stuckHints.Middleware to spawnconfig.SetCLIAPIOptions")
+	}
+	var init ast.Expr
+	for _, d := range f.Decls {
+		if gd, ok := d.(*ast.GenDecl); ok {
+			for _, sp := range gd.Specs {
+				if vs, ok := sp.(*ast.ValueSpec); ok && len(vs.Names) == 1 && vs.Names[0].Name == "stuckHints" && len(vs.Values) == 1 {
+					init = vs.Values[0]
+				}
+			}
+		}
+	}
+	call, ok := init.(*ast.CallExpr)
+	if !ok || !isSelector(call.Fun, "stuckhint", "New") || len(call.Args) != 2 ||
+		!isSelector(call.Args[0], "os", "Stderr") || !isSelector(call.Args[1], "stuckhint", "DefaultAfter") || stuckhint.DefaultAfter != 15*time.Second {
+		t.Error("stuckHints is not stuckhint.New(os.Stderr, stuckhint.DefaultAfter) at 15 s")
 	}
 }
 
@@ -141,16 +165,74 @@ func TestAPrintedErrorStillPointsAtDoctor(t *testing.T) {
 }
 
 // #1699 third review, finding 16: inside `spawn doctor` the stuck hint does
-// not point at spawn doctor.
+// not point at spawn doctor: doctorCmd's RunE calls
+// stuckHints.SetAdvice(stuckhint.DoctorAdvice). Matched on the AST (#1699
+// final review).
 func TestDoctorRewordsTheStuckHint(t *testing.T) {
-	src, err := os.ReadFile("doctor.go")
-	if err != nil {
-		t.Fatal(err)
+	f := parseCmdFile(t, "doctor.go")
+	var runE *ast.FuncLit
+	ast.Inspect(f, func(n ast.Node) bool {
+		vs, ok := n.(*ast.ValueSpec)
+		if !ok || len(vs.Names) != 1 || vs.Names[0].Name != "doctorCmd" || len(vs.Values) != 1 {
+			return true
+		}
+		if u, ok := vs.Values[0].(*ast.UnaryExpr); ok {
+			if cl, ok := u.X.(*ast.CompositeLit); ok {
+				for _, e := range cl.Elts {
+					if kv, ok := e.(*ast.KeyValueExpr); ok {
+						if k, ok := kv.Key.(*ast.Ident); ok && k.Name == "RunE" {
+							runE, _ = kv.Value.(*ast.FuncLit)
+						}
+					}
+				}
+			}
+		}
+		return false
+	})
+	if runE == nil {
+		t.Fatal("doctorCmd has no RunE func literal; the gate lost its target")
 	}
-	if !strings.Contains(string(src), "stuckHints.SetAdvice(stuckhint.DoctorAdvice)") {
-		t.Error("spawn doctor does not reword the stuck hint")
+	if !callsWithArg(runE.Body, "stuckHints", "SetAdvice", "stuckhint", "DoctorAdvice") {
+		t.Error("spawn doctor's RunE does not call stuckHints.SetAdvice(stuckhint.DoctorAdvice)")
 	}
 	if strings.Contains(stuckhint.DoctorAdvice, "spawn doctor") {
 		t.Errorf("the doctor advice %q points at spawn doctor", stuckhint.DoctorAdvice)
 	}
+}
+
+// parseCmdFile parses one of this package's files.
+func parseCmdFile(t *testing.T, name string) *ast.File {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// isSelector reports whether e is pkg.name.
+func isSelector(e ast.Expr, pkg, name string) bool {
+	sel, ok := e.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != name {
+		return false
+	}
+	x, ok := sel.X.(*ast.Ident)
+	return ok && x.Name == pkg
+}
+
+// callsWithArg reports whether body calls fnPkg.fn with an argument
+// argPkg.arg.
+func callsWithArg(body ast.Node, fnPkg, fn, argPkg, arg string) bool {
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || !isSelector(call.Fun, fnPkg, fn) {
+			return true
+		}
+		for _, a := range call.Args {
+			found = found || isSelector(a, argPkg, arg)
+		}
+		return true
+	})
+	return found
 }

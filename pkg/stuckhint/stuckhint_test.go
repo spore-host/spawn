@@ -117,8 +117,8 @@ func TestMiddlewareAddsItselfOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if n := len(stack.Initialize.List()); n != 1 {
-		t.Errorf("%d initialize middlewares, want 1", n)
+	if n := len(stack.Finalize.List()); n != 1 {
+		t.Errorf("%d finalize middlewares, want 1", n)
 	}
 }
 
@@ -207,5 +207,30 @@ func TestHintNamesTheOperationOfEveryService(t *testing.T) {
 	}).Invoke(ctx, &lambda.InvokeInput{FunctionName: aws.String("f")})
 	if got := out.String(); !strings.Contains(got, "still waiting on Lambda Invoke in us-east-1") {
 		t.Errorf("hint %q does not name the Lambda call", got)
+	}
+}
+
+// #1699 final review, finding 5: the time spent getting credentials (an SSO
+// login, a credential_process asking for an MFA code) is not the call
+// hanging: the timer starts after signing.
+func TestCredentialRetrievalIsNotTimed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/xml")
+		_, _ = w.Write([]byte(`<DescribeInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><requestId>r</requestId><reservationSet/></DescribeInstancesResponse>`))
+	}))
+	t.Cleanup(srv.Close)
+	slowCreds := aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
+		time.Sleep(300 * time.Millisecond) // a prompt the user answers
+		return aws.Credentials{AccessKeyID: "AKID", SecretAccessKey: "SECRET", Source: "test"}, nil
+	})
+	var out syncBuffer
+	h := New(&out, 50*time.Millisecond)
+	c := ec2.NewFromConfig(aws.Config{Region: "us-east-1", BaseEndpoint: aws.String(srv.URL), HTTPClient: srv.Client(),
+		Credentials: slowCreds, APIOptions: append([]func(*middlewareStack) error(nil), h.Middleware)})
+	if _, err := c.DescribeInstances(context.Background(), &ec2.DescribeInstancesInput{}); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "" {
+		t.Errorf("slow credentials printed the stuck hint: %q", out.String())
 	}
 }

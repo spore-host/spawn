@@ -115,3 +115,22 @@ func TestDNSErrorIsEndpointOnlyForACustomEndpoint(t *testing.T) {
 		}
 	}
 }
+
+// #1699 final review, finding 4: context.DeadlineExceeded has net.Error's
+// methods, so inside an OperationError it looked like a network failure. It
+// is the caller's own deadline unless a request that never got through, or
+// a real network operation, is in the chain.
+func TestDeadlineIsNotTheNetwork(t *testing.T) {
+	op := func(err error) error {
+		return &smithy.OperationError{ServiceID: "EC2", OperationName: "DescribeInstances", Err: err}
+	}
+	if got := Classify(op(fmt.Errorf("wait: %w", context.DeadlineExceeded))); got != None {
+		t.Errorf("a deadline inside an operation: %q, want none", got)
+	}
+	if got := Classify(op(&smithyhttp.RequestSendError{Err: context.DeadlineExceeded})); got != Network {
+		t.Errorf("a request that never got through by the deadline: %q, want network", got)
+	}
+	if got := Classify(op(&net.OpError{Op: "dial", Err: context.DeadlineExceeded})); got != Network {
+		t.Errorf("a dial that hit the deadline: %q, want network", got)
+	}
+}

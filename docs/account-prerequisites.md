@@ -15,15 +15,22 @@ verdict line:
   the verdict say how.
 - `Account setup missing: run 'spawn setup-account' (administrator)`: the only
   thing in the way is what an administrator provisions once per account.
+- `Ready to launch, unverified: <what> (<check>)`: nothing is known to stop
+  the launch, but a read failed or IAM's policy simulator couldn't answer.
+
+Doctor says `Not ready` only when it's certain the launch would be refused.
 
 `spawn setup-account` provisions two things. The **permissions boundary**
 (`spore-host/spawn-instance-boundary`) caps every role spawn creates. Without
 it, a launch that creates or updates an instance role is refused, unless your
 credentials may create IAM policies, in which case the launch creates it.
-Doctor treats a missing boundary as a blocker only when it can show your
-credentials may not create it, using IAM's policy simulator on your user, or
-on your role with its path (`iam:GetRole`), so IAM Identity Center roles
-work. A boundary your credentials may not read is a blocker too, because a
+Doctor treats a missing boundary as a blocker only when IAM's policy
+simulator explicitly denies your user, or your role with its path
+(`iam:GetRole`), the right to create it. An implicit deny may be a
+conditional allow (MFA, a source IP, a tag) the simulator can't evaluate, so
+it only warns. Doctor reads the boundary at the same ARN the launch does,
+which is in the aws partition only for now (#1701); with credentials in
+another partition it warns. A boundary your credentials may not read is a blocker too, because a
 launch reads it first. The **user lifecycle policy**
 (`spore-host/spawn-user-lifecycle`) lets launches mark the account's lifecycle
 lease. Launches work without it, but the account is never idle-torn-down.

@@ -77,6 +77,33 @@ type Check struct {
 	// report from being ready (a Fail, or BlocksDefaultLaunch): a phrase,
 	// not the fix. Every check that can block sets one.
 	Blocker string `json:"-"`
+	// Unverified is what spawn could not verify, for a Warn that might
+	// block a launch but cannot be shown to (a read that failed, a
+	// simulation that could not answer): the verdict then says "Ready to
+	// launch, unverified: …" (#1699 final review). "" otherwise.
+	Unverified string `json:"unverified,omitempty"`
+}
+
+// UnverifiedError is a probe's error for something it could not verify: a
+// Warn, with Reason for the verdict.
+type UnverifiedError struct {
+	Reason string
+	Err    error
+}
+
+func (e *UnverifiedError) Error() string { return e.Err.Error() }
+func (e *UnverifiedError) Unwrap() error { return e.Err }
+
+// unverified wraps err as an UnverifiedError for reason.
+func unverified(reason string, err error) error { return &UnverifiedError{Reason: reason, Err: err} }
+
+// unverifiedReason is err's UnverifiedError's reason, or "".
+func unverifiedReason(err error) string {
+	var u *UnverifiedError
+	if errors.As(err, &u) {
+		return u.Reason
+	}
+	return ""
 }
 
 // Blocker is a check that keeps the report from being ready to launch, as
@@ -134,6 +161,9 @@ func ClientFailedReport(err error) *Report {
 const (
 	VerdictReady        = "Ready to launch"
 	VerdictSetupMissing = "Account setup missing: run 'spawn setup-account' (administrator)"
+	// VerdictUnverifiedPrefix starts the verdict when nothing is known to
+	// block a launch but something could not be verified (Check.Unverified).
+	VerdictUnverifiedPrefix = VerdictReady + ", unverified: "
 )
 
 // Verdict is the report's one summary line: ready, the account's setup
@@ -142,6 +172,11 @@ const (
 func (r *Report) Verdict() string {
 	b := r.Blockers()
 	if len(b) == 0 {
+		for _, c := range r.Checks {
+			if c.Unverified != "" {
+				return fmt.Sprintf("%s%s (%s)", VerdictUnverifiedPrefix, c.Unverified, c.Name)
+			}
+		}
 		return VerdictReady
 	}
 	setup := true
@@ -399,7 +434,8 @@ func Run(ctx context.Context, p Prober) *Report {
 	// boundary blocks a default launch. The user lifecycle policy only lets a
 	// launch mark the lease, which no launch depends on.
 	if detail, err := p.PermissionsBoundary(ctx); err != nil {
-		c := Check{Name: "permissions boundary", Status: Warn, Detail: detail, Fix: errText(err), SetupAccount: errors.Is(err, ErrSetupMissing)}
+		c := Check{Name: "permissions boundary", Status: Warn, Detail: detail, Fix: errText(err), SetupAccount: errors.Is(err, ErrSetupMissing),
+			Unverified: unverifiedReason(err)}
 		switch {
 		case errors.Is(err, ErrBoundaryMissing):
 			c.BlocksDefaultLaunch, c.Blocker = true, "the spawn permissions boundary is missing"
@@ -444,7 +480,8 @@ func Run(ctx context.Context, p Prober) *Report {
 			// for errors.Is.
 			fix = strings.TrimPrefix(fix, ErrBlocksDefaultLaunch.Error()+": ")
 		}
-		c := Check{Name: "VPC Block Public Access", Status: Warn, Detail: detail, Fix: fix, BlocksDefaultLaunch: blocks}
+		c := Check{Name: "VPC Block Public Access", Status: Warn, Detail: detail, Fix: fix, BlocksDefaultLaunch: blocks,
+			Unverified: unverifiedReason(err)}
 		if blocks {
 			c.Blocker = "VPC Block Public Access (" + detail + ") blocks a launch with a public IP in the default VPC"
 		}

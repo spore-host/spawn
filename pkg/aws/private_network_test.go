@@ -739,4 +739,13 @@ func TestPreflightNoPublicIPSaysWhenItReadNothing(t *testing.T) {
 	if check, err := newFakeEC2Client(t, f).PreflightNoPublicIP(context.Background(), &cfg, nil, io.Discard); err != nil || check.Unread != "" {
 		t.Errorf("read: %+v, %v", check, err)
 	}
+	// Without the override the refusal wraps ErrPrivateNetworkUnread, for
+	// the dry run's verdict (#1699 final review, finding 6).
+	f = privateFake("", natRouteXML)
+	f.routeDenied = true
+	cfg = privateCfg
+	if _, err := newFakeEC2Client(t, f).PreflightNoPublicIP(context.Background(), &cfg, nil, io.Discard); !errors.Is(err, ErrPrivateNetworkUnread) ||
+		!strings.Contains(err.Error(), "could not check that subnet subnet-1") {
+		t.Errorf("unread, no override: %v", err)
+	}
 }

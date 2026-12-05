@@ -5,11 +5,11 @@
 //
 // It is an aws.Config APIOptions entry (smithy middleware), so every client
 // built from a config carrying it is covered, whatever command made the call.
-// It changes nothing about the call: it starts a timer when the operation
-// begins (at the end of the Initialize step, once the operation's service
-// metadata names it, and before the retry loop, so retries count), and
-// prints one line, once per process, if the operation is still running when
-// the timer fires.
+// It changes nothing about the call: it starts a timer for each attempt at
+// the end of the Finalize step, after the request is signed, so the
+// credentials' retrieval (an SSO login, a credential_process asking for an
+// MFA code) is not timed (#1699 final review), and prints one line, once
+// per process, if the attempt is still running when the timer fires.
 package stuckhint
 
 import (
@@ -95,21 +95,21 @@ func LongRunning(service, operation string) bool { return longRunning[service][o
 // Middleware is an aws.Config APIOptions entry. It adds itself only once to
 // a stack.
 func (h *Hint) Middleware(stack *middleware.Stack) error {
-	if _, ok := stack.Initialize.Get(middlewareID); ok {
+	if _, ok := stack.Finalize.Get(middlewareID); ok {
 		return nil
 	}
-	return stack.Initialize.Add(middleware.InitializeMiddlewareFunc(middlewareID,
-		func(ctx context.Context, in middleware.InitializeInput, next middleware.InitializeHandler) (middleware.InitializeOutput, middleware.Metadata, error) {
+	return stack.Finalize.Add(middleware.FinalizeMiddlewareFunc(middlewareID,
+		func(ctx context.Context, in middleware.FinalizeInput, next middleware.FinalizeHandler) (middleware.FinalizeOutput, middleware.Metadata, error) {
 			service, op, region := awsmiddleware.GetServiceID(ctx), awsmiddleware.GetOperationName(ctx), awsmiddleware.GetRegion(ctx)
 			// An upload lasts as long as its data, so a long one is
 			// healthy, not stuck: no hint.
 			if LongRunning(service, op) {
-				return next.HandleInitialize(ctx, in)
+				return next.HandleFinalize(ctx, in)
 			}
 			timer := time.AfterFunc(h.after, func() { h.print(service, op, region) })
 			defer timer.Stop()
-			return next.HandleInitialize(ctx, in)
-		}), middleware.After) // after the operation's service metadata, which names it
+			return next.HandleFinalize(ctx, in)
+		}), middleware.After) // after signing, so the credentials' retrieval is not timed
 }
 
 // print writes the hint for the operation once for the life of h.

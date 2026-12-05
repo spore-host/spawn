@@ -166,6 +166,11 @@ var ErrNoPublicIPNeedsSubnet = errors.New("--no-public-ip needs a subnet")
 // the subnet cannot reach something the instance needs (#1433).
 var ErrPrivateNetworkIncomplete = errors.New("the subnet cannot serve a private-only instance")
 
+// ErrPrivateNetworkUnread is wrapped by a private-only launch refused
+// because its subnet's network could not be read, so it could not be
+// checked (#1699).
+var ErrPrivateNetworkUnread = errors.New("the subnet could not be checked")
+
 // ValidateNoPublicIP is the check NoPublicIP needs no AWS call for (#1433):
 // AllowMissingEndpoints only with NoPublicIP; a subnet or an AZ to check; and
 // nothing that needs a public IP. DNS registration writes the instance's
@@ -973,8 +978,8 @@ func (c *Client) PreflightNoPublicIP(ctx context.Context, cfg *LaunchConfig, int
 		}
 		return PrivateCheck{}, fmt.Errorf("--no-public-ip: could not check that subnet %s can serve a private-only instance "+
 			"(it reads ec2:DescribeSubnets, ec2:DescribeRouteTables, ec2:DescribeVpcEndpoints and, for a route to an instance, "+
-			"ec2:DescribeInstances): %w. "+
-			"Pass --allow-missing-endpoints to launch without the check", cfg.SubnetID, err)
+			"ec2:DescribeInstances): %w (%w). "+
+			"Pass --allow-missing-endpoints to launch without the check", cfg.SubnetID, err, ErrPrivateNetworkUnread)
 	}
 	// VPC Block Public Access (#1691): the NAT route and the egress proxy
 	// reach the internet through an internet gateway, which BPA can block.

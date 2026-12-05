@@ -209,8 +209,10 @@ func TestDryRunBPANotReadyOnlyWhereALaunchIsRefused(t *testing.T) {
 	finishReadiness(context.Background(), nil, &aws.LaunchConfig{Region: "us-east-1", SubnetID: "subnet-1"}, r)
 	var out bytes.Buffer
 	renderReadiness(&out, r)
+	// Ready, since nothing refuses the launch, but unverified (#1699 final
+	// review): the verdict says what spawn could not tell.
 	if !r.Ready || !strings.Contains(out.String(), "⚠ VPC Block Public Access:") || !strings.Contains(out.String(), "cannot be sure") ||
-		!strings.HasSuffix(strings.TrimSpace(out.String()), "Ready to launch") {
+		!strings.HasSuffix(strings.TrimSpace(out.String()), "Ready to launch, unverified: spawn could not tell whether VPC Block Public Access blocks this launch (VPC Block Public Access)") {
 		t.Errorf("not the untouched default VPC: ready %v\n%s", r.Ready, out.String())
 	}
 	dryRunPrivateFor = func(context.Context, *aws.Client, *aws.LaunchConfig) (aws.PrivateCheck, error) {
@@ -357,5 +359,56 @@ func TestDryRunBPAWithNoDefaultSubnetWarns(t *testing.T) {
 		if !strings.Contains(out.String(), "⚠ VPC Block Public Access:") || strings.Contains(out.String(), "✓ VPC Block Public Access") {
 			t.Errorf("%s:\n%s", name, out.String())
 		}
+	}
+}
+
+// #1699 final review, finding 3: a boundary read that fails for a reason
+// that does not refuse the launch (a throttle, a 5xx) is a warning, and the
+// verdict is "Ready to launch, unverified: …", not a plain "Ready to
+// launch". -o json keeps ready_to_launch true and lists what is unverified.
+func TestDryRunUnreadBoundaryIsReadyButUnverified(t *testing.T) {
+	throttled := &smithy.OperationError{ServiceID: "IAM", OperationName: "GetPolicy", Err: &smithy.GenericAPIError{Code: "Throttling", Message: "slow down"}}
+	out, err := dryRunOn(t, aws.BoundaryStatus{}, throttled, nil, false)
+	if err != nil {
+		t.Fatalf("a throttled boundary read refused the dry run: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if last := lines[len(lines)-1]; last != "Ready to launch, unverified: the spawn permissions boundary could not be read (permissions boundary)" {
+		t.Errorf("verdict %q\n%s", last, out)
+	}
+	if !strings.Contains(out, "⚠ permissions boundary: could not read it") {
+		t.Errorf("no warning:\n%s", out)
+	}
+	js, err := dryRunOn(t, aws.BoundaryStatus{}, throttled, nil, true)
+	if err != nil || !strings.Contains(js, `"ready_to_launch": true`) || !strings.Contains(js, `"unverified": [`) {
+		t.Errorf("json: %v\n%s", err, js)
+	}
+}
+
+// #1699 final review, finding 1: the boundary read is the launch's own ARN,
+// in the aws partition only (#1701); credentials in another partition get a
+// warning naming the issue, and the verdict is unverified.
+func TestDryRunWarnsOutsideTheAWSPartition(t *testing.T) {
+	gov := setUp
+	gov.Partition = "aws-us-gov"
+	out, err := dryRunOn(t, gov, nil, nil, false)
+	if err != nil || !strings.Contains(out, "⚠ partition: these credentials are in the aws-us-gov partition") ||
+		!strings.Contains(out, aws.ForeignPartitionIssue) || !strings.Contains(out, "Ready to launch, unverified: launches outside the aws partition") {
+		t.Errorf("GovCloud credentials: %v\n%s", err, out)
+	}
+	if out, _ := dryRunOn(t, setUp, nil, nil, false); strings.Contains(out, "partition") {
+		t.Errorf("aws credentials warned about the partition:\n%s", out)
+	}
+}
+
+// #1699 final review, finding 6: a --no-public-ip dry run whose subnet
+// could not be read, with no override, is refused as the launch would be,
+// in the verdict form.
+func TestDryRunUnreadSubnetIsNotReady(t *testing.T) {
+	raw := fmt.Errorf("--no-public-ip: could not check that subnet subnet-1: denied (%w)", aws.ErrPrivateNetworkUnread)
+	got := preflightNotReady(raw)
+	if got == nil || !strings.HasPrefix(got.Error(), "Not ready: spawn could not check the subnet, and a launch is refused without that check (subnet & endpoints)") ||
+		!errors.Is(got, aws.ErrPrivateNetworkUnread) {
+		t.Errorf("preflightNotReady = %v", got)
 	}
 }

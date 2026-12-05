@@ -30,6 +30,17 @@ type launchReadiness struct {
 	Overridden string `json:"overridden,omitempty"`
 	// NotProven is what a dry run cannot check without launching.
 	NotProven []string `json:"not_proven"`
+	// Unverified is what the dry run could not verify, each with its check:
+	// nothing is known to refuse the launch, so it is ready, but the
+	// verdict says "Ready to launch, unverified: …" (#1699 final review).
+	Unverified []string `json:"unverified,omitempty"`
+}
+
+// unverify records a check that could not be verified: a warning, and a
+// reason for the verdict.
+func (r *launchReadiness) unverify(name, detail, reason string) {
+	r.Checks = append(r.Checks, readinessCheck{Name: name, Status: "warn", Detail: detail})
+	r.Unverified = append(r.Unverified, reason+" ("+name+")")
 }
 
 // readinessCheck is one check the dry run made, passed (or warned: a read
@@ -119,6 +130,13 @@ func checkAccountReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchCo
 		return r, nil
 	}
 	s, err := dryRunBoundaryFor(ctx, c)
+	if s.Partition != "" && s.Partition != "aws" {
+		// The boundary read is the launch's own ARN, in the aws partition
+		// only (#1701).
+		r.unverify("partition", fmt.Sprintf("these credentials are in the %s partition, and spawn builds its launches' IAM ARNs in "+
+			"the aws partition only, so launches here are not supported yet (%s)", s.Partition, aws.ForeignPartitionIssue),
+			"launches outside the aws partition are not supported yet ("+aws.ForeignPartitionIssue+")")
+	}
 	switch {
 	case err != nil && boundaryReadRefused(err):
 		// The launch reads the boundary before it creates or updates a
@@ -128,8 +146,10 @@ func checkAccountReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchCo
 			"%w. The launch reads it before it creates or updates an instance role and is refused the same way: grant "+
 				"iam:GetPolicy on it (see the IAM baseline), or pass --instance-profile to use a profile that exists", err))
 	case err != nil:
-		r.Checks = append(r.Checks, readinessCheck{Name: "permissions boundary", Status: "warn",
-			Detail: fmt.Sprintf("could not read it (%v); the launch's instance role setup needs it", err)})
+		// A throttle or a 5xx: not certain to refuse the launch (#1699
+		// final review), so a warning, and unverified.
+		r.unverify("permissions boundary", fmt.Sprintf("could not read it (%v); the launch's instance role setup needs it", err),
+			"the spawn permissions boundary could not be read")
 	case !s.Exists:
 		creatable, why := dryRunCreatableFor(ctx, c)
 		switch {
@@ -141,9 +161,9 @@ func checkAccountReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchCo
 			r.Checks = append(r.Checks, readinessCheck{Name: "permissions boundary", Status: "warn",
 				Detail: s.ARN + " does not exist; these credentials may create IAM policies, so this launch creates it"})
 		default:
-			r.Checks = append(r.Checks, readinessCheck{Name: "permissions boundary", Status: "warn",
-				Detail: fmt.Sprintf("%s does not exist, and spawn could not tell whether these credentials may create it (%s); "+
-					"if they may not, the launch's instance role setup is refused (an administrator runs `spawn setup-account`)", s.ARN, why)})
+			r.unverify("permissions boundary", fmt.Sprintf("%s does not exist, and spawn could not tell whether these credentials may "+
+				"create it (%s); if they may not, the launch's instance role setup is refused (an administrator runs `spawn setup-account`)",
+				s.ARN, why), "spawn could not tell whether these credentials may create the missing permissions boundary")
 		}
 	case s.Matches == nil:
 		r.Checks = append(r.Checks, readinessCheck{Name: "permissions boundary", Status: "warn",
@@ -179,6 +199,10 @@ func preflightNotReady(err error) error {
 		return notReady("VPC Block Public Access blocks this launch", "VPC Block Public Access", err)
 	case errors.Is(err, aws.ErrPrivateNetworkIncomplete):
 		return notReady("the subnet cannot reach what a private instance needs", "subnet & endpoints", err)
+	case errors.Is(err, aws.ErrPrivateNetworkUnread):
+		// The launch refuses an unchecked subnet the same way (#1699 final
+		// review).
+		return notReady("spawn could not check the subnet, and a launch is refused without that check", "subnet & endpoints", err)
 	}
 	return err
 }
@@ -205,7 +229,11 @@ func finishReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchConfig, 
 		check, err := dryRunPrivateFor(ctx, c, cfg)
 		// What the preflight warned about BPA, which it printed nowhere
 		// here (#1699 third review): a warning, not a pass.
-		for _, w := range check.BPAWarnings {
+		for i, w := range check.BPAWarnings {
+			if i == 0 {
+				r.unverify("VPC Block Public Access", w, "spawn could not tell whether VPC Block Public Access blocks the subnet's way out")
+				continue
+			}
 			r.Checks = append(r.Checks, readinessCheck{Name: "VPC Block Public Access", Status: "warn", Detail: w})
 		}
 		counted := ", VPC Block Public Access counted"
@@ -214,7 +242,7 @@ func finishReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchConfig, 
 		}
 		switch {
 		case err != nil:
-			r.Checks = append(r.Checks, readinessCheck{Name: "subnet & endpoints", Status: "warn", Detail: "could not check it: " + err.Error()})
+			r.unverify("subnet & endpoints", "could not check it: "+err.Error(), "the subnet could not be checked")
 		case check.Unread != "":
 			// The read failed, which refuses a launch, and the override let
 			// it through unchecked (#1699 final review): never a pass.
@@ -228,14 +256,14 @@ func finishReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchConfig, 
 				Detail: "subnet " + cfg.SubnetID + " reaches what a private instance needs" + counted})
 		}
 	} else if check, err := dryRunBPAFor(ctx, c, *cfg); err != nil {
-		r.Checks = append(r.Checks, readinessCheck{Name: "VPC Block Public Access", Status: "warn", Detail: "could not read it: " + err.Error()})
+		r.unverify("VPC Block Public Access", "could not read it: "+err.Error(), "VPC Block Public Access could not be read")
 	} else {
 		switch {
 		case check.Blocked:
 			r.overridden("VPC Block Public Access", "VPC Block Public Access blocks this launch; it will likely retire at boot",
 				check.Summary()+" (--allow-block-public-access)")
 		case check.Unknown != "":
-			r.Checks = append(r.Checks, readinessCheck{Name: "VPC Block Public Access", Status: "warn", Detail: check.Summary()})
+			r.unverify("VPC Block Public Access", check.Summary(), "spawn could not tell whether VPC Block Public Access blocks this launch")
 		case check.BPA.On() && (check.Target.NoDefaultVPC || check.Target.NoDefaultSubnet):
 			// As the preflight warns: a launch with no subnet has nowhere to
 			// land, and BPA is on wherever it goes (#1699 final review).
@@ -268,6 +296,10 @@ func renderReadiness(out io.Writer, r *launchReadiness) {
 	fmt.Fprintln(out)
 	if r.Overridden != "" {
 		fmt.Fprintln(out, r.Overridden)
+		return
+	}
+	if len(r.Unverified) > 0 {
+		fmt.Fprintln(out, doctor.VerdictUnverifiedPrefix+r.Unverified[0])
 		return
 	}
 	fmt.Fprintln(out, doctor.VerdictReady)

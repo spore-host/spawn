@@ -62,6 +62,7 @@ func RenderJSON(w io.Writer, r *Report) error {
 		Fix                 string `json:"fix,omitempty"`
 		BlocksDefaultLaunch bool   `json:"blocks_default_launch,omitempty"`
 		SetupAccount        bool   `json:"setup_account,omitempty"`
+		Unverified          string `json:"unverified,omitempty"`
 	}
 	pass, warn, fail, skip := r.Counts()
 	blockers := r.Blockers()
@@ -86,7 +87,7 @@ func RenderJSON(w io.Writer, r *Report) error {
 	}
 	for _, c := range r.Checks {
 		out.Checks = append(out.Checks, jsonCheck{Name: c.Name, Status: c.Status.String(), Detail: c.Detail, Fix: c.Fix,
-			BlocksDefaultLaunch: c.BlocksDefaultLaunch, SetupAccount: c.SetupAccount})
+			BlocksDefaultLaunch: c.BlocksDefaultLaunch, SetupAccount: c.SetupAccount, Unverified: c.Unverified})
 	}
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")

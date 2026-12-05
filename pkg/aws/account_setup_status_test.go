@@ -117,24 +117,24 @@ func (f *fakeSetupIAM) ListAttachedGroupPolicies(_ context.Context, in *iam.List
 // makes: a Description cannot say, since IAM fixes it at create.
 func TestBoundaryStatus(t *testing.T) {
 	arn := spawnInstanceBoundaryARN("111122223333")
-	missing, err := boundaryStatus(context.Background(), &fakeSetupIAM{}, "aws", "111122223333")
+	missing, err := boundaryStatus(context.Background(), &fakeSetupIAM{}, "111122223333")
 	if err != nil || missing.Exists || missing.Current() || missing.ARN != arn {
 		t.Errorf("missing: %+v, %v", missing, err)
 	}
 	present := map[string]*iamtypes.Policy{arn: {DefaultVersionId: aws.String("v3"), Description: aws.String("spawn: (schema v0) stale words")}}
-	current, err := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present, documents: map[string]string{arn: spawnInstanceBoundaryDocument}}, "aws", "111122223333")
+	current, err := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present, documents: map[string]string{arn: spawnInstanceBoundaryDocument}}, "111122223333")
 	if err != nil || !current.Current() {
 		t.Errorf("this spawn's document behind an old Description: %+v, %v; want current", current, err)
 	}
-	other, _ := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present, documents: map[string]string{arn: `{"Version":"2012-10-17","Statement":[]}`}}, "aws", "111122223333")
+	other, _ := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present, documents: map[string]string{arn: `{"Version":"2012-10-17","Statement":[]}`}}, "111122223333")
 	if !other.Exists || other.Current() || other.Matches == nil || *other.Matches {
 		t.Errorf("another document: %+v, want existing, not current", other)
 	}
-	unread, _ := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present}, "aws", "111122223333")
+	unread, _ := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present}, "111122223333")
 	if !unread.Exists || unread.Matches != nil || unread.Unread == "" {
 		t.Errorf("a document that cannot be read: %+v, want unknown with a reason", unread)
 	}
-	if _, err := boundaryStatus(context.Background(), &fakeSetupIAM{getErr: errors.New("AccessDenied")}, "aws", "111122223333"); err == nil {
+	if _, err := boundaryStatus(context.Background(), &fakeSetupIAM{getErr: errors.New("AccessDenied")}, "111122223333"); err == nil {
 		t.Error("a refused read was not an error")
 	}
 }
@@ -152,7 +152,10 @@ func TestBoundaryCreatable(t *testing.T) {
 		wantFrom string
 	}{
 		{"allowed", &fakeSetupIAM{simulate: "allowed"}, role, boolp(true), "arn:aws:iam::111122223333:role/Dev"},
-		{"implicitly denied", &fakeSetupIAM{simulate: "implicitDeny"}, role, boolp(false), "arn:aws:iam::111122223333:role/Dev"},
+		// #1699 final review: only an explicit deny is certain; an implicit
+		// one may be a conditional allow without the request's context.
+		{"explicitly denied", &fakeSetupIAM{simulate: "explicitDeny"}, role, boolp(false), "arn:aws:iam::111122223333:role/Dev"},
+		{"implicitly denied", &fakeSetupIAM{simulate: "implicitDeny"}, role, nil, "arn:aws:iam::111122223333:role/Dev"},
 		{"a user", &fakeSetupIAM{simulate: "explicitDeny"}, "arn:aws:iam::111122223333:user/team/dev", boolp(false), "arn:aws:iam::111122223333:user/team/dev"},
 		{"the simulation refused", &fakeSetupIAM{simErr: errors.New("AccessDenied")}, role, nil, "arn:aws:iam::111122223333:role/Dev"},
 		// #1699 final review, finding 7: the root user may create it, and
@@ -174,7 +177,7 @@ func TestBoundaryCreatable(t *testing.T) {
 // cannot be read is unknown.
 func TestLifecyclePolicyStatus(t *testing.T) {
 	acct := "111122223333"
-	arn := userLifecyclePolicyARN("aws", acct)
+	arn := SpawnUserLifecyclePolicyARN(acct)
 	if arn != "arn:aws:iam::111122223333:policy/spore-host/spawn-user-lifecycle" {
 		t.Fatalf("ARN = %s", arn)
 	}
@@ -226,9 +229,12 @@ func TestCallerPrincipal(t *testing.T) {
 	}
 }
 
-// #1699 third review, finding 18: the ARNs the reads build are in the
-// caller's partition, not always arn:aws.
-func TestAccountSetupReadsUseTheCallersPartition(t *testing.T) {
+// #1699 final review, finding 1: the reads use the exact ARNs the launch and
+// setup-account use, through the same functions, so readiness and the
+// launch read the same policies; the caller's partition is reported for the
+// warning (#1701 tracks the launch's arn:aws). Simulations run against the
+// caller's own principal, in its partition.
+func TestAccountSetupReadsUseTheLaunchsARNs(t *testing.T) {
 	const acct = "111122223333"
 	gov := "arn:aws-us-gov:sts::" + acct + ":assumed-role/Dev/me"
 	api := &fakeSetupIAM{simulate: "allowed"}
@@ -239,16 +245,45 @@ func TestAccountSetupReadsUseTheCallersPartition(t *testing.T) {
 		t.Errorf("user source %q", got)
 	}
 	s, _ := lifecyclePolicyStatus(context.Background(), &fakeSetupIAM{}, "us-gov-west-1", acct, gov)
-	if s.ARN != "arn:aws-us-gov:iam::"+acct+":policy/spore-host/spawn-user-lifecycle" {
-		t.Errorf("lifecycle policy ARN %q", s.ARN)
+	if s.ARN != SpawnUserLifecyclePolicyARN(acct) {
+		t.Errorf("lifecycle policy ARN %q, want setup-account's %q", s.ARN, SpawnUserLifecyclePolicyARN(acct))
 	}
-	b, _ := boundaryStatus(context.Background(), &fakeSetupIAM{}, callerPartition(gov), acct)
-	if !strings.HasPrefix(b.ARN, "arn:aws-us-gov:iam::"+acct+":policy/") {
-		t.Errorf("boundary ARN %q", b.ARN)
+	b, _ := boundaryStatus(context.Background(), &fakeSetupIAM{}, acct)
+	if b.ARN != spawnInstanceBoundaryARN(acct) {
+		t.Errorf("boundary ARN %q, want the launch's %q", b.ARN, spawnInstanceBoundaryARN(acct))
 	}
 	for in, want := range map[string]string{gov: "aws-us-gov", "arn:aws:iam::1:user/x": "aws", "": "aws", "not-an-arn": "aws"} {
 		if got := callerPartition(in); got != want {
 			t.Errorf("callerPartition(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// #1699 final review, finding 2: spawn's simulations pass no request
+// context, so only an explicit deny is a certain "may not"; an implicit
+// deny, or a result missing context values (a condition on MFA, a source
+// IP, a tag), is unknown.
+func TestSimulationVerdict(t *testing.T) {
+	res := func(decision string, missing ...string) iamtypes.EvaluationResult {
+		return iamtypes.EvaluationResult{EvalActionName: aws.String("iam:CreatePolicy"),
+			EvalDecision: iamtypes.PolicyEvaluationDecisionType(decision), MissingContextValues: missing}
+	}
+	for name, c := range map[string]struct {
+		results []iamtypes.EvaluationResult
+		want    *bool
+		why     string
+	}{
+		"allowed":                      {[]iamtypes.EvaluationResult{res("allowed")}, boolp(true), ""},
+		"explicit deny":                {[]iamtypes.EvaluationResult{res("explicitDeny")}, boolp(false), ""},
+		"implicit deny":                {[]iamtypes.EvaluationResult{res("implicitDeny")}, nil, "implicitDeny without the request's context"},
+		"implicit deny, missing MFA":   {[]iamtypes.EvaluationResult{res("implicitDeny", "aws:MultiFactorAuthPresent")}, nil, "depends on aws:MultiFactorAuthPresent"},
+		"allowed but missing context":  {[]iamtypes.EvaluationResult{res("allowed", "aws:SourceIp")}, nil, "depends on aws:SourceIp"},
+		"one explicit deny among many": {[]iamtypes.EvaluationResult{res("implicitDeny"), res("explicitDeny")}, boolp(false), ""},
+		"no result":                    {nil, nil, "returned no result"},
+	} {
+		got, why := simulationVerdict(c.results)
+		if (got == nil) != (c.want == nil) || (got != nil && *got != *c.want) || !strings.Contains(why, c.why) {
+			t.Errorf("%s: %v (%q), want %v (%q)", name, got, why, c.want, c.why)
 		}
 	}
 }
@@ -258,7 +293,7 @@ func TestAccountSetupReadsUseTheCallersPartition(t *testing.T) {
 func TestBoundaryStatusWithNoVersion(t *testing.T) {
 	arn := spawnInstanceBoundaryARN("111122223333")
 	api := &noVersionIAM{fakeSetupIAM{policies: map[string]*iamtypes.Policy{arn: {DefaultVersionId: aws.String("v2")}}}}
-	s, err := boundaryStatus(context.Background(), api, "aws", "111122223333")
+	s, err := boundaryStatus(context.Background(), api, "111122223333")
 	if err != nil || s.Matches != nil || !strings.Contains(s.Unread, "returned no version v2") || strings.Contains(s.Unread, "<nil>") {
 		t.Errorf("%+v, %v", s, err)
 	}
@@ -289,7 +324,7 @@ func TestSimulationUsesTheRolesPath(t *testing.T) {
 	const acct = "111122223333"
 	sso := "arn:aws:iam::" + acct + ":role/aws-reserved/sso.amazonaws.com/us-west-2/AWSReservedSSO_Dev_0123abcd"
 	caller := "arn:aws:sts::" + acct + ":assumed-role/AWSReservedSSO_Dev_0123abcd/me@example.com"
-	api := &fakeSetupIAM{simulate: "implicitDeny", roles: map[string]string{"AWSReservedSSO_Dev_0123abcd": sso}}
+	api := &fakeSetupIAM{simulate: "explicitDeny", roles: map[string]string{"AWSReservedSSO_Dev_0123abcd": sso}}
 	got, why := boundaryCreatable(context.Background(), api, acct, caller)
 	if got == nil || *got || api.simSource != sso {
 		t.Fatalf("simulated %q: %v (%s), want the SSO role's ARN, with its path, and a known answer", api.simSource, got, why)
@@ -310,7 +345,7 @@ func TestSimulationUsesTheRolesPath(t *testing.T) {
 func TestLifecycleStatusSimulatesTheLeaseActions(t *testing.T) {
 	clearRoleARNs(t)
 	const acct = "111122223333"
-	arn := userLifecyclePolicyARN("aws", acct)
+	arn := SpawnUserLifecyclePolicyARN(acct)
 	role := "arn:aws:sts::" + acct + ":assumed-role/Admin/s"
 	api := &fakeSetupIAM{policies: map[string]*iamtypes.Policy{arn: {}}, simulate: "allowed", roles: map[string]string{"Admin": "arn:aws:iam::" + acct + ":role/Admin"}}
 	s, err := lifecyclePolicyStatus(context.Background(), api, "us-west-2", acct, role)
@@ -320,9 +355,13 @@ func TestLifecycleStatusSimulatesTheLeaseActions(t *testing.T) {
 	if len(api.simActions) != 1 || strings.Join(api.simActions[0], ",") != strings.Join(lifecyclemark.RequiredActions, ",") {
 		t.Errorf("simulated %v, want the lease actions", api.simActions)
 	}
-	partial := &fakeSetupIAM{simulate: "allowed", simulateFor: map[string]string{"dynamodb:CreateTable": "implicitDeny"}}
+	partial := &fakeSetupIAM{simulate: "allowed", simulateFor: map[string]string{"dynamodb:CreateTable": "explicitDeny"}}
 	if s, _ := lifecyclePolicyStatus(context.Background(), partial, "us-west-2", acct, role); s.Exists || s.CanMark == nil || *s.CanMark {
-		t.Errorf("one lease action denied: %+v, want CanMark false", s)
+		t.Errorf("one lease action explicitly denied: %+v, want CanMark false", s)
+	}
+	implicit := &fakeSetupIAM{simulate: "allowed", simulateFor: map[string]string{"dynamodb:CreateTable": "implicitDeny"}}
+	if s, _ := lifecyclePolicyStatus(context.Background(), implicit, "us-west-2", acct, role); s.CanMark != nil || !strings.Contains(s.MarkUnknown, "dynamodb:CreateTable is implicitDeny") {
+		t.Errorf("one lease action implicitly denied: %+v, want unknown", s)
 	}
 	if s, _ := lifecyclePolicyStatus(context.Background(), &fakeSetupIAM{simErr: errors.New("denied")}, "us-west-2", acct, role); s.CanMark != nil || s.MarkUnknown == "" {
 		t.Errorf("simulation refused: %+v, want unknown with a reason", s)

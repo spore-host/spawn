@@ -9,6 +9,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
+	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/spore-host/libs/lifecycle"
 
 	"github.com/spore-host/spawn/pkg/lifecyclemark"
@@ -30,7 +31,16 @@ type BoundaryStatus struct {
 	// Unread says why. A Description cannot say: IAM fixes it at create.
 	Matches *bool
 	Unread  string
+	// Partition is the caller's partition. The ARN is the launch's own
+	// (spawnInstanceBoundaryARN), which is built in the aws partition only
+	// (spore-host/spawn#1701), so the two never diverge; outside it,
+	// launches are not supported yet, and readiness warns.
+	Partition string
 }
+
+// ForeignPartitionIssue is the issue that tracks launches outside the aws
+// partition: spawn builds its IAM ARNs there (#1701).
+const ForeignPartitionIssue = "spore-host/spawn#1701"
 
 // Current reports whether the deployed boundary is known to be this
 // spawn's.
@@ -59,7 +69,9 @@ func (c *Client) PermissionsBoundaryStatus(ctx context.Context) (BoundaryStatus,
 	if err != nil {
 		return BoundaryStatus{}, fmt.Errorf("resolve the account: %w", err)
 	}
-	return boundaryStatus(ctx, iam.NewFromConfig(c.cfg), callerPartition(principal), acct)
+	s, err := boundaryStatus(ctx, iam.NewFromConfig(c.cfg), acct)
+	s.Partition = callerPartition(principal)
+	return s, err
 }
 
 // callerPartition is the partition an STS caller ARN is in ("aws-us-gov" in
@@ -72,13 +84,11 @@ func callerPartition(callerARN string) string {
 	return "aws"
 }
 
-// inPartition is an arn:aws:… ARN in partition.
-func inPartition(awsARN, partition string) string {
-	return "arn:" + partition + ":" + strings.TrimPrefix(awsARN, "arn:aws:")
-}
-
-func boundaryStatus(ctx context.Context, api accountSetupIAM, partition, account string) (BoundaryStatus, error) {
-	s := BoundaryStatus{ARN: inPartition(spawnInstanceBoundaryARN(account), partition)}
+// boundaryStatus reads the boundary at the ARN the launch reads and creates
+// (ensureBoundaryForLaunch), through the same function, so readiness and the
+// launch cannot read two different policies (#1699 final review).
+func boundaryStatus(ctx context.Context, api accountSetupIAM, account string) (BoundaryStatus, error) {
+	s := BoundaryStatus{ARN: spawnInstanceBoundaryARN(account), Partition: "aws"}
 	out, err := api.GetPolicy(ctx, &iam.GetPolicyInput{PolicyArn: aws.String(s.ARN)})
 	switch {
 	case isNoSuchEntity(err):
@@ -127,9 +137,9 @@ func boundaryCreatable(ctx context.Context, api accountSetupIAM, account, princi
 		allowed := true
 		return &allowed, ""
 	}
-	partition := callerPartition(principalARN)
-	return simulateAllowed(ctx, api, partition, account, principalARN, []string{"iam:CreatePolicy"},
-		inPartition(spawnInstanceBoundaryARN(account), partition))
+	// The ARN the launch creates it at (createBoundaryPolicy).
+	return simulateAllowed(ctx, api, callerPartition(principalARN), account, principalARN, []string{"iam:CreatePolicy"},
+		spawnInstanceBoundaryARN(account))
 }
 
 // isRootCaller reports whether an STS caller ARN is the account's root user
@@ -139,7 +149,12 @@ func isRootCaller(principalARN string) bool { return strings.HasSuffix(principal
 // simulateAllowed reports whether the caller principalARN may make every one
 // of actions on resource (iam:SimulatePrincipalPolicy against its
 // principalSourceARN): nil when spawn cannot tell, and why. IAM's policy
-// evaluation without SCPs.
+// evaluation without SCPs, and without the request's context: spawn passes
+// no ContextEntries, so a conditional Allow (MFA, a source IP, a request or
+// principal tag) comes back implicitDeny, or lists MissingContextValues.
+// So only an explicitDeny is a certain false; an implicitDeny, or any
+// result missing context, is unknown (#1699 final review); every action
+// allowed with nothing missing is true.
 func simulateAllowed(ctx context.Context, api accountSetupIAM, partition, account, principalARN string, actions []string, resource string) (*bool, string) {
 	source, sourceErr := principalSourceARN(ctx, api, partition, account, principalARN)
 	if source == "" {
@@ -158,10 +173,33 @@ func simulateAllowed(ctx context.Context, api accountSetupIAM, partition, accoun
 	case len(out.EvaluationResults) == 0:
 		return nil, "iam:SimulatePrincipalPolicy returned no result"
 	}
-	allowed := true
-	for _, r := range out.EvaluationResults {
-		allowed = allowed && r.EvalDecision == "allowed"
+	return simulationVerdict(out.EvaluationResults)
+}
+
+// simulationVerdict is simulateAllowed's reading of a simulation's results.
+// Pure.
+func simulationVerdict(results []iamtypes.EvaluationResult) (*bool, string) {
+	if len(results) == 0 {
+		return nil, "iam:SimulatePrincipalPolicy returned no result"
 	}
+	var unknown []string
+	for _, r := range results {
+		action := aws.ToString(r.EvalActionName)
+		switch {
+		case r.EvalDecision == iamtypes.PolicyEvaluationDecisionTypeExplicitDeny:
+			denied := false
+			return &denied, ""
+		case len(r.MissingContextValues) > 0:
+			unknown = append(unknown, fmt.Sprintf("%s depends on %s, which a simulation has not got", action, strings.Join(r.MissingContextValues, ", ")))
+		case r.EvalDecision != iamtypes.PolicyEvaluationDecisionTypeAllowed:
+			unknown = append(unknown, fmt.Sprintf("%s is %s without the request's context (a condition such as MFA or a source IP may allow it)",
+				action, r.EvalDecision))
+		}
+	}
+	if len(unknown) > 0 {
+		return nil, "IAM's policy simulator cannot say: " + strings.Join(unknown, "; ")
+	}
+	allowed := true
 	return &allowed, ""
 }
 
@@ -239,15 +277,10 @@ func (c *Client) UserLifecyclePolicyStatus(ctx context.Context) (LifecyclePolicy
 	return lifecyclePolicyStatus(ctx, iam.NewFromConfig(c.cfg), c.cfg.Region, acct, principal)
 }
 
-// userLifecyclePolicyARN is the user lifecycle policy's ARN in account, in
-// partition.
-func userLifecyclePolicyARN(partition, account string) string {
-	return "arn:" + partition + ":iam::" + account + ":policy/" + lifecyclemark.UserPolicy
-}
-
 func lifecyclePolicyStatus(ctx context.Context, api accountSetupIAM, region, account, principalARN string) (LifecyclePolicyStatus, error) {
 	partition := callerPartition(principalARN)
-	s := LifecyclePolicyStatus{Account: account, ARN: userLifecyclePolicyARN(partition, account)}
+	// The ARN `spawn setup-account` creates it at, through the same function.
+	s := LifecyclePolicyStatus{Account: account, ARN: SpawnUserLifecyclePolicyARN(account)}
 	_, err := api.GetPolicy(ctx, &iam.GetPolicyInput{PolicyArn: aws.String(s.ARN)})
 	switch {
 	case isNoSuchEntity(err):

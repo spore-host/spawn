@@ -31,6 +31,7 @@ It ends with exactly one verdict line (and -o json mirrors it as
 ready_to_launch, verdict and blockers[]):
 
   Ready to launch
+  Ready to launch, unverified: <what spawn could not verify> (<check>)
   Not ready: <first blocker> (<check>)
   Account setup missing: run 'spawn setup-account' (administrator)
 

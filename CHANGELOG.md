@@ -7,8 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.171.0] - 2026-12-05
-
 ### Added
 
 - **spawn now tells you when something is wrong, and points you at `spawn
@@ -16,7 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at boot, and `spawn list` sat silent until Ctrl-C. Nothing mentioned doctor.
   - **A stuck hint.** An AWS call still waiting after 15 seconds prints, once,
     `still waiting on <service> <operation> in <region>… if this hangs, run
-    'spawn doctor'`. This applies to every command. Uploads and copies, which
+    'spawn doctor'`. This applies to every command, and counts from when the
+    request is signed, so an SSO login or an MFA prompt isn't counted.
+    Uploads and copies, which
     take as long as their data, are not counted: S3's, EBS's
     `PutSnapshotBlock`, and Lambda's function and layer uploads. Inside
     `spawn doctor` the hint says what a hang means instead of pointing at
@@ -26,10 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     AccessDenied, a timeout, a DNS failure) now ends with a line pointing at
     `spawn doctor`, even when a progress line already printed the error. An
     AWS host name that won't resolve counts as a network problem, unless
-    you've configured an endpoint (`AWS_ENDPOINT_URL`).
-  - **`spawn doctor` ends with one verdict line:** `Ready to launch`, `Not
-    ready: <first blocker> (<check>)`, or `Account setup missing: run 'spawn
-    setup-account' (administrator)`. `-o json` adds `verdict` and `blockers[]`
+    you've configured an endpoint (`AWS_ENDPOINT_URL`). A deadline spawn
+    itself set doesn't count as one.
+  - **`spawn doctor` ends with one verdict line:** `Ready to launch`, `Ready
+    to launch, unverified: <what> (<check>)` when a read failed or IAM's
+    simulator couldn't answer, `Not ready: <first blocker> (<check>)`, or
+    `Account setup missing: run 'spawn setup-account' (administrator)`. It
+    says `Not ready` only when it's certain the launch would be refused. `-o json` adds `verdict` and `blockers[]`
     beside `ready_to_launch`. VPC Block Public Access and a missing
     permissions boundary both count as blockers, as does a boundary your
     credentials may not read, since a launch reads it first. When a check
@@ -39,9 +42,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       spawn's. Without it, a launch that creates or updates an instance role is
       refused, unless your credentials may create IAM policies, in which case
       the launch creates it. So a missing boundary blocks only when spawn
-      simulates `iam:CreatePolicy` for you and it's denied. It simulates your
-      user, or your role with its path, read with `iam:GetRole`, so IAM
-      Identity Center roles work. The account's root user may always create
+      simulates `iam:CreatePolicy` for you and it's explicitly denied. An
+      implicit deny may be a conditional allow (MFA, a source IP, a tag) the
+      simulator can't evaluate, so it only warns. It simulates your user, or
+      your role with its path, read with `iam:GetRole`, so IAM Identity
+      Center roles work. Doctor reads the boundary at the same ARN the launch
+      does. Outside the aws partition it warns that launches there aren't
+      supported yet (#1701). The account's root user may always create
       it. When spawn can't tell, or can't read the boundary's document, it
       warns. The ARNs are in your credentials' partition.
     - The user lifecycle policy: present, and whether your launches can mark
@@ -64,7 +71,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     in. A blocker that `--allow-block-public-access` or
     `--allow-missing-endpoints` lets through is reported as `Not ready
     (overridden): …`, and so is a subnet spawn couldn't read: that's never a
-    pass. `-o json` adds `readiness`.
+    pass. Without the override, an unreadable subnet is `Not ready`, as the
+    launch refuses it. What the dry run couldn't verify ends it with `Ready
+    to launch, unverified: …`. `-o json` adds `readiness`.
+
+## [0.171.0] - 2026-12-05
+
+### Added
 
 - **`--allow-block-public-access`**, on every command that launches (#1691).
   When spawn refuses a launch because VPC Block Public Access blocks it
