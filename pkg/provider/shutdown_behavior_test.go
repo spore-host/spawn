@@ -28,6 +28,11 @@ type shutdownEC2 struct {
 	spot        bool
 	modifyErr   string // an error code ModifyInstanceAttribute answers with
 	modified    []url.Values
+	// attr is the shutdown behaviour DescribeInstanceAttribute answers with;
+	// readErr an error code it answers with instead.
+	attr     string
+	readErr  string
+	attrRead url.Values
 }
 
 func (f *shutdownEC2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +54,18 @@ func (f *shutdownEC2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = w.Write([]byte(`<DescribeInstancesResponse ` + ns + `><requestId>r</requestId><reservationSet><item><reservationId>r-1</reservationId>` + // nosemgrep
 			`<instancesSet><item>` + item + `</item></instancesSet></item></reservationSet></DescribeInstancesResponse>`))
+	case "DescribeInstanceAttribute":
+		f.attrRead = form
+		if f.readErr != "" {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<Response><Errors><Error><Code>` + f.readErr + `</Code><Message>denied</Message></Error></Errors><RequestID>r</RequestID></Response>`)) // nosemgrep
+			return
+		}
+		body := `<instanceId>i-self</instanceId>`
+		if f.attr != "" {
+			body += `<instanceInitiatedShutdownBehavior><value>` + f.attr + `</value></instanceInitiatedShutdownBehavior>`
+		}
+		_, _ = w.Write([]byte(`<DescribeInstanceAttributeResponse ` + ns + `><requestId>r</requestId>` + body + `</DescribeInstanceAttributeResponse>`)) // nosemgrep
 	case "ModifyInstanceAttribute":
 		f.modified = append(f.modified, form)
 		if f.modifyErr != "" {
@@ -214,6 +231,8 @@ func TestConfigLifecycleAgreesWithTheLaunchsReading(t *testing.T) {
 		{"spawn:ttl": "8h"},
 		{"spawn:on-complete": "terminate"},
 		{"spawn:on-complete": "Stop"},
+		{"spawn:on-complete": " stop "},
+		{"spawn:on-complete": "terminate\n"},
 		{"spawn:on-complete": "hibernate"},
 		{"spawn:on-complete": "exit"},
 		{"spawn:on-complete": "snapshot"},
@@ -235,5 +254,40 @@ func TestConfigLifecycleAgreesWithTheLaunchsReading(t *testing.T) {
 		if got, want := cfg.Lifecycle(), shutdownbehavior.FromTags(tags); got != want {
 			t.Errorf("tags %v: spored reads %+v, the launch %+v", tags, got, want)
 		}
+	}
+}
+
+// ShutdownBehavior reads the attribute, and only it, of this instance.
+func TestEC2Provider_ShutdownBehavior(t *testing.T) {
+	for _, v := range []string{"stop", "terminate"} {
+		f := &shutdownEC2{attr: v}
+		got, err := shutdownProvider(t, f).ShutdownBehavior(context.Background())
+		if err != nil || string(got) != v {
+			t.Errorf("read %q: got %q, %v", v, got, err)
+		}
+		f.mu.Lock()
+		sent := f.attrRead
+		f.mu.Unlock()
+		if sent.Get("InstanceId") != "i-self" || sent.Get("Attribute") != "instanceInitiatedShutdownBehavior" {
+			t.Errorf("DescribeInstanceAttribute sent %v, want i-self's instanceInitiatedShutdownBehavior", sent)
+		}
+	}
+	for name, f := range map[string]*shutdownEC2{
+		"refused":       {readErr: "UnauthorizedOperation"},
+		"no value":      {},
+		"another value": {attr: "hibernate"},
+	} {
+		if got, err := shutdownProvider(t, f).ShutdownBehavior(context.Background()); err == nil {
+			t.Errorf("%s: read %q with no error", name, got)
+		}
+	}
+}
+
+// spored trims spawn:on-complete as the launch does (#1695), so an action
+// with stray space is the one both act on.
+func TestConfigFromTagsTrimsOnComplete(t *testing.T) {
+	cfg, _ := configFromTags([]types.TagDescription{{Key: aws.String("spawn:on-complete"), Value: aws.String(" stop\n")}})
+	if cfg.OnComplete != "stop" {
+		t.Errorf("OnComplete = %q, want %q", cfg.OnComplete, "stop")
 	}
 }

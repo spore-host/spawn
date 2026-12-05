@@ -109,17 +109,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     volumes that delete on termination. `spawn stop`, `spawn hibernate`,
     `spawn start` and spored's own stops go through the EC2 API, which the
     setting doesn't affect.
-  - **A lifecycle changed after launch keeps the setting in step.** When
-    `spored config set on-complete`, `idle-timeout` or `hibernate` moves the
-    lifecycle between one that stops and one that terminates, spored updates
-    the instance's shutdown behaviour. `spored-instance-role`, the role a
-    launch that names no IAM uses, gains a grant for exactly that:
-    `ec2:ModifyInstanceAttribute` on the instance itself, for
-    `InstanceInitiatedShutdownBehavior` only. Roles built from the spored
-    baseline, such as the `spawn-instance-*` roles of a launch with custom
-    IAM, don't have it yet (#1706). There spored logs the refusal once, with
-    the command to run. EC2 doesn't let a Spot instance's setting change after
-    launch, so a Spot spore keeps what its launch set.
+  - **spored keeps the setting in step with the lifecycle.** When it starts,
+    and whenever `spored config set on-complete`, `idle-timeout` or
+    `hibernate` moves the lifecycle between one that stops and one that
+    terminates, spored reads the instance's shutdown behaviour and sets it if
+    it doesn't match. That also corrects a spore launched before this release
+    once its spored is upgraded. It runs in the background, after
+    `spored config set` has its answer. `spored-instance-role`, the role a
+    launch that names no IAM uses, gains grants for exactly that, on the
+    instance itself: `ec2:DescribeInstanceAttribute`, and
+    `ec2:ModifyInstanceAttribute` for `InstanceInitiatedShutdownBehavior`
+    only. Roles built from the spored baseline, such as the `spawn-instance-*`
+    roles of a launch with custom IAM, don't have them yet (#1706). There
+    spored assumes the launch's setting, says so once, and logs a refused
+    change with the command to run. EC2 doesn't let a Spot instance's setting
+    change after launch, so a Spot spore keeps what its launch set.
+  - spored now reads `spawn:on-complete` with surrounding space trimmed, as
+    the launch already did.
   - The retire message and the VPC Block Public Access refusal now say what
     the shutdown does in each case.
 

@@ -475,7 +475,7 @@ func TestParseVersionedPolicyName(t *testing.T) {
 func TestSporedPolicySchemaPinsTheDocuments(t *testing.T) {
 	const pinnedSchema = 4
 	pins := map[string]string{
-		"sporedDCVRolePolicy (spored-policy)":            "19fe4fec96f6f30d0be9849cc486748314316f689fe01e1f72ef174a3da6f6ef",
+		"sporedDCVRolePolicy (spored-policy)":            "53d8a2383c64323d9bb0502a3d51def3008162d7578998b57e178a0ec90c6c49",
 		"spored baseline (spored-baseline-policy)":       "46fd6e493f4b1449474bf2beda016347e11387e7c0866e5cb5faa71807a88d21",
 		"nested-spawn baseline (spored-baseline-policy)": "7a183ec73eb1e0c6910317655e48518ce553a7990dab7811e3a435d6505f3b23",
 	}

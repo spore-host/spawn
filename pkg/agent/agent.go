@@ -2194,7 +2194,8 @@ func (a *Agent) refreshConfigFromTags(ctx context.Context) {
 	}
 	if fresh, err := a.provider.GetConfig(ctx); err == nil && fresh != nil {
 		a.setConfig(fresh)
-		a.syncShutdownBehavior(ctx)
+		// Off the monitor loop: it makes AWS calls (#1695, #65).
+		a.requestShutdownSync(ctx)
 	}
 }
 
@@ -2864,10 +2865,6 @@ func (a *Agent) Reload(ctx context.Context) error {
 
 	// Update config (but keep startTime - TTL is absolute)
 	a.setConfig(newConfig)
-	// A reload is how `spored config set` reaches the daemon, and on-complete,
-	// idle-timeout and hibernate can each move the lifecycle between one that
-	// stops and one that terminates (#1695).
-	a.syncShutdownBehavior(ctx)
 
 	log.Printf("Configuration reloaded successfully")
 	log.Printf("New config: TTL=%v, IdleTimeout=%v, OnComplete=%s, Hibernate=%v",

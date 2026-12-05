@@ -19,11 +19,15 @@ import (
 // (#1695). The launch sets it from the lifecycle the instance starts with;
 // `spored config set on-complete|idle-timeout|hibernate`, or an edit of the
 // tags, can move the lifecycle between one that stops and one that
-// terminates, and spored then sets it again. spored type-asserts for it, so a
+// terminates, and the launch may predate #1695. spored reads the attribute
+// and sets it when it does not match. spored type-asserts for it, so a
 // provider without one (local) has nothing to keep.
 type ShutdownBehaviorSetter interface {
 	// ShutdownFacts reports what decides the behaviour beyond the tags.
 	ShutdownFacts(ctx context.Context) (ShutdownFacts, error)
+	// ShutdownBehavior reads the instance's InstanceInitiatedShutdownBehavior
+	// as EC2 has it now.
+	ShutdownBehavior(ctx context.Context) (shutdownbehavior.Behavior, error)
 	// SetShutdownBehavior sets the instance's InstanceInitiatedShutdownBehavior.
 	SetShutdownBehavior(ctx context.Context, b shutdownbehavior.Behavior) error
 }
@@ -51,8 +55,8 @@ func (c *Config) Lifecycle() shutdownbehavior.Lifecycle {
 	}
 }
 
-// shutdownAttrTimeout bounds each call: spored makes them on its monitor
-// loop, which must never be held by a hung API call (#65).
+// shutdownAttrTimeout bounds each call, so a hung one cannot hold the sync
+// (pkg/agent runs it off the monitor loop, #65).
 const shutdownAttrTimeout = 15 * time.Second
 
 // shutdownFactsCache holds the facts once read: they cannot change.
@@ -77,6 +81,12 @@ func (p *EC2Provider) ShutdownFacts(ctx context.Context) (ShutdownFacts, error) 
 	return f, nil
 }
 
+// ShutdownBehavior reads this instance's InstanceInitiatedShutdownBehavior,
+// with the role's ReadShutdownBehaviorOnlySelf grant (pkg/aws).
+func (p *EC2Provider) ShutdownBehavior(ctx context.Context) (shutdownbehavior.Behavior, error) {
+	return readShutdownBehavior(ctx, p.ec2Client, p.identity.InstanceID)
+}
+
 // SetShutdownBehavior sets this instance's InstanceInitiatedShutdownBehavior,
 // with the role's ShutdownBehaviorOnlySelf grant (pkg/aws).
 func (p *EC2Provider) SetShutdownBehavior(ctx context.Context, b shutdownbehavior.Behavior) error {
@@ -85,6 +95,10 @@ func (p *EC2Provider) SetShutdownBehavior(ctx context.Context, b shutdownbehavio
 
 type describeInstancesAPI interface {
 	DescribeInstances(ctx context.Context, in *ec2.DescribeInstancesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error)
+}
+
+type describeInstanceAttributeAPI interface {
+	DescribeInstanceAttribute(ctx context.Context, in *ec2.DescribeInstanceAttributeInput, optFns ...func(*ec2.Options)) (*ec2.DescribeInstanceAttributeOutput, error)
 }
 
 type modifyInstanceAttributeAPI interface {
@@ -110,6 +124,27 @@ func readShutdownFacts(ctx context.Context, api describeInstancesAPI, instanceID
 		}
 	}
 	return ShutdownFacts{}, fmt.Errorf("describe %s: EC2 returned no such instance", instanceID)
+}
+
+func readShutdownBehavior(ctx context.Context, api describeInstanceAttributeAPI, instanceID string) (shutdownbehavior.Behavior, error) {
+	ctx, cancel := context.WithTimeout(ctx, shutdownAttrTimeout)
+	defer cancel()
+	out, err := api.DescribeInstanceAttribute(ctx, &ec2.DescribeInstanceAttributeInput{
+		InstanceId: aws.String(instanceID),
+		Attribute:  types.InstanceAttributeNameInstanceInitiatedShutdownBehavior,
+	})
+	if err != nil {
+		return "", fmt.Errorf("read %s's InstanceInitiatedShutdownBehavior: %w", instanceID, err)
+	}
+	if out.InstanceInitiatedShutdownBehavior == nil {
+		return "", fmt.Errorf("read %s's InstanceInitiatedShutdownBehavior: EC2 returned none", instanceID)
+	}
+	switch b := shutdownbehavior.Behavior(aws.ToString(out.InstanceInitiatedShutdownBehavior.Value)); b {
+	case shutdownbehavior.Stop, shutdownbehavior.Terminate:
+		return b, nil
+	default:
+		return "", fmt.Errorf("read %s's InstanceInitiatedShutdownBehavior: EC2 returned %q", instanceID, b)
+	}
 }
 
 func setShutdownBehavior(ctx context.Context, api modifyInstanceAttributeAPI, instanceID string, b shutdownbehavior.Behavior) error {

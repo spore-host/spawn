@@ -1371,51 +1371,102 @@ func sporedOwnElasticIPStatementsJSON() string {
 	return strings.Join(parts, ",\n    ")
 }
 
-// sporedShutdownBehaviorStatement lets an instance set what a shutdown from
-// inside it does, and nothing else (#1695): ec2:ModifyInstanceAttribute on the
-// caller itself (aws:ARN equal to ${ec2:SourceInstanceARN}, as in
-// TerminateOnlySelf), and only on its InstanceInitiatedShutdownBehavior
-// (ec2:Attribute is the attribute a call changes). spored uses it to keep the
-// behaviour in step with the lifecycle when `spored config set` moves the
-// lifecycle between one that stops and one that terminates
-// (pkg/agent shutdown_behavior.go).
+// sporedShutdownBehaviorStatements let an instance read and set what a
+// shutdown from inside it does, and nothing else (#1695). spored reads the
+// attribute and, when the lifecycle calls for the other value, sets it
+// (pkg/agent shutdown_behavior.go). Every statement holds only for the caller
+// itself: aws:ARN equal to ${ec2:SourceInstanceARN}, as in TerminateOnlySelf.
+//
+//   - ReadShutdownBehaviorOnlySelf: ec2:DescribeInstanceAttribute. The action
+//     has no attribute condition key, so it reads any attribute of the caller,
+//     its user data among them, which the instance reads from IMDS anyway. No
+//     other instance's.
+//   - ShutdownBehaviorOnlySelf: ec2:ModifyInstanceAttribute where
+//     ec2:Attribute/InstanceInitiatedShutdownBehavior is stop or terminate.
+//     This is the documented form for a request that sets an AttributeValue
+//     member, as spored's does: the EC2 User Guide's "ec2:Attribute condition
+//     key" section filters "the complex Description object" of
+//     ModifyImageAttribute with ec2:Attribute/Description and its Value. The
+//     Service Authorization Reference lists ec2:Attribute and
+//     ec2:Attribute/${AttributeName} (both String) on ModifyInstanceAttribute's
+//     instance resource. Key names are case-insensitive in IAM; values here are
+//     case-sensitive and EC2's are lowercase.
+//   - ShutdownBehaviorOnlySelfByName: the same call matched by ec2:Attribute,
+//     which the guide documents for "the primitive Attribute property". spored
+//     sends no Attribute parameter, but a decoded authorization context
+//     reported elsewhere showed EC2 filling ec2:Attribute with
+//     "InstanceInitiatedShutdownBehavior" for this call. Either statement
+//     matching is enough, and the value is compared case-insensitively
+//     because the enum spells it instanceInitiatedShutdownBehavior. Which one
+//     EC2 evaluates is for the live IAM check before release.
 //
 // Neither value gives the instance anything it lacks: it can already stop
-// (StopOnlySelf) and terminate (TerminateOnlySelf) itself. No other attribute
-// is reachable through it: not DisableApiTermination, which would let an
-// instance refuse the TTL reaper, nor a volume's DeleteOnTermination, which
-// would leave the volume behind, nor its security groups, type or user data.
+// (StopOnlySelf) and terminate (TerminateOnlySelf) itself. Neither Modify
+// statement can match a call that changes another attribute (EC2 changes one
+// attribute per ModifyInstanceAttribute call, and each names it): not
+// DisableApiTermination, which would let an instance refuse the TTL reaper,
+// nor a volume's DeleteOnTermination, which would leave the volume behind,
+// nor its security groups, type or user data
+// (TestShutdownBehaviorGrantAuthorizesNoOtherAttribute).
 //
-// Only spored-instance-role carries it, the role every launch that names no
+// Only spored-instance-role carries them, the role every launch that names no
 // IAM uses. The spored baselines (spawn-instance-*, nested-spawn) cannot take
-// it: their inline fallback, the copy written when the caller may not create
+// them: their inline fallback, the copy written when the caller may not create
 // a managed policy, has no room left for another statement
-// (TestSporedRolesFitTheInlineLimitWhenMixed, #1706). On one of those roles
-// spored is refused when a lifecycle change calls for the other behaviour; it
-// says so once, with the command to run, and the behaviour the launch set
-// stands.
-func sporedShutdownBehaviorStatement() map[string]interface{} {
-	return map[string]interface{}{
-		"Sid":      "ShutdownBehaviorOnlySelf",
-		"Effect":   "Allow",
-		"Action":   "ec2:ModifyInstanceAttribute",
-		"Resource": "*",
-		"Condition": map[string]interface{}{
-			"StringEquals": map[string]interface{}{
-				"aws:ARN":       "${ec2:SourceInstanceARN}",
-				"ec2:Attribute": "InstanceInitiatedShutdownBehavior",
+// (TestSporedRolesFitTheInlineLimitWhenMixed, #1706). On those roles spored
+// cannot read the attribute, takes the launch's from the lifecycle it booted
+// with and says so, and is refused when a lifecycle change calls for the
+// other value.
+func sporedShutdownBehaviorStatements() []interface{} {
+	self := map[string]interface{}{"aws:ARN": "${ec2:SourceInstanceARN}"}
+	return []interface{}{
+		map[string]interface{}{
+			"Sid":       "ReadShutdownBehaviorOnlySelf",
+			"Effect":    "Allow",
+			"Action":    "ec2:DescribeInstanceAttribute",
+			"Resource":  "*",
+			"Condition": map[string]interface{}{"StringEquals": self},
+		},
+		map[string]interface{}{
+			"Sid":      sporedShutdownBehaviorSid,
+			"Effect":   "Allow",
+			"Action":   "ec2:ModifyInstanceAttribute",
+			"Resource": "*",
+			"Condition": map[string]interface{}{
+				"StringEquals": map[string]interface{}{
+					"aws:ARN": "${ec2:SourceInstanceARN}",
+					"ec2:Attribute/InstanceInitiatedShutdownBehavior": []interface{}{"stop", "terminate"},
+				},
+			},
+		},
+		map[string]interface{}{
+			"Sid":      sporedShutdownBehaviorSid + "ByName",
+			"Effect":   "Allow",
+			"Action":   "ec2:ModifyInstanceAttribute",
+			"Resource": "*",
+			"Condition": map[string]interface{}{
+				"StringEquals":           self,
+				"StringEqualsIgnoreCase": map[string]interface{}{"ec2:Attribute": "InstanceInitiatedShutdownBehavior"},
 			},
 		},
 	}
 }
 
-// sporedShutdownBehaviorStatementJSON renders it for the static DCV policy.
-func sporedShutdownBehaviorStatementJSON() string {
-	b, err := json.Marshal(sporedShutdownBehaviorStatement())
-	if err != nil {
-		panic(err) // static content; cannot fail
+// sporedShutdownBehaviorSid names the ModifyInstanceAttribute grants.
+const sporedShutdownBehaviorSid = "ShutdownBehaviorOnlySelf"
+
+// sporedShutdownBehaviorStatementsJSON renders them for the static DCV policy.
+func sporedShutdownBehaviorStatementsJSON() string {
+	sts := sporedShutdownBehaviorStatements()
+	parts := make([]string, 0, len(sts))
+	for _, st := range sts {
+		b, err := json.Marshal(st)
+		if err != nil {
+			panic(err) // static content; cannot fail
+		}
+		parts = append(parts, string(b))
 	}
-	return string(b)
+	return strings.Join(parts, ",\n    ")
 }
 
 // sporedSelfTerminateStatementJSON renders it for the static DCV policy, so the
@@ -2020,7 +2071,7 @@ var sporedDCVRolePolicy = fmt.Sprintf(`{
     %s,
     %s
   ]
-}`, sporedInstanceScopeStatementsJSON(), spawnconfig.DefaultDNSFunctionARN, sporedTLSKeyDenyJSON(), sporedHybridRegistryStatementJSON(), sporedLaunchConfigReadStatementJSON(), sporedSelfTerminateStatementJSON(), sporedOwnElasticIPStatementsJSON(), sporedShutdownBehaviorStatementJSON())
+}`, sporedInstanceScopeStatementsJSON(), spawnconfig.DefaultDNSFunctionARN, sporedTLSKeyDenyJSON(), sporedHybridRegistryStatementJSON(), sporedLaunchConfigReadStatementJSON(), sporedSelfTerminateStatementJSON(), sporedOwnElasticIPStatementsJSON(), sporedShutdownBehaviorStatementsJSON())
 
 // waitForInstanceProfile polls until the instance profile is retrievable (IAM
 // is eventually consistent after creation), or a bounded deadline passes. It
