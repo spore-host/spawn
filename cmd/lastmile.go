@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -263,7 +264,7 @@ const lastMileControlRegion = lifecyclemark.ControlRegion
 // budget.
 func lastMileOptions(cfg sdkaws.Config, account string, regions []string, lc *lifecycle.Client) lastmile.Options {
 	live := &lastMileFootprint{load: func(ctx context.Context) (*fp.Report, error) {
-		return completeFootprint(lastMileFootprintOf(ctx, cfg, account, regions, lastMileNow()))
+		return completeFootprint(lastMileFootprintOf(ctx, cfg, account, regions, lastMileNow())), nil
 	}}
 	return lastmile.Options{
 		Tool:      tags.ToolSpawn,
@@ -310,20 +311,37 @@ func lastMileVisibility(ctx context.Context, cfg sdkaws.Config, account string, 
 	return true, lastMileActivity(cfg, account)
 }
 
-// completeFootprint is rep when the footprint has no gap, and otherwise an
-// error naming them, so the last mile makes no plan from it (spawn#1689): a
-// listing that failed where its rows can keep a resource leaves the plan
-// blind to what it would have kept, and the reaper's account-idle sweep and
-// `spawn teardown --plan` hold such a plan too.
-func completeFootprint(rep *fp.Report, gaps []spawnaws.FootprintGap) (*fp.Report, error) {
-	if len(gaps) == 0 {
-		return rep, nil
+// completeFootprint is rep, less the resources of every scope a gap holds
+// (spawn#1689), so the last mile plans no scope blind: a listing that failed
+// where its rows can keep a resource leaves that scope's plan unable to see
+// what it would have kept. A gap holds its own region and the global scope,
+// as the reaper's account-idle sweep holds them (incompleteHold). The scopes
+// held, and why, are a warning on the report, which lastmile logs.
+func completeFootprint(rep *fp.Report, gaps []spawnaws.FootprintGap) *fp.Report {
+	if len(gaps) == 0 || rep == nil {
+		return rep
 	}
+	held := map[string]bool{fs.RegionGlobal: true}
 	var why []string
 	for _, g := range gaps {
+		held[g.Region] = true
 		why = append(why, g.Warning)
 	}
-	return nil, fmt.Errorf("the footprint is incomplete, so no plan is made from it: %s", strings.Join(why, "; "))
+	out := *rep
+	out.Resources = nil
+	for _, r := range rep.Resources {
+		if !held[r.Region] {
+			out.Resources = append(out.Resources, r)
+		}
+	}
+	scopes := make([]string, 0, len(held))
+	for sc := range held {
+		scopes = append(scopes, sc)
+	}
+	sort.Strings(scopes)
+	out.Warnings = append(append([]string(nil), rep.Warnings...), fmt.Sprintf("the footprint is incomplete, so no plan is made for %s: %s",
+		strings.Join(scopes, ", "), strings.Join(why, "; ")))
+	return &out
 }
 
 // lastMileFootprint is spawn's footprint of every region, read at most once

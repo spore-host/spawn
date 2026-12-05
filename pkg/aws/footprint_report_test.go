@@ -464,12 +464,13 @@ func slicesContain(xs []string, s string) bool {
 // spawn#1689: the physical IDs a stack's resources carry, per type.
 func TestListedStackOwns(t *testing.T) {
 	st := listedStack{arn: "arn:aws:cloudformation:us-east-1:" + fpAcct + ":stack/spawn-x/1", name: "spawn-x", region: "us-east-1", resources: []stackResource{
-		{fs.TypeRole, "spawn-r"},
-		{fs.TypeManagedPolicy, "arn:aws:iam::" + fpAcct + ":policy/spore-host/spawn-p"},
-		{fs.TypeQueue, "https://sqs.us-east-1.amazonaws.com/" + fpAcct + "/spawn-q"},
-		{fs.TypeRule, "spawn-bus|spawn-rule"},
-		{fs.TypeSecurityGroup, "sg-1"},
-		{fs.TypeFunction, ""},
+		{typ: fs.TypeRole, physical: "spawn-r"},
+		{typ: fs.TypeManagedPolicy, physical: "arn:aws:iam::" + fpAcct + ":policy/spore-host/spawn-p"},
+		{typ: fs.TypeQueue, physical: "https://sqs.us-east-1.amazonaws.com/" + fpAcct + "/spawn-q"},
+		{typ: fs.TypeRule, physical: "spawn-bus|spawn-rule"},
+		{typ: fs.TypeRule, physical: "spawn-default-rule"},
+		{typ: fs.TypeSecurityGroup, physical: "sg-1"},
+		{typ: fs.TypeFunction, physical: ""},
 	}}
 	for _, c := range []struct {
 		r    footprint.Resource
@@ -479,6 +480,12 @@ func TestListedStackOwns(t *testing.T) {
 		{footprint.Resource{ARN: "arn:aws:iam::" + fpAcct + ":policy/spore-host/spawn-p", Type: fs.TypeManagedPolicy, Region: fs.RegionGlobal, Name: "spawn-p"}, true},
 		{footprint.Resource{ARN: "arn:aws:sqs:us-east-1:" + fpAcct + ":spawn-q", Type: fs.TypeQueue, Region: "us-east-1", Name: "spawn-q"}, true},
 		{footprint.Resource{ARN: "arn:aws:events:us-east-1:" + fpAcct + ":rule/spawn-bus/spawn-rule", Type: fs.TypeRule, Region: "us-east-1", Name: "spawn-rule"}, true},
+		// #1689 review: a rule is its bus and name. The same name on
+		// another bus is not the stack's; no "|" is the default bus.
+		{footprint.Resource{ARN: "arn:aws:events:us-east-1:" + fpAcct + ":rule/other-bus/spawn-rule", Type: fs.TypeRule, Region: "us-east-1", Name: "spawn-rule"}, false},
+		{footprint.Resource{ARN: "arn:aws:events:us-east-1:" + fpAcct + ":rule/spawn-rule", Type: fs.TypeRule, Region: "us-east-1", Name: "spawn-rule"}, false},
+		{footprint.Resource{ARN: "arn:aws:events:us-east-1:" + fpAcct + ":rule/spawn-default-rule", Type: fs.TypeRule, Region: "us-east-1", Name: "spawn-default-rule"}, true},
+		{footprint.Resource{ARN: "arn:aws:events:us-east-1:" + fpAcct + ":rule/spawn-bus/spawn-default-rule", Type: fs.TypeRule, Region: "us-east-1", Name: "spawn-default-rule"}, false},
 		{footprint.Resource{ARN: "arn:aws:ec2:us-east-1:" + fpAcct + ":security-group/sg-1", Type: fs.TypeSecurityGroup, Region: "us-east-1", Name: "spawn-dcv"}, true},
 		// Another region's is not this stack's; nor another type's; nor
 		// one whose physical ID the stack does not know.
@@ -489,5 +496,115 @@ func TestListedStackOwns(t *testing.T) {
 		if got := st.owns(c.r); got != c.want {
 			t.Errorf("%s: owns = %v, want %v", c.r.ARN, got, c.want)
 		}
+	}
+}
+
+// spawn#1689 review: only a stack that exists, and can still remove what it
+// made, keeps it. What a failed stack made, what its stack could not
+// delete, and what a deleted stack left are litter, saying why, so teardown
+// can remove them; a stack ID in a region not scanned holds the plan; and a
+// stack-made bucket holding user data keeps its user-data reason.
+func TestFootprintStackLinksOnlyWhatItCanStillOwn(t *testing.T) {
+	const crossStack = "arn:aws:cloudformation:us-east-1:" + fpAcct + ":stack/spawn-reaper-crossaccount/2"
+	const failedStack = "arn:aws:cloudformation:us-east-1:" + fpAcct + ":stack/spawn-old/5"
+	const goneStack = "arn:aws:cloudformation:us-east-1:" + fpAcct + ":stack/spawn-gone/6"
+	const westStack = "arn:aws:cloudformation:us-west-2:" + fpAcct + ":stack/spawn-west/7"
+	// Not named like spore.host's, so not listed, but it exists, failed.
+	const theirsFailed = "arn:aws:cloudformation:us-east-1:" + fpAcct + ":stack/theirs-failed/9"
+	base := fpAccount(t)
+	c := NewClientFromConfig(sdkanswer.Config("us-east-1", func(service, op string, in any) (any, error) {
+		switch service + "." + op {
+		case "CloudFormation.DescribeStacks":
+			out, _ := base(service, op, in)
+			d := *out.(*cloudformation.DescribeStacksOutput)
+			d.Stacks = append(append([]cfntypes.Stack(nil), d.Stacks...), cfntypes.Stack{StackName: aws.String("spawn-old"), StackId: aws.String(failedStack),
+				StackStatus: cfntypes.StackStatusDeleteFailed}, cfntypes.Stack{StackName: aws.String("theirs-failed"), StackId: aws.String(theirsFailed),
+				StackStatus: cfntypes.StackStatusRollbackFailed})
+			return &d, nil
+		case "CloudFormation.ListStackResources":
+			switch aws.ToString(in.(*cloudformation.ListStackResourcesInput).StackName) {
+			case crossStack:
+				return &cloudformation.ListStackResourcesOutput{StackResourceSummaries: []cfntypes.StackResourceSummary{
+					// Could not delete it: it blocks the stack's delete.
+					{ResourceType: aws.String(fs.TypeSecurityGroup), PhysicalResourceId: aws.String("sg-idle"), ResourceStatus: cfntypes.ResourceStatusDeleteFailed},
+					// Holds user data.
+					{ResourceType: aws.String(fs.TypeBucket), PhysicalResourceId: aws.String("spawn-results-" + fpAcct + "-us-east-1"),
+						ResourceStatus: cfntypes.ResourceStatusCreateComplete},
+				}}, nil
+			case failedStack:
+				return &cloudformation.ListStackResourcesOutput{StackResourceSummaries: []cfntypes.StackResourceSummary{
+					{ResourceType: aws.String(fs.TypeRole), PhysicalResourceId: aws.String("spawn-instance-idle"), ResourceStatus: cfntypes.ResourceStatusDeleteFailed},
+				}}, nil
+			}
+		}
+		return base(service, op, in)
+	}))
+	in := fpInput()
+	// The volume was made by a stack that no longer exists; a key pair by
+	// one in a region not scanned.
+	in.Tagged[1].Tags = spawnT(cfnStackIDTag, goneStack)
+	in.Tagged = append(in.Tagged, ManagedResource{ARN: "arn:aws:ec2:us-east-1:" + fpAcct + ":key-pair/key-0123456789abcdef0", Service: "ec2",
+		ResourceType: "key-pair", ID: "key-0123456789abcdef0", Region: "us-east-1", Tags: spawnT(cfnStackIDTag, westStack)},
+		ManagedResource{ARN: "arn:aws:ec2:us-east-1:" + fpAcct + ":key-pair/key-0123456789abcdef1", Service: "ec2",
+			ResourceType: "key-pair", ID: "key-0123456789abcdef1", Region: "us-east-1", Tags: spawnT(cfnStackIDTag, theirsFailed)})
+	rep, gaps := c.FootprintReportWithGaps(context.Background(), in)
+	by := map[string]footprint.Resource{}
+	for _, r := range rep.Resources {
+		by[r.ARN] = r
+	}
+	for arn, want := range map[string]struct {
+		class     footprint.Class
+		deletable bool
+		reason    string
+	}{
+		"arn:aws:iam::" + fpAcct + ":role/spawn-instance-idle":              {footprint.ClassLitter, true, "its stack spawn-old is DELETE_FAILED: teardown may delete it"},
+		"arn:aws:ec2:us-east-1:" + fpAcct + ":security-group/sg-idle":       {footprint.ClassLitter, true, "its stack spawn-reaper-crossaccount could not delete it (DELETE_FAILED)"},
+		"arn:aws:ec2:us-east-1:" + fpAcct + ":volume/vol-0123456789abcdef0": {footprint.ClassLitter, true, "its stack " + goneStack + " no longer exists"},
+		"arn:aws:s3:::spawn-results-" + fpAcct + "-us-east-1":               {footprint.ClassUserData, false, "user-data"},
+	} {
+		r := by[arn]
+		if r.Class != want.class || r.Deletable != want.deletable || !strings.Contains(r.Reason, want.reason) {
+			t.Errorf("%s: class %s deletable %v (%s), want %s %v saying %q", arn, r.Class, r.Deletable, r.Reason, want.class, want.deletable, want.reason)
+		}
+	}
+	for _, stack := range []string{crossStack, failedStack} {
+		for _, d := range by[stack].DependsOn {
+			if strings.Contains(d, "sg-idle") || strings.Contains(d, "spawn-instance-idle") {
+				t.Errorf("%s depends on %s, which it cannot remove: a kept stack would keep it", stack, d)
+			}
+		}
+	}
+	// Another stack's, failed: not kept for it.
+	if k := by["arn:aws:ec2:us-east-1:"+fpAcct+":key-pair/key-0123456789abcdef1"]; k.Class == footprint.ClassPermanent ||
+		!strings.Contains(k.Reason, "its stack theirs-failed is ROLLBACK_FAILED") {
+		t.Errorf("a key pair a failed stack made: %s (%s)", k.Class, k.Reason)
+	}
+	// The unscanned stack's key pair: not called permanent; its plan held.
+	key := by["arn:aws:ec2:us-east-1:"+fpAcct+":key-pair/key-0123456789abcdef0"]
+	if key.Class == footprint.ClassPermanent {
+		t.Errorf("a key pair made by a stack in an unscanned region is permanent: %s", key.Reason)
+	}
+	held := false
+	for _, g := range gaps {
+		held = held || (g.Region == "us-east-1" && strings.Contains(g.Warning, westStack) && strings.Contains(g.Warning, "us-west-2, which was not scanned"))
+	}
+	if !held {
+		t.Errorf("gaps %+v do not hold the key pair's plan", gaps)
+	}
+}
+
+// spawn#1689 review: with its region's stacks unlisted, a stack ID cannot be
+// judged either way: not permanent, and the region's gap holds the plan.
+func TestFootprintStackTagWithTheStacksUnlisted(t *testing.T) {
+	in := fpInput()
+	in.Tagged[1].Tags = spawnT(cfnStackIDTag, "arn:aws:cloudformation:us-east-1:"+fpAcct+":stack/spawn-maybe/8")
+	rep, gaps := failing(t, call("CloudFormation", "DescribeStacks")).footprintReport(context.Background(), in)
+	for _, r := range rep.Resources {
+		if r.ARN == "arn:aws:ec2:us-east-1:"+fpAcct+":volume/vol-0123456789abcdef0" && (r.Class == footprint.ClassPermanent || strings.Contains(r.Reason, "no longer exists")) {
+			t.Errorf("the volume, its stack unknown: %s (%s)", r.Class, r.Reason)
+		}
+	}
+	if len(gaps) == 0 || gaps[0].Region != "us-east-1" {
+		t.Errorf("gaps %+v, want the stacks listing's", gaps)
 	}
 }

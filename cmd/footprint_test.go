@@ -106,12 +106,21 @@ func TestFootprintKeepsTheScansGaps(t *testing.T) {
 		t.Fatalf("gaps %+v lack the role listing that failed", gaps)
 	}
 	var out strings.Builder
-	renderFootprintGaps(&out, gaps)
+	renderFootprintGaps(&out, gaps, nil)
 	if !strings.Contains(out.String(), "Incomplete (") || !strings.Contains(out.String(), "'spawn teardown --plan' refuses a plan made now") {
 		t.Errorf("the human view:\n%s", out.String())
 	}
+	// #1689 review: one already under "Could not read" is counted, not
+	// printed twice.
+	two := []aws.FootprintGap{{Region: "global", Warning: "iam roles: denied"}, {Region: "us-east-1", Warning: "us-east-1: cloudformation stacks: denied"}}
 	out.Reset()
-	renderFootprintGaps(&out, nil)
+	renderFootprintGaps(&out, two, []string{"iam roles: denied"})
+	if got := out.String(); strings.Count(got, "iam roles: denied") != 0 || !strings.Contains(got, "Incomplete (2)") ||
+		!strings.Contains(got, `1 of them under "Could not read" above`) || !strings.Contains(got, "us-east-1: cloudformation stacks: denied") {
+		t.Errorf("gaps already printed:\n%s", got)
+	}
+	out.Reset()
+	renderFootprintGaps(&out, nil, nil)
 	if out.Len() != 0 {
 		t.Errorf("a complete footprint printed %q", out.String())
 	}

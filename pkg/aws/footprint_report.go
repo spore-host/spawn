@@ -112,7 +112,11 @@ func (c *Client) footprintReport(ctx context.Context, in FootprintInput) (*footp
 	if now.IsZero() {
 		now = time.Now()
 	}
-	b := &fpBuilder{c: c, account: in.Account, byARN: map[string]int{}, facts: map[string]*fs.Facts{}}
+	b := &fpBuilder{c: c, account: in.Account, byARN: map[string]int{}, facts: map[string]*fs.Facts{},
+		stackStatus: map[string]string{}, stacksListed: map[string]bool{}, scanned: map[string]bool{}}
+	for _, r := range in.Regions {
+		b.scanned[r] = true
+	}
 	b.warn(in.Notes...)
 	b.gaps = append(b.gaps, in.gaps...)
 
@@ -230,6 +234,12 @@ type fpBuilder struct {
 	gaps     []FootprintGap
 	// stacks are the stacks listed, with what each made (linkStacks).
 	stacks []listedStack
+	// stackStatus is every stack a listing returned, spore.host's or not,
+	// by ARN: its status. stacksListed are the regions whose listing
+	// completed, and scanned every region scanned (linkStacks).
+	stackStatus  map[string]string
+	stacksListed map[string]bool
+	scanned      map[string]bool
 	// What the IAM and bucket passes need beyond the resource itself.
 	profileRoles map[string][]string // profile ARN -> role ARNs
 	bucketRegion map[string]string
@@ -531,6 +541,7 @@ func (b *fpBuilder) scanStacks(ctx context.Context, region string) {
 		}
 		for _, st := range page.Stacks {
 			name := aws.ToString(st.StackName)
+			b.stackStatus[aws.ToString(st.StackId)] = string(st.StackStatus)
 			if !matchesFootprintName(name) {
 				continue
 			}
@@ -539,8 +550,8 @@ func (b *fpBuilder) scanStacks(ctx context.Context, region string) {
 				tags[aws.ToString(t.Key)] = aws.ToString(t.Value)
 			}
 			f := b.add(footprint.Resource{ARN: aws.ToString(st.StackId), Type: fs.TypeStack, Region: region, Name: name, Tags: tags})
-			b.listStackResources(ctx, cf, region, aws.ToString(st.StackId), name)
 			status := string(st.StackStatus)
+			b.listStackResources(ctx, cf, region, aws.ToString(st.StackId), name, status)
 			switch {
 			case strings.HasSuffix(status, "_IN_PROGRESS"):
 				f.InUse = "stack is " + status
@@ -550,6 +561,9 @@ func (b *fpBuilder) scanStacks(ctx context.Context, region string) {
 			}
 		}
 	}
+	// Complete: a stack ID it did not return is a stack that no longer
+	// exists (linkStacks).
+	b.stacksListed[region] = true
 }
 
 // stackResourcesAPI is the slice of CloudFormation listStackResources reads.
@@ -557,22 +571,23 @@ type stackResourcesAPI interface {
 	ListStackResources(ctx context.Context, in *cloudformation.ListStackResourcesInput, optFns ...func(*cloudformation.Options)) (*cloudformation.ListStackResourcesOutput, error)
 }
 
-// listedStack is a stack the footprint listed, and the resources it made.
+// listedStack is a stack the footprint listed, its status, and the
+// resources it made.
 type listedStack struct {
-	arn, name, region string
-	resources         []stackResource
+	arn, name, region, status string
+	resources                 []stackResource
 }
 
-// stackResource is one resource a stack made: its CloudFormation type and
-// physical ID (a name, an ID, an ARN or, for a queue, its URL).
-type stackResource struct{ typ, physical string }
+// stackResource is one resource a stack made: its CloudFormation type,
+// physical ID (a name, an ID, an ARN or, for a queue, its URL) and status.
+type stackResource struct{ typ, physical, status string }
 
 // listStackResources records the resources the stack arn made
 // (ListStackResources), for linkStacks. One the stack has deleted
 // (DELETE_COMPLETE) is no longer its. A listing that fails is a gap in
 // region's plan and the global one (spawn#1689).
-func (b *fpBuilder) listStackResources(ctx context.Context, api stackResourcesAPI, region, arn, name string) {
-	st := listedStack{arn: arn, name: name, region: region}
+func (b *fpBuilder) listStackResources(ctx context.Context, api stackResourcesAPI, region, arn, name, status string) {
+	st := listedStack{arn: arn, name: name, region: region, status: status}
 	p := cloudformation.NewListStackResourcesPaginator(api, &cloudformation.ListStackResourcesInput{StackName: aws.String(arn)})
 	for p.HasMorePages() {
 		page, err := p.NextPage(ctx)
@@ -585,7 +600,8 @@ func (b *fpBuilder) listStackResources(ctx context.Context, api stackResourcesAP
 			if r.ResourceStatus == cftypes.ResourceStatusDeleteComplete {
 				continue
 			}
-			st.resources = append(st.resources, stackResource{typ: aws.ToString(r.ResourceType), physical: aws.ToString(r.PhysicalResourceId)})
+			st.resources = append(st.resources, stackResource{typ: aws.ToString(r.ResourceType), physical: aws.ToString(r.PhysicalResourceId),
+				status: string(r.ResourceStatus)})
 		}
 	}
 	// Kept even when the listing failed: the aws:cloudformation:stack-id
@@ -602,9 +618,23 @@ const cfnStackIDTag = "aws:cloudformation:stack-id"
 // dependency of the stack's row, so a plan that keeps the stack (no pattern
 // deletes a stack) skips it; and its Facts.Stack classes it permanent,
 // which holds across planners that plan one scope at a time, where a
-// regional stack's row is not in the global plan of the role it made. A
-// resource tagged with the stack ID of a stack the footprint did not list
-// (another tool's, or one whose listing failed) is the stack's all the same.
+// regional stack's row is not in the global plan of the role it made.
+//
+// What a stack cannot be relied on to remove is not kept with it (#1689
+// review), so teardown can, and the reason says why:
+//
+//   - what a failed stack made (failedStackStatus: a delete or rollback
+//     that did not finish), or what its stack could not delete
+//     (DELETE_FAILED): it blocks the stack's delete, which can be retried
+//     once it is gone;
+//   - what a stack that no longer exists left (a retained resource): its
+//     stack-id tag names a stack in a region whose listing completed and
+//     did not return it.
+//
+// A stack-id tag naming a stack the listing returned but the footprint did
+// not list (another tool's or a user's) is that stack's: permanent, with no
+// row to depend on. One naming a stack in a region not scanned cannot be
+// judged: a gap holds the resource's plan rather than calling it either.
 func (b *fpBuilder) linkStacks() {
 	byARN := map[string]*listedStack{}
 	for i := range b.stacks {
@@ -615,38 +645,90 @@ func (b *fpBuilder) linkStacks() {
 		if r.Type == fs.TypeStack {
 			continue
 		}
+		f := b.facts[r.ARN]
 		var owner *listedStack
+		var made stackResource
 		if id := r.Tags[cfnStackIDTag]; id != "" {
-			if st := byARN[id]; st != nil {
-				owner = st
-			} else if _, name := identify(id); name != "" {
-				b.facts[r.ARN].Stack = name
+			owner = byARN[id]
+			if owner == nil {
+				b.unlistedStack(r, f, id)
 				continue
 			}
 		}
-		for j := 0; owner == nil && j < len(b.stacks); j++ {
-			if b.stacks[j].owns(*r) {
-				owner = &b.stacks[j]
+		for j := 0; j < len(b.stacks); j++ {
+			if sr, ok := b.stacks[j].find(*r); ok && (owner == nil || owner == &b.stacks[j]) {
+				owner, made = &b.stacks[j], sr
+				break
 			}
 		}
-		if owner == nil {
+		switch {
+		case owner == nil:
+			continue
+		case failedStackStatus[owner.status]:
+			f.Litter = fmt.Sprintf("its stack %s is %s: teardown may delete it, so that the stack's delete can be retried", owner.name, owner.status)
+			continue
+		case made.status == string(cftypes.ResourceStatusDeleteFailed):
+			f.Litter = fmt.Sprintf("its stack %s could not delete it (DELETE_FAILED): teardown may, so that the stack's delete can be retried", owner.name)
 			continue
 		}
-		b.facts[r.ARN].Stack = owner.name
+		f.Stack = owner.name
 		if si, ok := b.byARN[owner.arn]; ok && !slices.Contains(b.res[si].DependsOn, r.ARN) {
 			b.res[si].DependsOn = append(b.res[si].DependsOn, r.ARN)
 		}
 	}
 }
 
-// owns reports whether one of the stack's resources is r: the same type, in
-// the stack's region (or global, for IAM), and a physical ID that is r's
-// ARN, its name, the ID its ARN ends in or, for a queue, the last part of
-// its URL, and for an EventBridge rule on a custom bus, the part after
-// "bus|".
+// unlistedStack judges r, tagged with the ID of a stack the footprint did
+// not list (linkStacks).
+func (b *fpBuilder) unlistedStack(r *footprint.Resource, f *fs.Facts, id string) {
+	_, name := identify(id)
+	region := ""
+	if parts := strings.SplitN(id, ":", 5); len(parts) == 5 {
+		region = parts[3]
+	}
+	status, exists := b.stackStatus[id]
+	switch {
+	case exists && failedStackStatus[status]:
+		f.Litter = fmt.Sprintf("its stack %s is %s: teardown may delete it, so that the stack's delete can be retried", name, status)
+	case exists:
+		f.Stack = name
+	case b.stacksListed[region]:
+		f.Litter = fmt.Sprintf("its stack %s no longer exists", id)
+	case !b.scanned[region]:
+		b.gap(r.Region, fmt.Sprintf("%s: %s %s: made by the CloudFormation stack %s, in %s, which was not scanned, so whether the stack "+
+			"still owns it is unknown", orGlobal(r.Region), r.Type, r.Name, id, orUnknownRegion(region)))
+	}
+	// Otherwise its region's stack listing failed, a gap already.
+}
+
+func orGlobal(region string) string {
+	if region == "" {
+		return fs.RegionGlobal
+	}
+	return region
+}
+
+func orUnknownRegion(region string) string {
+	if region == "" {
+		return "a region its ID does not name"
+	}
+	return region
+}
+
+// owns reports whether one of the stack's resources is r (find).
 func (s listedStack) owns(r footprint.Resource) bool {
+	_, ok := s.find(r)
+	return ok
+}
+
+// find is the stack's resource that is r: the same type, in the stack's
+// region (or global, for IAM), and a physical ID that is r's ARN, its name
+// or the ID its ARN ends in; for a queue, its URL's last part; for an
+// EventBridge rule, "bus|rule" (or "rule", on the default bus) against the
+// bus and name in r's ARN.
+func (s listedStack) find(r footprint.Resource) (stackResource, bool) {
 	if r.Region != s.region && r.Region != fs.RegionGlobal {
-		return false
+		return stackResource{}, false
 	}
 	_, short := identify(r.ARN)
 	for _, sr := range s.resources {
@@ -658,13 +740,44 @@ func (s listedStack) owns(r footprint.Resource) bool {
 		case fs.TypeQueue:
 			id = id[strings.LastIndexByte(id, '/')+1:]
 		case fs.TypeRule:
-			id = id[strings.LastIndexByte(id, '|')+1:]
+			if ruleOf(id) == ruleARNOf(r.ARN) {
+				return sr, true
+			}
+			continue
 		}
 		if id == r.ARN || id == r.Name || id == short {
-			return true
+			return sr, true
 		}
 	}
-	return false
+	return stackResource{}, false
+}
+
+// eventRule is an EventBridge rule's bus and name.
+type eventRule struct{ bus, name string }
+
+// ruleOf is a rule's physical ID: "bus|rule", or "rule" on the default bus.
+func ruleOf(physical string) eventRule {
+	if bus, name, ok := strings.Cut(physical, "|"); ok {
+		return eventRule{bus, name}
+	}
+	return eventRule{"default", physical}
+}
+
+// ruleARNOf is a rule ARN's bus and name: rule/bus/name, or rule/name on
+// the default bus. The zero value for an ARN that is not a rule's.
+func ruleARNOf(arn string) eventRule {
+	parts := strings.SplitN(arn, ":", 6)
+	if len(parts) < 6 {
+		return eventRule{}
+	}
+	rest, ok := strings.CutPrefix(parts[5], "rule/")
+	if !ok || rest == "" {
+		return eventRule{}
+	}
+	if bus, name, ok := strings.Cut(rest, "/"); ok {
+		return eventRule{bus, name}
+	}
+	return eventRule{"default", rest}
 }
 
 // PipelineTopicPrefix starts the SNS topics the pipeline orchestrator

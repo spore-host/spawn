@@ -48,9 +48,10 @@ AMIs (calque's, so never spawn's to delete).
   class      permanent (the two pieces of account setup: the boundary and the
              user lifecycle policy; spore-host:permanent, role=service, the
              infra account; anything a CloudFormation stack made, which the
-             stack owns), user-data (results, AMIs, snapshots, a user's key
-             or Elastic IP), active (in use now), residue (spawn's machinery),
-             litter (the rest)
+             stack owns, unless the stack failed or could not delete it),
+             user-data (results, AMIs, snapshots, a user's key or Elastic IP),
+             active (in use now), residue (spawn's machinery), litter (the
+             rest, a deleted stack's leftovers among it)
 
 A listing that fails where what it lists can keep a resource (a stack and
 what it made, roles, instance profiles, attachments, what instances use)

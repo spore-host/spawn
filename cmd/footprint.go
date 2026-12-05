@@ -72,9 +72,10 @@ AMIs (calque's, so never spawn's to delete).
   class      permanent (the two pieces of account setup: the boundary and the
              user lifecycle policy; spore-host:permanent, role=service, the
              infra account; anything a CloudFormation stack made, which the
-             stack owns), user-data (results, AMIs, snapshots, a user's key
-             or Elastic IP), active (in use now), residue (spawn's machinery),
-             litter (the rest)
+             stack owns, unless the stack failed or could not delete it),
+             user-data (results, AMIs, snapshots, a user's key or Elastic IP),
+             active (in use now), residue (spawn's machinery), litter (the
+             rest, a deleted stack's leftovers among it)
 
 A listing that fails where what it lists can keep a resource (a stack and
 what it made, roles, instance profiles, attachments, what instances use)
@@ -138,7 +139,7 @@ func runFootprint(cmd *cobra.Command, args []string) error {
 	}
 	renderFootprint(os.Stdout, rep)
 	renderFootprintVerdicts(os.Stdout, full)
-	renderFootprintGaps(os.Stdout, gaps)
+	renderFootprintGaps(os.Stdout, gaps, rep.Notes)
 	return nil
 }
 
@@ -224,13 +225,29 @@ func writeFootprintJSON(w io.Writer, rep *footprint.Report, gaps []aws.Footprint
 
 // renderFootprintGaps says, under the teardown view, that the footprint is
 // incomplete and that `spawn teardown --plan` refuses a plan made from it.
-func renderFootprintGaps(w io.Writer, gaps []aws.FootprintGap) {
+// A gap already printed under "Could not read" (printed, the notes) is
+// counted, not printed again (spawn#1689 review).
+func renderFootprintGaps(w io.Writer, gaps []aws.FootprintGap, printed []string) {
 	if len(gaps) == 0 {
 		return
 	}
-	fmt.Fprintf(w, "Incomplete (%d) — listings that failed where what they list can keep a resource, so 'spawn teardown --plan' refuses a plan made now\n", len(gaps))
+	above := map[string]bool{}
+	for _, n := range printed {
+		above[n] = true
+	}
+	var rest []string
 	for _, g := range gaps {
-		fmt.Fprintf(w, "  %s\n", g.Warning)
+		if !above[g.Warning] {
+			rest = append(rest, g.Warning)
+		}
+	}
+	fmt.Fprintf(w, "Incomplete (%d) — listings that failed where what they list can keep a resource, so 'spawn teardown --plan' refuses a plan made now", len(gaps))
+	if n := len(gaps) - len(rest); n > 0 {
+		fmt.Fprintf(w, "; %d of them under \"Could not read\" above", n)
+	}
+	fmt.Fprintln(w)
+	for _, r := range rest {
+		fmt.Fprintf(w, "  !  %s\n", r)
 	}
 	fmt.Fprintln(w)
 }

@@ -91,15 +91,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **`spawn footprint -o json` now lists its gaps**: listings that failed
     where what they list can keep a resource, such as stacks, roles,
     instance profiles, attachments, or what instances use. They appear
-    under a new `"gaps"` key, and as "Incomplete" in the table view. Before,
+    under a new `"gaps"` key. The table view shows them under "Incomplete",
+    counting rather than repeating any already listed under "Could not
+    read". Before,
     the command dropped them, so `spawn footprint -o json | spawn teardown
     --plan -` planned as if the footprint were complete.
   - **`spawn teardown --plan` refuses a plan that has gaps**, in either
     mode, before it reads the account. It also refuses a report with no
     `"gaps"` key, which is what an older spawn writes. Run `spawn footprint
     -o json` again to get one it accepts.
-  - **The CLI's last mile makes no plan from an incomplete footprint**
-    either.
+  - **The CLI's last mile doesn't plan a scope that a gap holds**: the
+    gap's own region, and the global scope. The reaper's sweep holds the
+    same scopes.
   - **What a stack made is kept with the stack.** The footprint now reads
     each spore.host stack's resources (`cloudformation:ListStackResources`)
     and the `aws:cloudformation:stack-id` tag. Each resource a stack made
@@ -109,6 +112,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     global plan that holds its role.
     - If spawn can't list a stack's resources, that's a gap, so the plan is
       held.
+    - These stay `litter`, and the reason says why, so teardown can still
+      remove them:
+      - what a failed stack made (`DELETE_FAILED`, `ROLLBACK_FAILED` and
+        the like);
+      - what a stack couldn't delete (`DELETE_FAILED`), so the stack's
+        delete can be retried;
+      - what a deleted stack left behind, when its stack-id tag names a
+        stack that's no longer listed in a region that was scanned ("its
+        stack … no longer exists").
+    - A stack-id tag that names a stack in a region that wasn't scanned is
+      a gap, so the plan is held.
+    - A stack-made bucket that holds user data stays `user-data`.
     - The reaper's member role needs the new read:
       `ttl-reaper-cross-account-role.yaml`, the SAM template's scan-self
       policy and `pkg/reaperiam` grant it. Until a member account's role

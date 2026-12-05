@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1242,28 +1243,37 @@ func TestLastMileNoRegionUsesControlRegion(t *testing.T) {
 	}
 }
 
-// TestLastMileFootprintFails: when the footprint a stale lease's plan needs
-// is incomplete (spawn#1689: a listing failed where its rows can keep a
-// resource), no plan is made from it, so nothing in it is reported
+// TestLastMileFootprintFails: a footprint a stale lease's plan needs that is
+// incomplete (spawn#1689: a listing failed where its rows can keep a
+// resource) plans no scope its gap holds, its own region's and the global
+// one, as the reaper's sweep holds them: nothing there is reported
 // removable, though it lists a deletable group, and the gap is a warning.
+// A scope no gap holds is planned as before (#1689 review).
 func TestLastMileFootprintFails(t *testing.T) {
 	w := newLMWorld(t)
 	w.staleLease(lmWest)
-	w.report.Resources = []fp.Resource{{ARN: "arn:aws:ec2:us-west-2:" + lmAccount + ":security-group/sg-0123456789abcdef0", Type: fs.TypeSecurityGroup,
-		Region: lmWest, Name: "spawn-sg-x", Ownership: fp.OwnershipTagged, Class: fp.ClassLitter, Tags: lmManaged()}}
+	w.staleLease(lmEast)
+	sg := func(region string) fp.Resource {
+		return fp.Resource{ARN: "arn:aws:ec2:" + region + ":" + lmAccount + ":security-group/sg-0123456789abcdef0", Type: fs.TypeSecurityGroup,
+			Region: region, Name: "spawn-sg-x", Ownership: fp.OwnershipTagged, Class: fp.ClassLitter, Tags: lmManaged()}
+	}
+	west, east := sg(lmWest), sg(lmEast)
+	w.report.Resources = []fp.Resource{west, east}
 	w.fpGaps = []spawnaws.FootprintGap{{Region: lmWest, Warning: "us-west-2: cloudformation stacks: AccessDenied"}}
 	runLastMile(lmListCmd(t))
+	var eastDeleted bool
 	for _, a := range w.result.WouldDo {
-		if a.Kind == lastmile.KindDelete {
-			t.Errorf("would delete %s from an incomplete footprint", a.Target)
+		if a.Kind == lastmile.KindDelete && a.Target == west.ARN {
+			t.Errorf("would delete %s, in the scope the gap holds", a.Target)
 		}
+		eastDeleted = eastDeleted || (a.Kind == lastmile.KindDelete && a.Target == east.ARN)
 	}
-	if len(w.planned) != 0 {
-		t.Errorf("re-checked %v from an incomplete footprint", w.planned)
+	if !eastDeleted || slices.Contains(w.planned, west.ARN) || !slices.Contains(w.planned, east.ARN) {
+		t.Errorf("re-checked %v (would-dos %+v); want only the scope no gap holds planned", w.planned, w.result.WouldDo)
 	}
 	var failed bool
 	for _, wn := range w.result.Warnings {
-		failed = failed || strings.Contains(wn, "the footprint is incomplete, so no plan is made from it: us-west-2: cloudformation stacks: AccessDenied")
+		failed = failed || strings.Contains(wn, "the footprint is incomplete, so no plan is made for global, us-west-2: us-west-2: cloudformation stacks: AccessDenied")
 	}
 	if !failed {
 		t.Errorf("the footprint's gap is not in the warnings: %v", w.result.Warnings)
