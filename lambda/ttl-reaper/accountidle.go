@@ -107,9 +107,26 @@ import (
 // claimed and its footprint read) is released with nothing planned. In
 // report mode the full plan is still logged, every line labelled held=true,
 // after a line giving the reason, so reports stay informative. A held plan is
-// counted in account_idle_held_unmarked or account_idle_held_incomplete, not
-// in account_idle_reported or account_idle_would_delete, and the self-hosted
+// counted once (spawn#1689), in account_idle_held_unmarked when it is held for
+// an unmarked region, else in account_idle_held_incomplete, and the same in
+// both modes: unmarked before the claim, incomplete once the footprint is
+// read, whether or not a plan is then logged. It is not counted in
+// account_idle_reported or account_idle_would_delete, and the self-hosted
 // reaper never plans its own removal under one.
+//
+// How often a hold is logged differs by mode, and is left so (spawn#1689).
+// Report mode claims and releases a held scope as it does any other, and the
+// release restarts the grace: a hold is logged and counted once per grace
+// period. Reap mode never claims a held global scope, so nothing restarts its
+// grace: it stays due, and its hold is logged and counted on every run (every
+// Schedule, 10 minutes by default) until the hold lifts. It is not
+// rate-limited: the Lambda keeps no state between runs to limit it with, and
+// a held reap is an account the owner has to act on (a covered region no
+// creator has marked), which a once-per-grace line would leave looking
+// resolved for a day. So under reap, account_idle_held_unmarked is how many global scopes
+// are held now, not how many holds began; alarm on it being non-zero, not on
+// its sum. A scope held for an incomplete footprint is claimed and released
+// in either mode, so it is once per grace in both.
 const (
 	accountIdleOff    = reaperconfig.ModeOff
 	accountIdleReport = reaperconfig.ModeReport
@@ -689,10 +706,15 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 		if scope == lifecycle.ScopeGlobal {
 			h.unmarked = unmarked
 		}
+		if h.unmarked != "" {
+			// Counted here, before the claim, in either mode, so report and
+			// reap count the same holds whatever follows (spawn#1689): a
+			// claim that fails, activity at the re-check, no footprint.
+			sum.AccountIdleHeldUnmarked++
+		}
 		if h.unmarked != "" && r.accountIdle == accountIdleReap {
 			// Reap holds before the claim: nothing is claimed, planned or
 			// deleted while a covered region cannot fence a launch.
-			sum.AccountIdleHeldUnmarked++
 			heldScopes[scope] = true
 			log.Printf("account-idle: account=%s region=%s: idle for %s, past the grace; held: %s; not claimed, nothing planned or deleted",
 				acct.accountID, scope, j.idleFor.Round(time.Minute), h.unmarked)
@@ -723,6 +745,12 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 		}
 		if fp != nil {
 			h.incomplete = incompleteHold(scope, fp.gaps)
+		}
+		if h.unmarked == "" && h.incomplete != "" {
+			// Each held plan is counted once: as unmarked (above) when it
+			// is, else here, before reportScope, whose early returns would
+			// otherwise leave it uncounted in report mode (spawn#1689).
+			sum.AccountIdleHeldIncomplete++
 		}
 		if r.reportScope(ctx, acct, scope, fp, lease, h, sum) {
 			reported[scope] = true
@@ -859,8 +887,8 @@ func releaseLease(ctx context.Context, lease *lifecycle.Lease, account, scope st
 //
 // A held plan (h) is not run in reap mode: one line says why, and nothing is
 // planned. In report mode it is run and logged in full, after a line giving
-// the reason, with every line labelled held=true; it is counted as held, not
-// as reported or would-delete.
+// the reason, with every line labelled held=true; it is not counted as
+// reported or would-delete (the caller has counted it held).
 func (r *reaper) reportScope(ctx context.Context, acct account, scope string, fp *idleFootprint, lease *lifecycle.Lease, h planHold, sum *Summary) bool {
 	if fp == nil || fp.report == nil || fp.deleter == nil {
 		log.Printf("account-idle: account=%s region=%s: idle past the grace, but no footprint could be planned", acct.accountID, scope)
@@ -872,18 +900,11 @@ func (r *reaper) reportScope(ctx context.Context, acct account, scope string, fp
 		log.Printf("account-idle: account=%s region=%s: the footprint is for account %q; not reported", acct.accountID, scope, rep.Account)
 		return false
 	}
+	// A held plan is counted by the caller, once, before this is called.
 	isHeld := !h.none()
-	if isHeld {
-		if h.unmarked != "" {
-			sum.AccountIdleHeldUnmarked++
-		}
-		if h.incomplete != "" {
-			sum.AccountIdleHeldIncomplete++
-		}
-		if r.accountIdle == accountIdleReap {
-			log.Printf("account-idle: account=%s region=%s: held: %s; released, nothing planned or deleted", acct.accountID, scope, h)
-			return false
-		}
+	if isHeld && r.accountIdle == accountIdleReap {
+		log.Printf("account-idle: account=%s region=%s: held: %s; released, nothing planned or deleted", acct.accountID, scope, h)
+		return false
 	}
 	// label is inserted after region= in every line of a held plan.
 	label := ""

@@ -270,6 +270,20 @@ func TestARuleForAMissingFieldIsReportedNotSkipped(t *testing.T) {
 	}
 }
 
+// spawn#1689: an Unset rule applies whatever the call sets, so its label
+// says the field may be unset, not that it is: DescribeStacks was labelled
+// "[StackName unset]" with StackName set.
+func TestAnUnsetRuleIsLabelledMaybeUnset(t *testing.T) {
+	op := foundOp{display: "cloudformation.DescribeStacks", actions: []string{"cloudformation:DescribeStacks"}, key: "cloudformation:DescribeStacks"}
+	got := applyImplied(op, nil, nil, nil)
+	if got.display != "cloudformation.DescribeStacks [StackName maybe unset]" {
+		t.Errorf("display %q", got.display)
+	}
+	if !reflect.DeepEqual(got.actions, []string{"cloudformation:DescribeStacks", "cloudformation:ListStacks"}) {
+		t.Errorf("actions %v", got.actions)
+	}
+}
+
 // TestAPrincipalPassingARoleWithoutAGrantFailsTheCoverageGate is #1397's
 // principal gate: code that launches with an instance profile passes its role,
 // so a principal holding ec2:RunInstances and no iam:PassRole is a gap. Holding

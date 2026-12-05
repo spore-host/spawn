@@ -445,10 +445,13 @@ Resources:
               # resource-level ARN or are listed across every spore.host name
               # prefix; all are Describe/List/Get. Listing every stack
               # (DescribeStacks with no StackName) is authorized as ListStacks
-              # too, and neither has a narrower resource for it (#1684).
+              # too, and neither has a narrower resource for it (#1684). Each
+              # spore.host stack's resources are listed too, so what a stack
+              # made is kept with it (#1689; pkg/reaperiam says why '*').
               - Effect: Allow
                 Action:
                   - cloudformation:DescribeStacks
+                  - cloudformation:ListStackResources
                   - cloudformation:ListStacks
                   - dynamodb:ListTables
                   - dynamodb:ListTagsOfResource

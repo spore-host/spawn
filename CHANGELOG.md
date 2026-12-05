@@ -84,6 +84,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       `--allow-missing-endpoints` lets through is `Not ready (overridden): …`.
     - `-o json` adds `readiness`.
 
+### Fixed
+
+- **A plan made from an incomplete footprint is held, and a CloudFormation
+  stack keeps what it made** (#1689).
+  - **`spawn footprint -o json` now lists its gaps**: listings that failed
+    where what they list can keep a resource, such as stacks, roles,
+    instance profiles, attachments, or what instances use. They appear
+    under a new `"gaps"` key. The table view shows them under "Incomplete",
+    counting rather than repeating any already listed under "Could not
+    read". Before,
+    the command dropped them, so `spawn footprint -o json | spawn teardown
+    --plan -` planned as if the footprint were complete.
+  - **`spawn teardown --plan` refuses a plan that has gaps**, in either
+    mode, before it reads the account. It also refuses a report with no
+    `"gaps"` key, which is what an older spawn writes. Run `spawn footprint
+    -o json` again to get one it accepts.
+  - **The CLI's last mile doesn't plan a scope that a gap holds**: the
+    gap's own region, and the global scope. The reaper's sweep holds the
+    same scopes.
+  - **What a stack made is kept with the stack.** The footprint now reads
+    each spore.host stack's resources (`cloudformation:ListStackResources`)
+    and the `aws:cloudformation:stack-id` tag. Each resource a stack made
+    is classed `permanent` ("made by the CloudFormation stack …: delete the
+    stack instead"), and the stack's row depends on it. A per-region plan
+    keeps it too: before, a regional stack's dependency never reached the
+    global plan that holds its role.
+    - If spawn can't list a stack's resources, that's a gap, so the plan is
+      held.
+    - These stay `litter`, and the reason says why, so teardown can still
+      remove them:
+      - what a failed stack made (`DELETE_FAILED`, `ROLLBACK_FAILED` and
+        the like);
+      - what a stack couldn't delete (`DELETE_FAILED`), so the stack's
+        delete can be retried;
+      - what a deleted stack left behind, when its stack-id tag names a
+        stack that's no longer listed in a region that was scanned ("its
+        stack … no longer exists").
+    - A stack-id tag that names a stack in a region that wasn't scanned is
+      a gap, so the plan is held.
+    - A stack-made bucket that holds user data stays `user-data`.
+    - The reaper's member role needs the new read:
+      `ttl-reaper-cross-account-role.yaml`, the SAM template's scan-self
+      policy and `pkg/reaperiam` grant it. Until a member account's role
+      stack is redeployed, its account-idle plans for regions with a
+      spore.host stack, and its global plan, are held as incomplete.
+  - **Account-idle held counters.** The reaper counts each held plan once,
+    as `account_idle_held_unmarked` if a region is unmarked, otherwise as
+    `account_idle_held_incomplete`. Report and reap now count the same
+    holds. Before, report mode counted a plan held for both reasons twice,
+    and missed a hold whose plan it couldn't run (no footprint, or one for
+    another account).
+    - Under `reap`, a held global scope is never claimed, so its hold is
+      logged and counted on every run until it lifts, not once per grace.
+      That's documented: alarm on `account_idle_held_unmarked` being
+      non-zero, not on its sum.
+  - The IAM inventory labels an `Unset` rule's call "[StackName maybe
+    unset]". Before, it said "unset" even when the field was set.
+
 ## [0.171.0] - 2026-12-05
 
 ### Added

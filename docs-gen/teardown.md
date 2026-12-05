@@ -20,6 +20,14 @@ profile, a profile before its role, a role before its policies.
 --mode report (the default) re-checks everything and deletes nothing: it says
 what reap would do. --mode reap deletes, and needs --yes.
 
+A plan whose footprint is incomplete is refused in either mode, before
+anything is read: when a listing failed where what it lists can keep a
+resource (a CloudFormation stack and what it made, a role, an instance
+profile, an attachment, what an instance uses), the plan cannot see what it
+would have to keep. 'spawn footprint' lists those failures under
+"Incomplete", and -o json as "gaps". A report with no "gaps", from an older
+spawn, is refused too.
+
 This is the human-run path; the automatic idle teardown is spawn#1654. Reap
 mode needs the shared-account teardown lease that keeps one user's teardown
 from racing another user's setup, and that lease does not exist yet, so reap
