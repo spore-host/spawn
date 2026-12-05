@@ -106,15 +106,21 @@ field BPACheck.Blocked bool
 field BPACheck.By *BPAExclusion
 field BPACheck.Likely bool
 field BPACheck.Open []string
+field BPACheck.Remedies BPARemedies
 field BPACheck.Target BPATarget
 field BPACheck.Unknown string
 field BPAExclusion.ID string
 field BPAExclusion.Mode string
 field BPAExclusion.ResourceARN string
 field BPAExclusion.State string
+field BPAExclusion.SubnetGone bool
 field BPAExclusion.SubnetID string
 field BPAExclusion.SubnetVPCID string
+field BPAExclusion.SubnetVPCUnread string
 field BPAExclusion.VPCID string
+field BPARemedies.Also []string
+field BPARemedies.NoSubnetChoice bool
+field BPARemedies.PublicIPOnly bool
 field BPATarget.AvailabilityZone string
 field BPATarget.DefaultVPC bool
 field BPATarget.NoDefaultSubnet bool
@@ -319,6 +325,7 @@ field LaunchConfig.AppMode string
 field LaunchConfig.AppName string
 field LaunchConfig.AttachVolumes []AttachVolumeSpec
 field LaunchConfig.AvailabilityZone string
+field LaunchConfig.BlockPublicAccessRemedies BPARemedies
 field LaunchConfig.BootstrapEgress string
 field LaunchConfig.CapacityBlock bool
 field LaunchConfig.ClientToken string
@@ -911,6 +918,7 @@ type AccountSetupAPI interface
 type AttachVolumeSpec struct
 type BPACheck struct
 type BPAExclusion struct
+type BPARemedies struct
 type BPATarget struct
 type BlockPublicAccess struct
 type BoundaryAdminAPI interface

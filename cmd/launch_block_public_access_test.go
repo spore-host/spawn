@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -215,6 +216,14 @@ func TestLaunchingCommandsCarryAllowBlockPublicAccess(t *testing.T) {
 	if !poolWorkerBaseConfig("us-east-1", "ami-1", "p", "").AllowBlockPublicAccess {
 		t.Error("spawn pool create drops the flag")
 	}
+	// #1702: and the remedies its check named, so Launch's repeat of the
+	// check prints the same text, which is then not printed twice.
+	if r := poolWorkerBaseConfig("us-east-1", "ami-1", "p", "").BlockPublicAccessRemedies; !reflect.DeepEqual(r, defaultVPCOnlyRemedies) {
+		t.Errorf("spawn pool create's workers name the remedies %+v, want %+v", r, defaultVPCOnlyRemedies)
+	}
+	if r := serviceLaunchConfig("svc", "us-east-1").BlockPublicAccessRemedies; !reflect.DeepEqual(r, publicIPOnlyRemedies) {
+		t.Errorf("spawn service names the remedies %+v, want %+v", r, publicIPOnlyRemedies)
+	}
 	if !taskDeps(nil, nil, io.Discard).AllowBlockPublicAccess {
 		t.Error("spawn task run drops the flag")
 	}
@@ -225,6 +234,9 @@ func TestLaunchingCommandsCarryAllowBlockPublicAccess(t *testing.T) {
 	for _, m := range members {
 		if !m.AllowBlockPublicAccess {
 			t.Error("spawn burst drops the flag")
+		}
+		if !reflect.DeepEqual(m.BlockPublicAccessRemedies, publicIPOnlyRemedies) {
+			t.Errorf("spawn burst's members name the remedies %+v, want %+v", m.BlockPublicAccessRemedies, publicIPOnlyRemedies)
 		}
 	}
 	qc := &queue.QueueConfig{QueueID: "q-1", QueueName: "q", GlobalTimeout: "2h"}
@@ -244,6 +256,15 @@ func TestLaunchingCommandsCarryAllowBlockPublicAccess(t *testing.T) {
 		}
 		if !regexp.MustCompile(`(?m)^\s*AllowBlockPublicAccess:\s+allowBlockPublicAccess,`).Match(body) {
 			t.Errorf("%s builds a LaunchConfig without AllowBlockPublicAccess: allowBlockPublicAccess", file)
+		}
+	}
+	for file, remedies := range map[string]string{"app.go": "defaultVPCOnlyRemedies", "image.go": "warmSeedRemedies"} {
+		body, err := os.ReadFile(file) //nolint:gosec // the package's own source
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !regexp.MustCompile(`(?m)^\s*BlockPublicAccessRemedies:\s+` + remedies + `,`).Match(body) {
+			t.Errorf("%s launches without BlockPublicAccessRemedies: %s, the remedies its check named (#1702)", file, remedies)
 		}
 	}
 }
@@ -415,6 +436,14 @@ func TestLaunchingCommandsCheckBPABeforeCreatingAnything(t *testing.T) {
 			return runBurst(burstCmd, nil)
 		},
 	}
+	// #1702: a command with no --subnet-id or --no-public-ip (or, for
+	// image import's warm seed, a --subnet-id that is Image Builder's) is
+	// named only the remedies it can take; the others take every one.
+	remedies := map[string]aws.BPARemedies{
+		"app launch": defaultVPCOnlyRemedies, "pool create": defaultVPCOnlyRemedies, "image import (warm seed)": warmSeedRemedies,
+		// #1702 review: these have --subnet-id but no --no-public-ip.
+		"service": publicIPOnlyRemedies, "burst": publicIPOnlyRemedies,
+	}
 	for name, run := range cases {
 		t.Run(name, func(t *testing.T) {
 			f := &efaSubnetAWS{}
@@ -426,6 +455,9 @@ func TestLaunchingCommandsCheckBPABeforeCreatingAnything(t *testing.T) {
 			}
 			if len(*seen) != 1 || (*seen)[0].Region != "us-east-1" {
 				t.Errorf("BPA check asked about %+v, want one config in us-east-1", *seen)
+			}
+			if len(*seen) == 1 && !reflect.DeepEqual((*seen)[0].BlockPublicAccessRemedies, remedies[name]) {
+				t.Errorf("BPA check named the remedies %+v, want %+v", (*seen)[0].BlockPublicAccessRemedies, remedies[name])
 			}
 			if m := f.mutating(); len(m) != 0 {
 				t.Errorf("mutating AWS call(s) before the refusal: %v", m)
@@ -554,6 +586,13 @@ func TestPipelineStagesWarnOfBlockPublicAccess(t *testing.T) {
 	warnPipelineBlockPublicAccess(context.Background(), p, check, &out)
 	if len(seen) != 4 || seen[1].AMI != "ami-1" {
 		t.Errorf("checked %+v, want one per region (a and b together)", seen)
+	}
+	// #1702: a stage names no subnet and has a public IP, so the check's
+	// own text names neither.
+	for _, c := range seen {
+		if r := c.BlockPublicAccessRemedies; !r.NoSubnetChoice || !r.PublicIPOnly {
+			t.Errorf("stage check in %s names the remedies %+v, want neither a subnet nor a private launch", c.Region, r)
+		}
 	}
 	for _, w := range []string{"blocks stage(s) a, b", "--vpc-id vpc-def", "allow-bidirectional", "weakens the control",
 		"If it blocks stage(s) c", "tgw-1", "could not check VPC Block Public Access in eu-west-1 for stage(s) d"} {

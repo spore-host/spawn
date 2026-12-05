@@ -545,7 +545,10 @@ func warnPipelineBlockPublicAccess(ctx context.Context, p *pipeline.Pipeline, ch
 		key := fmt.Sprintf("%s|%s|%v", st.EffectiveRegion(), st.AMI, st.EFAEnabled)
 		g := byKey[key]
 		if g == nil {
-			g = &group{cfg: spawnaws.LaunchConfig{Region: st.EffectiveRegion(), AMI: st.AMI, InstanceType: st.InstanceType, EFAEnabled: st.EFAEnabled}}
+			// A stage names no subnet and has a public IP, so the check's
+			// own text names neither as a way out (#1702).
+			g = &group{cfg: spawnaws.LaunchConfig{Region: st.EffectiveRegion(), AMI: st.AMI, InstanceType: st.InstanceType, EFAEnabled: st.EFAEnabled,
+				BlockPublicAccessRemedies: spawnaws.BPARemedies{NoSubnetChoice: true, PublicIPOnly: true}}}
 			byKey[key] = g
 			groups = append(groups, g)
 		}

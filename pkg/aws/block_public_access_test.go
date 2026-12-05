@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/feature/ec2/imds"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
 )
@@ -140,7 +141,7 @@ func defaultTarget(subnets ...string) BPATarget {
 // exclusion commands, what an exclusion costs, the other ways out, the
 // proxy caveat, the escape hatch and spawn's docs.
 func TestExclusionVerdictBlockIngressWithNoExclusion(t *testing.T) {
-	c := exclusionVerdict(bpaWith(BPAModeBlockIngress), defaultTarget("subnet-a", "subnet-b"))
+	c := exclusionVerdict(bpaWith(BPAModeBlockIngress), defaultTarget("subnet-a", "subnet-b"), BPARemedies{})
 	if !c.Blocked || c.Unknown != "" {
 		t.Fatalf("verdict = %+v, want blocked", c)
 	}
@@ -210,7 +211,7 @@ func TestExclusionVerdict(t *testing.T) {
 		{name: "no default VPC", bpa: bpaWith(BPAModeBlockIngress), target: BPATarget{Region: bpaRegion, NoDefaultVPC: true}},
 	}
 	for _, c := range cases {
-		got := exclusionVerdict(c.bpa, c.target)
+		got := exclusionVerdict(c.bpa, c.target, BPARemedies{})
 		if got.Blocked != c.blocked || (got.Unknown != "") != c.unknown {
 			t.Errorf("%s: blocked=%v unknown=%q, want blocked=%v unknown=%v", c.name, got.Blocked, got.Unknown, c.blocked, c.unknown)
 			continue
@@ -231,7 +232,7 @@ func TestExclusionVerdict(t *testing.T) {
 
 // The one-line verdict doctor prints names the mode, the VPC and the command.
 func TestBPACheckSummary(t *testing.T) {
-	blocked := exclusionVerdict(bpaWith(BPAModeBlockIngress), defaultTarget("subnet-a"))
+	blocked := exclusionVerdict(bpaWith(BPAModeBlockIngress), defaultTarget("subnet-a"), BPARemedies{})
 	s := blocked.Summary()
 	for _, want := range []string{"block-ingress in us-west-2", "vpc-def", "retires at boot",
 		"--vpc-id vpc-def --internet-gateway-exclusion-mode allow-bidirectional", "weakens the control", "LaunchConfig.NoPublicIP",
@@ -243,11 +244,11 @@ func TestBPACheckSummary(t *testing.T) {
 	if strings.Contains(s, "\n") {
 		t.Errorf("summary is not one line: %q", s)
 	}
-	open := exclusionVerdict(bpaWith(BPAModeBlockIngress, vpcExclusion(BPAExclusionAllowBidirectional, "vpc-def")), defaultTarget("subnet-a"))
+	open := exclusionVerdict(bpaWith(BPAModeBlockIngress, vpcExclusion(BPAExclusionAllowBidirectional, "vpc-def")), defaultTarget("subnet-a"), BPARemedies{})
 	if got := open.Summary(); !strings.Contains(got, "VPC vpc-def is excluded (allow-bidirectional, exclusion-vpc-def)") {
 		t.Errorf("summary of an excluded VPC = %q", got)
 	}
-	if got := exclusionVerdict(bpaWith(BPAModeOff), defaultTarget("subnet-a")).Summary(); got != "off in us-west-2" {
+	if got := exclusionVerdict(bpaWith(BPAModeOff), defaultTarget("subnet-a"), BPARemedies{}).Summary(); got != "off in us-west-2" {
 		t.Errorf("summary with BPA off = %q", got)
 	}
 }
@@ -746,18 +747,18 @@ func TestPrivateRemedies(t *testing.T) {
 
 // The one-line verdict for each case doctor can print.
 func TestBPACheckSummaryCases(t *testing.T) {
-	if s := exclusionVerdict(bpaWith("block-everything"), pinnedTarget()).Summary(); !strings.Contains(s, "spawn cannot tell") {
+	if s := exclusionVerdict(bpaWith("block-everything"), pinnedTarget(), BPARemedies{}).Summary(); !strings.Contains(s, "spawn cannot tell") {
 		t.Errorf("unknown mode: %s", s)
 	}
 	notAllowed := bpaWith(BPAModeBlockBidirectional)
 	notAllowed.ExclusionsAllowed = "not-allowed"
-	s := exclusionVerdict(notAllowed, defaultTarget("subnet-a")).Summary()
+	s := exclusionVerdict(notAllowed, defaultTarget("subnet-a"), BPARemedies{}).Summary()
 	for _, want := range []string{"exclusions not allowed", "Exclusions are not allowed here", "allow-egress exclusion"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("summary where exclusions are not allowed does not say %q: %s", want, s)
 		}
 	}
-	partial := exclusionVerdict(bpaWith(BPAModeBlockIngress, subnetExclusion(BPAExclusionAllowBidirectional, "subnet-b")), defaultTarget("subnet-a", "subnet-b"))
+	partial := exclusionVerdict(bpaWith(BPAModeBlockIngress, subnetExclusion(BPAExclusionAllowBidirectional, "subnet-b")), defaultTarget("subnet-a", "subnet-b"), BPARemedies{})
 	if s := partial.Summary(); !strings.Contains(s, "an exclusion opens subnet-b but not the other subnets EC2 may pick, so launch into it (LaunchConfig.SubnetID subnet-b)") {
 		t.Errorf("summary of a partly excluded default VPC: %s", s)
 	}
@@ -800,7 +801,7 @@ func TestExclusionGuessesStayInTheTargetVPC(t *testing.T) {
 	}{{"vpc-other", false}, {"", true}, {"vpc-def", true}} {
 		e := subnetExclusion(BPAExclusionAllowBidirectional, "subnet-9")
 		e.SubnetVPCID = c.subnetVPC
-		got := exclusionVerdict(bpaWith(BPAModeBlockIngress, e), unlisted)
+		got := exclusionVerdict(bpaWith(BPAModeBlockIngress, e), unlisted, BPARemedies{})
 		if (got.Unknown != "") != c.unknown || got.Blocked == c.unknown {
 			t.Errorf("a subnet exclusion in %q: blocked=%v unknown=%q, want unknown=%v", c.subnetVPC, got.Blocked, got.Unknown, c.unknown)
 		}
@@ -906,7 +907,7 @@ func TestNoDefaultSubnetIsNotABPAVerdict(t *testing.T) {
 	if !tgt.NoDefaultSubnet || tgt.Unread != "" {
 		t.Fatalf("target = %+v, want NoDefaultSubnet", tgt)
 	}
-	if c := exclusionVerdict(bpaWith(BPAModeBlockIngress), tgt); c.Blocked || c.Unknown != "" {
+	if c := exclusionVerdict(bpaWith(BPAModeBlockIngress), tgt, BPARemedies{}); c.Blocked || c.Unknown != "" {
 		t.Errorf("no default subnet reported as %+v", c)
 	}
 }
@@ -915,7 +916,7 @@ func TestNoDefaultSubnetIsNotABPAVerdict(t *testing.T) {
 // LaunchConfig field for a Go caller, the flag for the CLI, which sets the
 // hint at startup.
 func TestExplainNamesTheOverrideForItsCaller(t *testing.T) {
-	c := exclusionVerdict(bpaWith(BPAModeBlockIngress), pinnedTarget())
+	c := exclusionVerdict(bpaWith(BPAModeBlockIngress), pinnedTarget(), BPARemedies{})
 	if got := c.Explain(); !strings.Contains(got, "Set LaunchConfig.AllowBlockPublicAccess to launch anyway") || strings.Contains(got, "--allow-block-public-access") {
 		t.Errorf("a Go caller's refusal:\n%s", got)
 	}
@@ -986,7 +987,7 @@ func TestNoDefaultSubnetHasItsOwnLine(t *testing.T) {
 		!strings.Contains(got, "LaunchConfig.SubnetID <subnet-id>") {
 		t.Errorf("printed %q", got)
 	}
-	noVPC := exclusionVerdict(bpaWith(BPAModeBlockIngress), BPATarget{Region: bpaRegion, NoDefaultVPC: true})
+	noVPC := exclusionVerdict(bpaWith(BPAModeBlockIngress), BPATarget{Region: bpaRegion, NoDefaultVPC: true}, BPARemedies{})
 	if s := noVPC.Summary(); strings.Contains(s, "is open") || !strings.Contains(s, "no default VPC") {
 		t.Errorf("no default VPC: %q", s)
 	}
@@ -1097,7 +1098,7 @@ func TestBPARefusesOnlyInThePristineDefaultVPC(t *testing.T) {
 		return input{bpa: bpaWith(BPAModeBlockIngress), target: pristineTarget(), net: pristineNetFor("subnet-a", "subnet-b")}
 	}
 	verdict := func(in input) (refused bool, why string) {
-		check := exclusionVerdict(in.bpa, in.target)
+		check := exclusionVerdict(in.bpa, in.target, BPARemedies{})
 		if !check.Blocked {
 			return false, "not blocked: " + check.Unknown
 		}
@@ -1133,33 +1134,99 @@ func TestBPARefusesOnlyInThePristineDefaultVPC(t *testing.T) {
 		"the owner unread":            func(in *input) { delete(in.net.owners, "subnet-a") },
 		"the caller's account unread": func(in *input) { in.callerErr = errors.New("sts denied") },
 		"the network unread":          func(in *input) { in.readErr = errors.New("ec2:DescribeRouteTables: denied") },
-		"a VPC endpoint":              func(in *input) { in.net.endpoints = []string{"vpce-1"} },
 		"the target unread":           func(in *input) { in.target.Subnets = nil; in.target.Unread = "the default subnets (denied)" },
+	}
+	// #1702: an endpoint that carries, or soon may carry, traffic; a dead
+	// one is a newly certain case, below.
+	for _, state := range []string{"available", "pending", "pendingAcceptance", "deleting", "partial", "some-new-state"} {
+		deviations["a VPC endpoint "+state] = func(in *input) { in.net.endpoints = []pristineEndpoint{{id: "vpce-1", state: state}} }
 	}
 	for _, route := range []string{"10.1.0.0/16 -> igw-1", "pl-123 -> vpce-1", "::/0 -> igw-1", "0.0.0.0/0 -> tgw-1",
 		"10.0.0.0/8 -> vgw-1", "10.2.0.0/16 -> pcx-1", "10.3.0.0/16 -> nat-1", "10.4.0.0/16 -> eni-1",
 		"no active 0.0.0.0/0 route to an internet gateway"} {
 		deviations["a route "+route] = func(in *input) { in.net.otherRoutes["subnet-a"] = []string{route} }
 	}
-	for _, state := range []string{"create-in-progress", "create-complete", "create-failed", "update-in-progress", "update-complete",
-		"update-failed", "delete-in-progress", "disable-in-progress", "disable-complete"} {
-		for _, on := range []string{"vpc", "candidate subnet", "other subnet in the VPC", "subnet whose VPC is unread"} {
-			deviations["an "+state+" allow-egress exclusion on a "+on] = func(in *input) {
-				var e BPAExclusion
-				switch on {
-				case "vpc":
-					e = vpcExclusion(BPAExclusionAllowEgress, "vpc-def")
-				case "candidate subnet":
-					e = subnetExclusion(BPAExclusionAllowEgress, "subnet-a")
-				case "other subnet in the VPC":
-					e = subnetExclusion(BPAExclusionAllowEgress, "subnet-z")
-					e.SubnetVPCID = "vpc-def"
-				default:
-					e = subnetExclusion(BPAExclusionAllowEgress, "subnet-q")
+	// An exclusion that could open the target: allow-bidirectional in any
+	// state but delete-complete, under either mode, and allow-egress under
+	// block-bidirectional, where AWS applies it, on the VPC or a subnet in
+	// it, or one whose VPC is unread.
+	states := []string{"create-in-progress", "create-complete", "create-failed", "update-in-progress", "update-complete",
+		"update-failed", "delete-in-progress", "disable-in-progress", "disable-complete"}
+	on := []string{"vpc", "candidate subnet", "other subnet in the VPC", "subnet whose VPC is unread", "subnet whose VPC read failed"}
+	for _, mode := range []struct{ bpa, exclusion string }{
+		{BPAModeBlockIngress, BPAExclusionAllowBidirectional},
+		{BPAModeBlockBidirectional, BPAExclusionAllowBidirectional},
+		{BPAModeBlockBidirectional, BPAExclusionAllowEgress},
+	} {
+		for _, state := range states {
+			for _, where := range on {
+				deviations[fmt.Sprintf("%s: an %s %s exclusion on a %s", mode.bpa, state, mode.exclusion, where)] = func(in *input) {
+					in.bpa = bpaWith(mode.bpa, onePristineExclusion(mode.exclusion, state, where))
 				}
-				e.State = state
-				in.bpa = bpaWith(BPAModeBlockIngress, e)
 			}
+		}
+	}
+	// #1702: an allow-egress exclusion under block-ingress is ignored by
+	// AWS, but only a settled one (create-complete, update-complete) is
+	// provably allow-egress: one in transition may be in any mode, and a
+	// failed update may have left it allow-bidirectional (#1702 review).
+	settled := map[string]bool{"create-complete": true, "update-complete": true}
+	for _, state := range states {
+		if settled[state] {
+			continue
+		}
+		for _, where := range on {
+			deviations["block-ingress: an "+state+" allow-egress exclusion on a "+where] = func(in *input) {
+				in.bpa = bpaWith(BPAModeBlockIngress, onePristineExclusion(BPAExclusionAllowEgress, state, where))
+			}
+		}
+	}
+	// #1702 review: where exclusions are not allowed, only a
+	// disable-complete exclusion is provably off; one in any other state
+	// may still apply. And settings being updated may be changing the mode
+	// or the policy, so nothing is certain while they are.
+	notAllowed := func(b BlockPublicAccess) BlockPublicAccess {
+		b.ExclusionsAllowed, b.ManagedBy = "not-allowed", "declarative-policy"
+		return b
+	}
+	for _, mode := range []string{BPAModeBlockIngress, BPAModeBlockBidirectional} {
+		for _, state := range states {
+			if state == "disable-complete" {
+				continue
+			}
+			for _, where := range on {
+				deviations[fmt.Sprintf("not allowed, %s: an %s allow-bidirectional exclusion on a %s", mode, state, where)] = func(in *input) {
+					in.bpa = notAllowed(bpaWith(mode, onePristineExclusion(BPAExclusionAllowBidirectional, state, where)))
+				}
+			}
+		}
+		deviations["not allowed, "+mode+", the settings being updated"] = func(in *input) {
+			in.bpa = notAllowed(bpaWith(mode, onePristineExclusion(BPAExclusionAllowBidirectional, "disable-complete", "vpc")))
+			in.bpa.State = "update-in-progress"
+		}
+		deviations[mode+", the settings being updated"] = func(in *input) {
+			in.bpa = bpaWith(mode)
+			in.bpa.State = "update-in-progress"
+		}
+	}
+	// #1702 review: a multi-EFA launch's subnet is spawn's choice, not the
+	// caller's, so an exclusion on another subnet, which the caller could
+	// launch into, still counts.
+	for _, where := range []string{"other subnet in the VPC", "subnet whose VPC is unread"} {
+		deviations["spawn chose the subnet: an exclusion in effect on a "+where] = func(in *input) {
+			in.target = BPATarget{Region: bpaRegion, VPCID: "vpc-def", Subnets: []string{"subnet-a"}, Pinned: true, DefaultVPC: true, chosen: true}
+			in.bpa = bpaWith(BPAModeBlockIngress, onePristineExclusion(BPAExclusionAllowBidirectional, "create-complete", where))
+		}
+	}
+	// #1702: a launch naming its default subnet is still not certain with an
+	// exclusion on that subnet or the VPC.
+	pinned := func(in *input) {
+		in.target = BPATarget{Region: bpaRegion, VPCID: "vpc-def", Subnets: []string{"subnet-a"}, Pinned: true, DefaultVPC: true}
+	}
+	for _, where := range []string{"vpc", "candidate subnet"} {
+		deviations["pinned: a create-in-progress allow-bidirectional exclusion on the "+where] = func(in *input) {
+			pinned(in)
+			in.bpa = bpaWith(BPAModeBlockIngress, onePristineExclusion(BPAExclusionAllowBidirectional, "create-in-progress", where))
 		}
 	}
 	n := 0
@@ -1171,17 +1238,107 @@ func TestBPARefusesOnlyInThePristineDefaultVPC(t *testing.T) {
 		}
 		n++
 	}
-	if n < 45 {
+	if n < 250 {
 		t.Fatalf("walked %d deviations", n)
 	}
-	// An exclusion on another VPC's subnet is not this VPC's.
-	elsewhere := pristine()
-	e := subnetExclusion(BPAExclusionAllowEgress, "subnet-o")
-	e.SubnetVPCID = "vpc-other"
-	elsewhere.bpa = bpaWith(BPAModeBlockIngress, e)
-	if refused, why := verdict(elsewhere); !refused {
-		t.Errorf("an exclusion in another VPC stopped the refusal: %s", why)
+	t.Logf("%d deviations warn", n)
+
+	// The newly certain cases (#1702): an exclusion that provably cannot
+	// open the target does not stop the refusal. Each was a deviation
+	// before.
+	certain := map[string]func(*input){
+		// An exclusion on another VPC's subnet is not this VPC's.
+		"an exclusion on another VPC's subnet": func(in *input) {
+			e := subnetExclusion(BPAExclusionAllowBidirectional, "subnet-o")
+			e.SubnetVPCID, e.State = "vpc-other", "create-in-progress"
+			in.bpa = bpaWith(BPAModeBlockIngress, e)
+		},
+		"block-bidirectional, an exclusion on another VPC's subnet": func(in *input) {
+			e := subnetExclusion(BPAExclusionAllowEgress, "subnet-o")
+			e.SubnetVPCID = "vpc-other"
+			in.bpa = bpaWith(BPAModeBlockBidirectional, e)
+		},
+		// A subnet the read found deleted is in no VPC.
+		"an exclusion on a deleted subnet": func(in *input) {
+			e := subnetExclusion(BPAExclusionAllowBidirectional, "subnet-gone")
+			e.SubnetGone, e.State = true, "delete-in-progress"
+			in.bpa = bpaWith(BPAModeBlockIngress, e)
+		},
+		"block-bidirectional, an exclusion in effect on a deleted subnet": func(in *input) {
+			e := subnetExclusion(BPAExclusionAllowBidirectional, "subnet-gone")
+			e.SubnetGone = true
+			in.bpa = bpaWith(BPAModeBlockBidirectional, e)
+		},
 	}
+	for state := range settled {
+		for _, where := range on {
+			certain[fmt.Sprintf("block-ingress: a settled (%s) allow-egress exclusion on a %s, which AWS ignores", state, where)] = func(in *input) {
+				in.bpa = bpaWith(BPAModeBlockIngress, onePristineExclusion(BPAExclusionAllowEgress, state, where))
+			}
+		}
+	}
+	for _, mode := range []string{BPAModeBlockIngress, BPAModeBlockBidirectional} {
+		for _, exclusion := range []string{BPAExclusionAllowBidirectional, BPAExclusionAllowEgress} {
+			for _, where := range on {
+				// Exclusions not allowed, and this one disabled.
+				certain[fmt.Sprintf("not allowed, %s: a disable-complete %s exclusion on a %s", mode, exclusion, where)] = func(in *input) {
+					in.bpa = notAllowed(bpaWith(mode, onePristineExclusion(exclusion, "disable-complete", where)))
+				}
+			}
+		}
+		// A launch naming its default subnet: an exclusion on any other
+		// subnet, in the VPC, in a VPC spawn could not read, or deleted.
+		for _, where := range []string{"other subnet in the VPC", "subnet whose VPC is unread", "subnet whose VPC read failed", "deleted subnet"} {
+			certain[fmt.Sprintf("pinned, %s: an exclusion in effect on a %s", mode, where)] = func(in *input) {
+				pinned(in)
+				in.bpa = bpaWith(mode, onePristineExclusion(BPAExclusionAllowBidirectional, "create-complete", where))
+			}
+		}
+	}
+	// A dead VPC endpoint carries nothing.
+	for _, state := range []string{"deleted", "Deleted", "rejected", "failed", "expired", "Expired"} {
+		certain["a VPC endpoint "+state] = func(in *input) { in.net.endpoints = []pristineEndpoint{{id: "vpce-dead", state: state}} }
+	}
+	n = 0
+	for name, apply := range certain {
+		in := pristine()
+		apply(&in)
+		if refused, why := verdict(in); !refused {
+			t.Errorf("%s: not refused (%s); it cannot open the default VPC's way out", name, why)
+		}
+		n++
+	}
+	if n < 45 {
+		t.Fatalf("walked %d certain cases", n)
+	}
+	t.Logf("%d certain cases refuse", n)
+}
+
+// onePristineExclusion is an exclusion of mode, in state, on where, against
+// pristineTarget's VPC vpc-def and its subnets subnet-a and subnet-b.
+func onePristineExclusion(mode, state, where string) BPAExclusion {
+	var e BPAExclusion
+	switch where {
+	case "vpc":
+		e = vpcExclusion(mode, "vpc-def")
+	case "candidate subnet":
+		e = subnetExclusion(mode, "subnet-a")
+	case "other subnet in the VPC":
+		e = subnetExclusion(mode, "subnet-z")
+		e.SubnetVPCID = "vpc-def"
+	case "subnet whose VPC is unread":
+		e = subnetExclusion(mode, "subnet-q")
+	case "subnet whose VPC read failed":
+		e = subnetExclusion(mode, "subnet-q")
+		e.SubnetVPCUnread = "ec2:DescribeSubnets: throttled"
+	case "deleted subnet":
+		e = subnetExclusion(mode, "subnet-gone")
+		e.SubnetGone = true
+	default:
+		panic(where)
+	}
+	e.State = state
+	return e
 }
 
 // The same rule on the wire, through PreflightBlockPublicAccess: the
@@ -1340,5 +1497,362 @@ func TestPrivateCheckSaysWhetherBPAWasRead(t *testing.T) {
 	check, err := newFakeEC2Client(t, f).PreflightNoPublicIP(context.Background(), &cfg, nil, io.Discard)
 	if err != nil || !check.OK() || !check.BPARead || len(check.BPAWarnings) != 1 || !strings.Contains(check.BPAWarnings[0], "blocks NAT gateway traffic") {
 		t.Errorf("a NAT route BPA may block: %+v, %v", check, err)
+	}
+}
+
+// --- #1702: missed refusals and message fixes ---
+
+// An excluded subnet the read does not return is gone, in no VPC; one whose
+// read fails keeps why, and counts as any VPC's.
+func TestReadExclusionSubnetVPCsRecordsWhatItCouldNotRead(t *testing.T) {
+	ex := []BPAExclusion{subnetExclusion(BPAExclusionAllowBidirectional, "subnet-1"), subnetExclusion(BPAExclusionAllowEgress, "subnet-gone"),
+		vpcExclusion(BPAExclusionAllowBidirectional, "vpc-2")}
+	readExclusionSubnetVPCs(context.Background(), &fakeBPA{subnets: []types.Subnet{{SubnetId: aws.String("subnet-1"), VpcId: aws.String("vpc-1")}}}, ex)
+	if ex[0].SubnetVPCID != "vpc-1" || ex[0].SubnetGone || ex[0].SubnetVPCUnread != "" {
+		t.Errorf("a read subnet: %+v", ex[0])
+	}
+	if !ex[1].SubnetGone || ex[1].SubnetVPCUnread != "" || ex[1].SubnetVPCID != "" {
+		t.Errorf("a deleted subnet: %+v, want SubnetGone", ex[1])
+	}
+	if ex[2].SubnetGone || ex[2].SubnetVPCUnread != "" {
+		t.Errorf("a VPC exclusion: %+v", ex[2])
+	}
+	denied := []BPAExclusion{subnetExclusion(BPAExclusionAllowBidirectional, "subnet-1")}
+	readExclusionSubnetVPCs(context.Background(), &fakeBPA{subnetErr: errors.New("Throttling: rate exceeded")}, denied)
+	if denied[0].SubnetGone || !strings.Contains(denied[0].SubnetVPCUnread, "ec2:DescribeSubnets: ") ||
+		!strings.Contains(denied[0].SubnetVPCUnread, "rate exceeded") {
+		t.Errorf("a failed read: %+v, want it recorded and not gone", denied[0])
+	}
+	if !(BlockPublicAccess{Exclusions: denied}).subnetVPCsUnread() || (BlockPublicAccess{Exclusions: ex}).subnetVPCsUnread() {
+		t.Error("subnetVPCsUnread does not follow SubnetVPCUnread")
+	}
+}
+
+// A BPA read that could not read an excluded subnet's VPC is a failed read,
+// so it is not cached, and the refusal it stops says why. One that found the
+// subnet deleted is cached, and refuses.
+func TestBlockPublicAccessUnreadExclusionSubnetIsNotCached(t *testing.T) {
+	f := bpaFake(BPAModeBlockIngress)
+	f.bpaExclusionsXML = bpaExclusionXML("exclusion-q", "arn:aws:ec2:us-west-2:123456789012:subnet/subnet-q", BPAExclusionAllowBidirectional, "create-in-progress")
+	f.exclusionSubnetsDenied = true
+	c := newFakeEC2Client(t, f)
+	var out bytes.Buffer
+	for i := 0; i < 2; i++ {
+		cfg := LaunchConfig{Region: pnRegion}
+		check, err := c.PreflightBlockPublicAccess(context.Background(), &cfg, &out)
+		if err != nil || !check.Likely || !strings.Contains(check.Unknown, "subnet subnet-q, whose VPC spawn could not read (ec2:DescribeSubnets: ") {
+			t.Fatalf("an unread exclusion subnet: %+v, %v; want a warning naming the failed read", check, err)
+		}
+	}
+	if n := countAction(f, "DescribeVpcBlockPublicAccessOptions"); n != 2 {
+		t.Errorf("%d BPA reads for two checks, want 2: a read that could not read an excluded subnet's VPC was cached", n)
+	}
+
+	gone := bpaFake(BPAModeBlockIngress)
+	gone.bpaExclusionsXML = bpaExclusionXML("exclusion-g", "arn:aws:ec2:us-west-2:123456789012:subnet/subnet-gone", BPAExclusionAllowBidirectional, "create-complete")
+	c = newFakeEC2Client(t, gone)
+	for i := 0; i < 2; i++ {
+		cfg := LaunchConfig{Region: pnRegion}
+		if _, err := c.PreflightBlockPublicAccess(context.Background(), &cfg, io.Discard); !errors.Is(err, ErrBlockPublicAccess) {
+			t.Fatalf("an exclusion on a deleted subnet: %v, want the refusal", err)
+		}
+	}
+	if n := countAction(gone, "DescribeVpcBlockPublicAccessOptions"); n != 1 {
+		t.Errorf("%d BPA reads for two checks, want 1", n)
+	}
+}
+
+// The newly certain refusals on the wire: exclusions not allowed, an
+// allow-egress exclusion under block-ingress, an exclusion on another
+// subnet for a launch naming its default subnet, and a dead VPC endpoint.
+func TestPreflightRefusesTheNewlyCertainCases(t *testing.T) {
+	vpcEgress := bpaExclusionXML("exclusion-e", "arn:aws:ec2:us-west-2:123456789012:vpc/vpc-def", BPAExclusionAllowEgress, "create-complete")
+	notAllowed := bpaFake(BPAModeBlockIngress)
+	notAllowed.bpaExclusionsXML = bpaExclusionXML("exclusion-b", "arn:aws:ec2:us-west-2:123456789012:vpc/vpc-def", BPAExclusionAllowBidirectional, "disable-complete")
+	egress := bpaFake(BPAModeBlockIngress)
+	egress.bpaExclusionsXML = vpcEgress
+	other := bpaFake(BPAModeBlockIngress)
+	other.subnets = append(other.subnets, fakeSubnet{id: "subnet-d2", vpc: "vpc-def", az: "us-west-2b", free: 100})
+	other.bpaExclusionsXML = bpaExclusionXML("exclusion-d2", "arn:aws:ec2:us-west-2:123456789012:subnet/subnet-d2", BPAExclusionAllowBidirectional, "create-complete")
+	dead := bpaFake(BPAModeBlockIngress)
+	dead.vpcEndpointsXML = strings.Replace(gatewayEndpointXML("vpce-s3", "s3"), "<state>available</state>", "<state>rejected</state>", 1) +
+		strings.Replace(interfaceEndpointXML("vpce-ec2", "ec2", true), "<state>available</state>", "<state>expired</state>", 1)
+	for name, c := range map[string]struct {
+		f    *fakeEC2
+		cfg  LaunchConfig
+		want string
+	}{
+		"exclusions not allowed":             {notAllowed, LaunchConfig{}, "exclusions are not allowed here"},
+		"allow-egress under block-ingress":   {egress, LaunchConfig{}, "is allow-egress, which does not open a public IP's traffic"},
+		"pinned, another subnet's exclusion": {other, LaunchConfig{SubnetID: "subnet-d1"}, "subnet subnet-d1 in vpc-def"},
+		"rejected and expired endpoints":     {dead, LaunchConfig{}, "vpc-def is the default VPC as AWS creates it"},
+	} {
+		if name == "exclusions not allowed" {
+			c.f.bpaNotAllowed = true
+		}
+		cfg := c.cfg
+		cfg.Region = pnRegion
+		_, err := newFakeEC2Client(t, c.f).PreflightBlockPublicAccess(context.Background(), &cfg, io.Discard)
+		if !errors.Is(err, ErrBlockPublicAccess) || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v; want the refusal, saying %q", name, err, c.want)
+		}
+	}
+	// #1702 review: where exclusions are not allowed, one not yet
+	// disable-complete may still apply; and an allow-egress exclusion whose
+	// update failed may be in its earlier mode. Both warn.
+	for name, x := range map[string]struct {
+		xml        string
+		notAllowed bool
+	}{
+		"not allowed, an exclusion still create-complete": {bpaExclusionXML("exclusion-b", "arn:aws:ec2:us-west-2:123456789012:vpc/vpc-def",
+			BPAExclusionAllowBidirectional, "create-complete"), true},
+		"an allow-egress exclusion whose update failed": {bpaExclusionXML("exclusion-e", "arn:aws:ec2:us-west-2:123456789012:vpc/vpc-def",
+			BPAExclusionAllowEgress, "update-failed"), false},
+	} {
+		f := bpaFake(BPAModeBlockIngress)
+		f.bpaExclusionsXML, f.bpaNotAllowed = x.xml, x.notAllowed
+		cfg := LaunchConfig{Region: pnRegion}
+		var out bytes.Buffer
+		if check, err := newFakeEC2Client(t, f).PreflightBlockPublicAccess(context.Background(), &cfg, &out); err != nil || !check.Likely {
+			t.Errorf("%s: %+v, %v; want a warning", name, check, err)
+		}
+		if name == "an allow-egress exclusion whose update failed" && !strings.Contains(out.String(), "a failed update may leave it in its earlier mode") {
+			t.Errorf("%s: the warning does not say why:\n%s", name, out.String())
+		}
+	}
+	// A pinned launch is still warned about when the exclusion is on its
+	// own subnet, being created.
+	pending := bpaFake(BPAModeBlockIngress)
+	pending.bpaExclusionsXML = bpaExclusionXML("exclusion-d1", "arn:aws:ec2:us-west-2:123456789012:subnet/subnet-d1", BPAExclusionAllowBidirectional, "create-in-progress")
+	cfg := LaunchConfig{Region: pnRegion, SubnetID: "subnet-d1"}
+	if check, err := newFakeEC2Client(t, pending).PreflightBlockPublicAccess(context.Background(), &cfg, io.Discard); err != nil || !check.Likely {
+		t.Errorf("pinned, its own subnet's exclusion being created: %+v, %v; want a warning", check, err)
+	}
+}
+
+// pristineReason names the read that failed for an exclusion's subnet, and
+// says spawn did not read it when no read was made.
+func TestPristineReasonNamesAnUnreadExclusionSubnet(t *testing.T) {
+	net := pristineNetFor("subnet-a", "subnet-b")
+	for _, c := range []struct {
+		unread, want string
+	}{
+		{"ec2:DescribeSubnets: throttled", "exclusion exclusion-subnet-q (allow-bidirectional, create-in-progress) is on subnet subnet-q, whose VPC spawn could not read (ec2:DescribeSubnets: throttled)"},
+		{"", "is on subnet subnet-q, whose VPC spawn did not read"},
+	} {
+		e := subnetExclusion(BPAExclusionAllowBidirectional, "subnet-q")
+		e.State, e.SubnetVPCUnread = "create-in-progress", c.unread
+		if got := pristineReason(bpaWith(BPAModeBlockIngress, e), pristineTarget(), "123456789012", nil, net, nil, true); !strings.Contains(got, c.want) {
+			t.Errorf("reason = %q, want %q", got, c.want)
+		}
+	}
+}
+
+// Only a deleted, rejected, failed or expired endpoint carries nothing.
+func TestPristineEndpointCarries(t *testing.T) {
+	for state, want := range map[string]bool{
+		"available": true, "pending": true, "pendingAcceptance": true, "deleting": true, "partial": true, "": true, "something-new": true,
+		"deleted": false, "rejected": false, "failed": false, "expired": false, "Rejected": false,
+	} {
+		if got := (pristineEndpoint{id: "vpce-1", state: state}).carries(); got != want {
+			t.Errorf("an endpoint %q: carries = %v, want %v", state, got, want)
+		}
+	}
+	// The read keeps every endpoint and its state; the verdict filters.
+	f := bpaFake(BPAModeBlockIngress)
+	f.vpcEndpointsXML = strings.Replace(gatewayEndpointXML("vpce-s3", "s3"), "<state>available</state>", "<state>failed</state>", 1)
+	p, err := readPristine(context.Background(), newFakeEC2Client(t, f).regionalEC2(pnRegion), "vpc-def", []string{"subnet-d1"})
+	if err != nil || len(p.endpoints) != 1 || p.endpoints[0] != (pristineEndpoint{id: "vpce-s3", state: "failed"}) {
+		t.Errorf("read %+v, %v", p.endpoints, err)
+	}
+}
+
+// A default subnet has no route table association of its own: the warning
+// says how to read the VPC's main route table too.
+func TestWarningSuggestsTheMainRouteTable(t *testing.T) {
+	c := exclusionVerdict(bpaWith(BPAModeBlockIngress), pristineTarget(), BPARemedies{})
+	c.Blocked, c.Likely, c.Unknown = false, true, "vpc-def has VPC endpoints (vpce-1)"
+	w := c.Warning()
+	for _, want := range []string{
+		"aws ec2 describe-route-tables --region us-west-2 --filters Name=association.subnet-id,Values=subnet-a\n",
+		"aws ec2 describe-route-tables --region us-west-2 --filters Name=vpc-id,Values=vpc-def Name=association.main,Values=true\n",
+		"the VPC's main route table", "every default subnet uses the main one",
+	} {
+		if !strings.Contains(w, want) {
+			t.Errorf("the warning does not say %q:\n%s", want, w)
+		}
+	}
+	if s := c.Summary(); !strings.Contains(s, "the VPC's main one") {
+		t.Errorf("the summary does not name the main route table: %s", s)
+	}
+}
+
+// A caller that cannot choose the subnet or drop the public IP is named
+// only what it can do: an exclusion on the VPC, and its own ways out. The
+// zero value keeps every remedy.
+func TestBPARemediesFollowTheCaller(t *testing.T) {
+	prev := BlockPublicAccessOverride
+	BlockPublicAccessOverride = "--allow-block-public-access"
+	t.Cleanup(func() { BlockPublicAccessOverride = prev })
+
+	fixed := BPARemedies{NoSubnetChoice: true, PublicIPOnly: true}
+	warm := BPARemedies{NoSubnetChoice: true, PublicIPOnly: true, Also: []string{"pass --no-warm, which launches no warm seed"}}
+	verdicts := func(r BPARemedies) map[string]string {
+		blocked := exclusionVerdict(bpaWith(BPAModeBlockBidirectional), pristineTarget(), r)
+		likely := blocked
+		likely.Blocked, likely.Likely, likely.Unknown = false, true, "vpc-def has VPC endpoints (vpce-1)"
+		partial := exclusionVerdict(bpaWith(BPAModeBlockIngress, subnetExclusion(BPAExclusionAllowBidirectional, "subnet-b")), pristineTarget(), r)
+		noVPC := exclusionVerdict(bpaWith(BPAModeBlockIngress), BPATarget{Region: bpaRegion, NoDefaultVPC: true}, r)
+		return map[string]string{
+			"refusal": blocked.Explain(), "warning": likely.Warning(), "summary": blocked.Summary(),
+			"partly open": partial.Summary(), "no default VPC": noVPC.Summary(),
+		}
+	}
+	const vpcCommand = "aws ec2 create-vpc-block-public-access-exclusion --region us-west-2 --vpc-id vpc-def --internet-gateway-exclusion-mode allow-bidirectional"
+	for name, r := range map[string]BPARemedies{"fixed": fixed, "warm seed": warm} {
+		for what, msg := range verdicts(r) {
+			for _, never := range []string{"--subnet-id <", "--subnet-id subnet-", "launch into it", "--no-public-ip", "--bootstrap-egress",
+				"NAT gateway's subnet has an exclusion", "VPC endpoints for s3 (gateway)", "LaunchConfig."} {
+				if strings.Contains(msg, never) {
+					t.Errorf("%s, %s: names %q, which its caller cannot do:\n%s", name, what, never, msg)
+				}
+			}
+		}
+		v := verdicts(r)
+		for _, what := range []string{"refusal", "warning", "summary"} {
+			if !strings.Contains(v[what], vpcCommand) {
+				t.Errorf("%s, %s: does not ask for the VPC's exclusion:\n%s", name, what, v[what])
+			}
+			if hasWarm := strings.Contains(v[what], "--no-warm"); hasWarm != (name == "warm seed") {
+				t.Errorf("%s, %s: names --no-warm = %v:\n%s", name, what, hasWarm, v[what])
+			}
+		}
+		if !strings.Contains(v["refusal"], "this command cannot choose the subnet") || !strings.Contains(v["refusal"], "Pass --allow-block-public-access to launch anyway") {
+			t.Errorf("%s: the refusal:\n%s", name, v["refusal"])
+		}
+	}
+	all := verdicts(BPARemedies{})
+	for what, want := range map[string]string{
+		"refusal": "--no-public-ip --subnet-id <subnet-id>", "warning": "--no-public-ip with --bootstrap-egress proxy",
+		"summary": "--no-public-ip --subnet-id <subnet-id>", "partly open": "so launch into it (--subnet-id subnet-b)",
+		"no default VPC": "so pass --subnet-id <subnet-id>",
+	} {
+		if !strings.Contains(all[what], want) {
+			t.Errorf("every remedy, %s: does not say %q:\n%s", what, want, all[what])
+		}
+	}
+	if !strings.Contains(all["refusal"], "--subnet-id subnet-a --internet-gateway-exclusion-mode allow-bidirectional") {
+		t.Errorf("every remedy: the refusal does not offer the subnet exclusion:\n%s", all["refusal"])
+	}
+	// Through the check: the LaunchConfig's remedies reach the message.
+	cfg := LaunchConfig{Region: pnRegion, BlockPublicAccessRemedies: fixed}
+	_, err := newFakeEC2Client(t, bpaFake(BPAModeBlockIngress)).PreflightBlockPublicAccess(context.Background(), &cfg, io.Discard)
+	if !errors.Is(err, ErrBlockPublicAccess) || strings.Contains(err.Error(), "--no-public-ip") || !strings.Contains(err.Error(), "cannot choose the subnet") {
+		t.Errorf("the check did not carry the caller's remedies: %v", err)
+	}
+}
+
+// An allow-egress exclusion still being created never opens a public IP,
+// so the refusal does not say to wait for it.
+func TestPendingAllowEgressIsNotWorthWaitingFor(t *testing.T) {
+	e := vpcExclusion(BPAExclusionAllowEgress, "vpc-def")
+	e.State = "create-in-progress"
+	msg := exclusionVerdict(bpaWith(BPAModeBlockIngress, e), pristineTarget(), BPARemedies{}).Explain()
+	if strings.Contains(msg, "launch again once it is complete") || !strings.Contains(msg, "does not open a public IP's traffic once it is complete either") {
+		t.Errorf("a pending allow-egress exclusion:\n%s", msg)
+	}
+	e.State = "update-in-progress" // may be changing its mode
+	if msg := exclusionVerdict(bpaWith(BPAModeBlockIngress, e), pristineTarget(), BPARemedies{}).Explain(); !strings.Contains(msg, "launch again once it is complete") {
+		t.Errorf("an allow-egress exclusion being updated:\n%s", msg)
+	}
+}
+
+// The caller's account is read once per client: a refusal checked again,
+// as Launch and each job array member do, makes no second STS call, so a
+// throttle cannot turn it into a warning.
+func TestNotPristineReadsTheCallerAccountOnce(t *testing.T) {
+	f := bpaFake(BPAModeBlockIngress)
+	c := newFakeEC2Client(t, f)
+	for i := 0; i < 3; i++ {
+		cfg := LaunchConfig{Region: pnRegion}
+		if _, err := c.PreflightBlockPublicAccess(context.Background(), &cfg, io.Discard); !errors.Is(err, ErrBlockPublicAccess) {
+			t.Fatalf("check %d: %v, want the refusal", i, err)
+		}
+	}
+	if n := countAction(f, "GetCallerIdentity"); n != 1 {
+		t.Errorf("%d sts:GetCallerIdentity calls for three checks, want 1", n)
+	}
+}
+
+// --allow-block-public-access prints the refusal without telling its
+// reader to pass the flag it passed.
+func TestOverrideDoesNotRepeatTheAdvice(t *testing.T) {
+	prev := BlockPublicAccessOverride
+	BlockPublicAccessOverride = "--allow-block-public-access"
+	t.Cleanup(func() { BlockPublicAccessOverride = prev })
+	var out bytes.Buffer
+	cfg := LaunchConfig{Region: pnRegion, AllowBlockPublicAccess: true}
+	if _, err := newFakeEC2Client(t, bpaFake(BPAModeBlockIngress)).PreflightBlockPublicAccess(context.Background(), &cfg, &out); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); strings.Contains(got, "to launch anyway") || !strings.Contains(got, "Launching anyway (--allow-block-public-access)") ||
+		!strings.Contains(got, "Ask the account owner for one of") || !strings.Contains(got, BlockPublicAccessDocURL) {
+		t.Errorf("the escaped refusal:\n%s", got)
+	}
+	if got := exclusionVerdict(bpaWith(BPAModeBlockIngress), pristineTarget(), BPARemedies{}).Explain(); !strings.Contains(got, "Pass --allow-block-public-access to launch anyway") {
+		t.Errorf("the refusal itself lost the advice:\n%s", got)
+	}
+}
+
+// #1702 review: a multi-EFA launch naming no subnet lands in SubnetInAZ's
+// choice. That is spawn's pick, not the caller's, so an exclusion on another
+// default subnet (one the caller could launch into) leaves it a warning,
+// where the same launch pinned by the caller is refused.
+func TestASubnetSpawnChoseCountsOtherSubnetsExclusions(t *testing.T) {
+	world := func() *fakeEC2 {
+		f := bpaFake(BPAModeBlockIngress)
+		f.subnets = append(f.subnets, fakeSubnet{id: "subnet-d2", vpc: "vpc-def", az: "us-west-2b", free: 100})
+		f.bpaExclusionsXML = bpaExclusionXML("exclusion-d2", "arn:aws:ec2:us-west-2:123456789012:subnet/subnet-d2", BPAExclusionAllowBidirectional, "create-complete")
+		return f
+	}
+	efa := LaunchConfig{Region: pnRegion, AvailabilityZone: "us-west-2a", VPCID: "vpc-def", EFAEnabled: true, EFAInterfaces: 2, AMI: "ami-0123456789abcdef0"}
+	check, err := newFakeEC2Client(t, world()).PreflightBlockPublicAccess(context.Background(), &efa, io.Discard)
+	if err != nil || !check.Likely || !check.Target.chosen || !strings.Contains(check.Unknown, "exclusion-d2") {
+		t.Errorf("spawn's choice, another subnet excluded: %+v, %v; want a warning naming the exclusion", check, err)
+	}
+	pinned := LaunchConfig{Region: pnRegion, SubnetID: "subnet-d1"}
+	if _, err := newFakeEC2Client(t, world()).PreflightBlockPublicAccess(context.Background(), &pinned, io.Discard); !errors.Is(err, ErrBlockPublicAccess) {
+		t.Errorf("the caller's own pin, another subnet excluded: %v; want the refusal", err)
+	}
+}
+
+// #1702 review: the account is kept only when STS gave it. IMDS's fallback is
+// the host's account, which need not be the credentials', so it is asked
+// again next time.
+func TestAccountIDCachedKeepsOnlySTSAnswers(t *testing.T) {
+	prev := imdsIdentity
+	imdsIdentity = func(context.Context) (imds.InstanceIdentityDocument, error) {
+		return imds.InstanceIdentityDocument{AccountID: "999999999999"}, nil
+	}
+	t.Cleanup(func() { imdsIdentity = prev })
+	f := &fakeEC2{stsDenied: true}
+	c := newFakeEC2Client(t, f)
+	for i := 0; i < 2; i++ {
+		if id, err := c.accountIDCached(context.Background()); err != nil || id != "999999999999" {
+			t.Fatalf("IMDS fallback: %q, %v", id, err)
+		}
+	}
+	if n := countAction(f, "GetCallerIdentity"); n != 2 {
+		t.Errorf("%d STS calls for two reads answered by IMDS, want 2: the host's account was kept", n)
+	}
+	f = &fakeEC2{}
+	c = newFakeEC2Client(t, f)
+	for i := 0; i < 2; i++ {
+		if id, err := c.accountIDCached(context.Background()); err != nil || id != "123456789012" {
+			t.Fatalf("STS: %q, %v", id, err)
+		}
+	}
+	if n := countAction(f, "GetCallerIdentity"); n != 1 {
+		t.Errorf("%d STS calls for two reads STS answered, want 1", n)
 	}
 }

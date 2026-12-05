@@ -359,7 +359,7 @@ func runAppLaunch(cmd *cobra.Command, args []string) error {
 	// profile and the security group below, which a refusal at Launch would
 	// leave behind. An app launches into the default VPC with a public IP.
 	if err := preflightBlockPublicAccess(ctx, client, &spawnclient.LaunchConfig{Region: region, InstanceType: instanceType,
-		AllowBlockPublicAccess: allowBlockPublicAccess}, os.Stderr); err != nil {
+		AllowBlockPublicAccess: allowBlockPublicAccess, BlockPublicAccessRemedies: defaultVPCOnlyRemedies}, os.Stderr); err != nil {
 		return err
 	}
 
@@ -540,8 +540,10 @@ func runAppLaunch(cmd *cobra.Command, args []string) error {
 		// grow the root, never undershoot the DLAMI.
 		RootVolumeSizeGiB: 100,
 		// --allow-block-public-access (#1691): Launch refuses what VPC Block
-		// Public Access blocks on every path.
-		AllowBlockPublicAccess: allowBlockPublicAccess,
+		// Public Access blocks on every path. The remedies are this
+		// command's (#1702): it has no --subnet-id or --no-public-ip.
+		AllowBlockPublicAccess:    allowBlockPublicAccess,
+		BlockPublicAccessRemedies: defaultVPCOnlyRemedies,
 	}
 
 	// 12. Launch

@@ -41,6 +41,26 @@ func addAllowBlockPublicAccessFlag(c *cobra.Command) {
 	c.Flags().BoolVar(&allowBlockPublicAccess, allowBlockPublicAccessFlag, false, allowBlockPublicAccessUsage)
 }
 
+// defaultVPCOnlyRemedies are the BPA remedies of a command that launches
+// into the default VPC with a public IP and has no flag to change either
+// (#1702): `spawn app launch` and `spawn pool create`, whose messages then
+// ask only for an exclusion on the VPC, not name a --subnet-id or
+// --no-public-ip they do not have. Set on both the command's check and the
+// LaunchConfig it launches, so Launch's repeat of the check prints the same
+// text, which is not printed twice.
+var defaultVPCOnlyRemedies = aws.BPARemedies{NoSubnetChoice: true, PublicIPOnly: true}
+
+// publicIPOnlyRemedies are the BPA remedies of a command that can choose
+// the subnet (--subnet-id) but has no --no-public-ip or egress proxy
+// (#1702 review): `spawn burst` and `spawn service`.
+var publicIPOnlyRemedies = aws.BPARemedies{PublicIPOnly: true}
+
+// warmSeedRemedies are `spawn image import`'s for its warm seed, which
+// launches into the default VPC with a public IP: its --subnet-id is Image
+// Builder's, not the seed's. --no-warm builds no seed.
+var warmSeedRemedies = aws.BPARemedies{NoSubnetChoice: true, PublicIPOnly: true,
+	Also: []string{"pass --no-warm, which builds only the raw imported AMI and launches no warm seed (--subnet-id is Image Builder's subnet, not the seed's)"}}
+
 // preflightBlockPublicAccessFor runs aws.Client.PreflightBlockPublicAccess. A
 // package-level seam so tests need no AWS.
 var preflightBlockPublicAccessFor = func(ctx context.Context, awsClient *aws.Client, config *aws.LaunchConfig, out io.Writer) (aws.BPACheck, error) {
