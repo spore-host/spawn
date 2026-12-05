@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"testing"
@@ -37,6 +39,10 @@ type egressProxyFakes struct {
 	prompts    int
 	answer     bool
 	profiles   int
+	// bpa is the VPC Block Public Access check's answer (nil: pass, leaving
+	// the network as it is); bpaAllow records each call's override.
+	bpa      func(n *aws.PrivateNetwork) error
+	bpaAllow []bool
 }
 
 func stubEgressProxyCommands(t *testing.T, inv []deploy.VPCInventory) *egressProxyFakes {
@@ -62,6 +68,13 @@ func stubEgressProxyCommands(t *testing.T, inv []deploy.VPCInventory) *egressPro
 			},
 			network: func(context.Context, string, string) (aws.PrivateNetwork, error) {
 				return aws.PrivateNetwork{VPCID: "vpc-1", PublicSubnets: []aws.PublicSubnet{{SubnetID: "subnet-pub", AvailabilityZone: "us-west-2a"}}}, nil
+			},
+			blockPublicAccess: func(_ context.Context, _ string, n *aws.PrivateNetwork, allow bool, _ io.Writer) error {
+				f.bpaAllow = append(f.bpaAllow, allow)
+				if f.bpa == nil {
+					return nil
+				}
+				return f.bpa(n)
 			},
 			audit: newAuditLogger("123456789012", "test"),
 			now:   func() time.Time { return epNow },
@@ -464,5 +477,44 @@ func TestEgressProxyUpgradeFailure(t *testing.T) {
 	out, err := runEP(t, runEgressProxyUpgrade)
 	if !errors.Is(err, deploy.ErrNotReady) || strings.Contains(out, "terminated the old proxy") {
 		t.Errorf("err %v, out %q", err, out)
+	}
+}
+
+// #1691 third review, finding 5: upgrade places the new proxy only in the
+// public subnets VPC Block Public Access lets it out of, and when none does
+// it refuses before the prompt, the role and the launch;
+// --allow-block-public-access reaches the check.
+func TestEgressProxyUpgradeChecksBlockPublicAccess(t *testing.T) {
+	f := stubEgressProxyCommands(t, upgradeInventory())
+	egressProxyUpgradeVPC = "vpc-1"
+	f.bpa = func(*aws.PrivateNetwork) error { return fmt.Errorf("%w: no exclusion", aws.ErrBlockPublicAccess) }
+	if _, err := runEP(t, runEgressProxyUpgrade); !errors.Is(err, aws.ErrBlockPublicAccess) {
+		t.Fatalf("err = %v, want the BPA refusal", err)
+	}
+	if f.prompts != 0 || f.profiles != 0 || len(f.upgrades) != 0 {
+		t.Errorf("refused after %d prompt(s), %d profile setup(s), %d upgrade(s); want none", f.prompts, f.profiles, len(f.upgrades))
+	}
+
+	f = stubEgressProxyCommands(t, upgradeInventory())
+	egressProxyUpgradeVPC, egressProxyUpgradeYes = "vpc-1", true
+	prev := allowBlockPublicAccess
+	allowBlockPublicAccess = true
+	t.Cleanup(func() { allowBlockPublicAccess = prev })
+	f.bpa = func(n *aws.PrivateNetwork) error {
+		n.PublicSubnets = []aws.PublicSubnet{{SubnetID: "subnet-excluded", AvailabilityZone: "us-west-2b"}}
+		return nil
+	}
+	f.upgradeRes = deploy.UpgradeResult{New: deploy.Proxy{InstanceID: "i-new", PrivateIP: "10.0.1.9", Created: true}}
+	if _, err := runEP(t, runEgressProxyUpgrade); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.bpaAllow) != 1 || !f.bpaAllow[0] {
+		t.Errorf("checked with %v, want the flag once", f.bpaAllow)
+	}
+	if len(f.requests) != 1 || len(f.requests[0].PublicSubnets) != 1 || f.requests[0].PublicSubnets[0].SubnetID != "subnet-excluded" {
+		t.Errorf("requests %+v, want the narrowed subnet", f.requests)
+	}
+	if egressProxyUpgradeCmd.Flags().Lookup(allowBlockPublicAccessFlag) == nil {
+		t.Error("egress-proxy upgrade registers no --allow-block-public-access")
 	}
 }

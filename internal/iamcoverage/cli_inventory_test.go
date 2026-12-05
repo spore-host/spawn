@@ -193,6 +193,8 @@ const bpaReadAction = "ec2:DescribeVpcBlockPublicAccessOptions"
 // there is nothing for --allow-block-public-access to let past.
 var bpaOverrideNotNeeded = map[string]string{
 	"spawn doctor": "reports BPA, launches nothing",
+	// The orchestrator launches the stages later; submit only warns (#1691).
+	"spawn pipeline launch": "warns about BPA for its stages, refuses nothing",
 }
 
 // checkBPAOverrideFlag is the #1691 review's gate: aws.Client.Launch refuses

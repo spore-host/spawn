@@ -81,18 +81,18 @@ func preflightSweepBlockPublicAccess(ctx context.Context, awsClient *aws.Client,
 
 // scheduleBlockPublicAccessCheck is `spawn schedule create`'s
 // detachedBootstrap.publicAccessOf: each member checked now, with
-// --allow-block-public-access, and, where BPA is on, one warning that the
-// schedule's later runs are not checked again.
+// --allow-block-public-access, and, in each region where BPA is on, one
+// warning that the schedule's later runs are not checked again.
 func scheduleBlockPublicAccessCheck(ctx context.Context, client *aws.Client, out io.Writer) func(cfg *aws.LaunchConfig) error {
-	warned := false
+	warned := map[string]bool{}
 	return func(cfg *aws.LaunchConfig) error {
 		cfg.AllowBlockPublicAccess = cfg.AllowBlockPublicAccess || allowBlockPublicAccess
 		check, err := preflightBlockPublicAccessFor(ctx, client, cfg, nil, out)
 		if err != nil {
 			return err
 		}
-		if check.BPA.On() && !warned {
-			warned = true
+		if check.BPA.On() && !warned[check.BPA.Region] {
+			warned[check.BPA.Region] = true
 			fmt.Fprintf(out, "⚠️  VPC Block Public Access is %s in %s. spawn checked it for this schedule's members now; its runs "+
 				"come later and are not checked again, so if an exclusion is removed or BPA tightened before a run, that run's "+
 				"members retire at boot. More: %s\n", check.BPA.Mode, check.BPA.Region, aws.BlockPublicAccessDocURL)

@@ -171,6 +171,13 @@ func Launch(ctx context.Context, deps Deps, spec *taskproto.TaskSpec, region str
 		return nil, fmt.Errorf("results_prefix %q is not an s3://bucket/prefix URI", spec.ResultsPrefix)
 	}
 
+	// VPC Block Public Access (#1691), before the bucket, the cleared records,
+	// the staging bucket and the role, none of which the provisioner's own
+	// check would undo.
+	if err := preflightBlockPublicAccess(ctx, deps, spec, sized, region, resultsPrefix, warn); err != nil {
+		return nil, err
+	}
+
 	// Create the bucket only when it is the one spawn manages. A caller who names
 	// their own bucket gets an error if it does not exist, rather than having a
 	// stray bucket created from a typo and the run reported as a success.
@@ -282,6 +289,36 @@ func Launch(ctx context.Context, deps Deps, spec *taskproto.TaskSpec, region str
 		ResultsBucket:    resultsBucket,
 		ResultsKeyPrefix: resultsKeyPrefix,
 	}, nil
+}
+
+// blockPublicAccessChecker is the VPC Block Public Access preflight (#1691).
+// *aws.Client satisfies it; an AWS that does not (a test fake) is not
+// checked here, and the provisioner's launch checks it.
+type blockPublicAccessChecker interface {
+	PreflightBlockPublicAccess(ctx context.Context, cfg *aws.LaunchConfig, internet []string, out io.Writer) (aws.BPACheck, error)
+}
+
+// *aws.Client must keep satisfying it, or no task would be checked.
+var _ blockPublicAccessChecker = (*aws.Client)(nil)
+
+// preflightBlockPublicAccess refuses, before Launch creates anything, a task
+// whose instance VPC Block Public Access would certainly block, unless
+// deps.AllowBlockPublicAccess (which prints it instead); a failed read or an
+// uncertain verdict is warned about on warn. The config is the one
+// buildTaskLaunch will build, with no profile or storage yet, which the check
+// does not read. A spec it cannot build yet is left to that call to refuse.
+func preflightBlockPublicAccess(ctx context.Context, deps Deps, spec *taskproto.TaskSpec, sized *taskproto.SizeResult, region, resultsPrefix string, warn io.Writer) error {
+	checker, ok := deps.AWS.(blockPublicAccessChecker)
+	if !ok {
+		return nil
+	}
+	cfg, _, err := buildTaskLaunch(spec, sized, region, "", resultsPrefix, "preflight", "")
+	if err != nil {
+		return nil
+	}
+	cfg.AllowBlockPublicAccess = deps.AllowBlockPublicAccess
+	_, err = checker.PreflightBlockPublicAccess(ctx, &cfg, nil, warn)
+	return err
 }
 
 func orDiscard(w io.Writer) io.Writer {

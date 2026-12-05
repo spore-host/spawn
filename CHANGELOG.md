@@ -18,14 +18,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--dry-run` passed.
   - **Where it's checked:** every launch path reads the region's BPA mode and
     exclusions first. That covers `spawn launch` (with `--dry-run`, job arrays,
-    MPI clusters and sweeps), `app launch`, `burst`, `service`, `pool create`,
-    `task run`, `array retry`, `image import`, `resume`, and the Go library's
-    `Launch` and `launcher.Provision`. A detached sweep is checked at
-    `--detach`, and a detached resume before the orchestrator relaunches its
-    members.
-  - **What's refused:** a launch whose subnet and VPC no exclusion opens. A
-    `--subnet-id` subnet that sends 0.0.0.0/0 to a NAT gateway BPA lets
-    through, or whose VPC endpoints serve everything, isn't refused. The
+    MPI clusters, sweeps and `--batch-queue`), `app launch`, `burst`,
+    `service`, `pool create`, `task run`, `array retry`, `image import`,
+    `resume`, `egress-proxy upgrade`, and the Go library's `Launch`,
+    `launcher.Provision` and `tasklaunch.Launch`. A detached sweep is checked
+    at `--detach`, and a detached resume before the orchestrator relaunches
+    its members. If the resume can't read the sweep's params, it still warns
+    about each of the sweep's regions where BPA is on.
+  - **`spawn pipeline launch`** warns, before it creates anything, about each
+    stage region where BPA would block its stages. It doesn't refuse: the
+    orchestrator launches the stages later, into the default VPC.
+  - **What's refused:** only a launch BPA certainly blocks. That's one where
+    no exclusion opens any subnet the instance may land in, and every one of
+    them sends 0.0.0.0/0 to an internet gateway with no other way out BPA
+    allows. A subnet that sends 0.0.0.0/0 to a NAT gateway BPA lets through,
+    or whose VPC endpoints serve everything, isn't refused. A route to a
+    transit gateway, a virtual private gateway or a peering connection, a
+    route spawn can't read, and a subnet choice that includes an excluded
+    subnet get a warning instead. The
     message explains BPA and its mode and names the VPC and subnet. It gives
     the exact `aws ec2 create-vpc-block-public-access-exclusion` command,
     noting that it weakens the control the account owner chose, and the other
@@ -38,17 +48,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     internet gateway. Where only some public subnets are excluded, the proxy
     is placed in, and reused from, only those.
   - **`spawn schedule create`** checks each member when the schedule is
-    created, and warns that its later runs aren't checked again.
+    created, and warns, once for each region where BPA is on, that its later
+    runs aren't checked again.
   - **`spawn doctor`** has a new "VPC Block Public Access" check for the
     default VPC. While BPA blocks a default launch, the check warns with the
     same remedies and doctor doesn't print "Ready to launch". The JSON output
     adds `ready_to_launch` and, on the check, `blocks_default_launch`.
-  - **A BPA read that fails or is denied** doesn't stop a launch: spawn warns
-    and launches. It re-reads the settings after a minute, so a long-running
-    caller sees a new exclusion. One case still refuses: once BPA is known to
-    block a `--subnet-id` subnet's internet gateway, a launch whose subnet
-    route can't be read is refused, and the message names the reads. The reads need
-    `ec2:DescribeVpcBlockPublicAccessOptions` and
+  - **A read that fails or is denied** doesn't stop a launch: spawn warns
+    and launches, whether it's the BPA settings or a subnet's route. It
+    re-reads the settings after a minute, so a long-running caller sees a new
+    exclusion. The reads need `ec2:DescribeVpcBlockPublicAccessOptions` and
     `ec2:DescribeVpcBlockPublicAccessExclusions`, and for a NAT gateway's own
     subnet `ec2:DescribeNatGateways`. All three are now listed in
     `docs/reference/cli-iam-actions.md`.

@@ -113,6 +113,32 @@ func launchWithBatchQueue(ctx context.Context, plat *platform.Platform, auditLog
 		return fmt.Errorf("failed to get caller identity: %w", err)
 	}
 
+	// Auto-detect AMI if not specified. A read, so it is done before
+	// anything is created: the VPC Block Public Access check below counts
+	// the image's aws CLI download.
+	resolvedAMI := ami
+	if resolvedAMI == "" {
+		awsClientForAMI, amiErr := aws.NewClientWithRegion(ctx, queueRegion)
+		if amiErr == nil {
+			if detected, amiErr2 := awsClientForAMI.GetRecommendedAMI(ctx, queueRegion, instanceType); amiErr2 == nil {
+				resolvedAMI = detected
+			}
+		}
+	}
+	launchConfig.Region, launchConfig.AMI = queueRegion, resolvedAMI
+
+	// Initialize AWS client pinned to the resolved queue region (#276).
+	awsClient, err := aws.NewClientWithRegion(ctx, queueRegion)
+	if err != nil {
+		return fmt.Errorf("failed to initialize AWS client: %w", err)
+	}
+
+	// VPC Block Public Access (#1691), before the queue upload, the key pair
+	// and the role, none of which Launch's own check would undo.
+	if err := preflightBlockPublicAccess(ctx, awsClient, launchConfig, nil, os.Stderr); err != nil {
+		return err
+	}
+
 	// Upload queue configuration to S3
 	fmt.Fprintf(os.Stderr, "\n📤 Uploading queue configuration to S3...\n")
 
@@ -172,30 +198,11 @@ func launchWithBatchQueue(ctx context.Context, plat *platform.Platform, auditLog
 	} else {
 		combinedScript = queueRunnerScript
 	}
-	queueUserData := encodeUserData(combinedScript)
-
-	// Auto-detect AMI if not specified
-	resolvedAMI := ami
-	if resolvedAMI == "" {
-		awsClientForAMI, amiErr := aws.NewClientWithRegion(ctx, queueRegion)
-		if amiErr == nil {
-			if detected, amiErr2 := awsClientForAMI.GetRecommendedAMI(ctx, queueRegion, instanceType); amiErr2 == nil {
-				resolvedAMI = detected
-			}
-		}
-	}
-
-	launchConfig.Region, launchConfig.AMI, launchConfig.UserData = queueRegion, resolvedAMI, queueUserData
+	launchConfig.UserData = encodeUserData(combinedScript)
 
 	// Zombie-instance guard (shared helper).
 	if err := guardZombieInstance(launchConfig); err != nil {
 		return err
-	}
-
-	// Initialize AWS client pinned to the resolved queue region (#276).
-	awsClient, err := aws.NewClientWithRegion(ctx, queueRegion)
-	if err != nil {
-		return fmt.Errorf("failed to initialize AWS client: %w", err)
 	}
 
 	// Set up SSH key pair if not specified

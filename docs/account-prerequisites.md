@@ -50,16 +50,26 @@ FATAL: no verified bootstrap body for spawn ...
 ### What spawn does
 
 - **Every launch checks before it creates anything.** That includes
-  `spawn launch` and its `--dry-run`, job arrays, MPI clusters and parameter
-  sweeps, as well as `spawn app launch`, `burst`, `service`, `pool create`,
-  `task run`, `array retry`, `image import`, `resume` and the Go library's
-  `Launch`. A detached sweep is checked at `--detach`, and a detached resume
-  before it hands the members to the orchestrator.
-- **How it decides.** spawn reads the region's mode and exclusions, works out
-  where the instance will land, and refuses a launch that BPA would block. With
-  `--subnet-id`, it also reads that subnet's route. A subnet that sends
-  0.0.0.0/0 to a NAT gateway BPA lets through, or whose VPC endpoints serve
-  everything the instance needs, works even with a public IP.
+  `spawn launch` and its `--dry-run`, job arrays, MPI clusters, parameter
+  sweeps and `--batch-queue`, as well as `spawn app launch`, `burst`,
+  `service`, `pool create`, `task run`, `array retry`, `image import`,
+  `resume`, `egress-proxy upgrade` and the Go library's `Launch`. A detached
+  sweep is checked at `--detach`, and a detached resume before it hands the
+  members to the orchestrator.
+- **`spawn pipeline launch` warns but doesn't refuse.** Its stages launch
+  later, into the default VPC, so it warns about each stage region where BPA
+  would block them.
+- **How it decides.** spawn refuses a launch only when it's certain BPA
+  blocks it, and warns otherwise. It reads the region's mode and exclusions
+  and works out which subnets the instance may land in. If no exclusion opens
+  them, it reads each subnet's route. It refuses only if every one of them
+  sends 0.0.0.0/0 to an internet gateway, with no other way out that BPA
+  allows. A subnet that sends 0.0.0.0/0 to a NAT gateway BPA lets through, or
+  whose VPC endpoints serve everything the instance needs, works even with a
+  public IP. A route to a transit gateway, a virtual private gateway or a
+  peering connection doesn't go through the internet gateway, so spawn warns
+  instead of refusing. It also warns when EC2 may pick a subnet that an
+  exclusion opens.
 - **What the refusal says.** It names the VPC and subnet, explains why the
   instance can't reach S3 or EC2, and gives the exact commands to ask for. You
   don't pay for a boot that retires.
@@ -71,13 +81,10 @@ FATAL: no verified bootstrap body for spawn ...
 - **spawn never changes BPA.** It only reads the settings. It doesn't create an
   exclusion or anything else.
 - **A read that fails doesn't stop a launch.** If your credentials can't read
-  the settings, spawn warns and launches. The exception: once BPA is known to
-  block a `--subnet-id` subnet's internet gateway, a subnet whose route can't
-  be read is refused, because the instance can reach nothing through that
-  gateway. The reads need
+  the settings, or a subnet's route, spawn warns and launches. The reads need
   `ec2:DescribeVpcBlockPublicAccessOptions` and
-  `ec2:DescribeVpcBlockPublicAccessExclusions`. With `--subnet-id`, the route
-  read also needs `ec2:DescribeRouteTables`, `ec2:DescribeVpcEndpoints` and
+  `ec2:DescribeVpcBlockPublicAccessExclusions`. The route read also needs
+  `ec2:DescribeRouteTables`, `ec2:DescribeVpcEndpoints` and
   `ec2:DescribeNatGateways`. The IAM baseline grants all five. spawn
   re-reads the settings after a minute, so a long-running caller notices a
   new exclusion.

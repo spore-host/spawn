@@ -478,6 +478,7 @@ field PrivateNetwork.AvailabilityZone string
 field PrivateNetwork.DefaultRoute string
 field PrivateNetwork.EgressProxyBlocked string
 field PrivateNetwork.Endpoints []PrivateEndpoint
+field PrivateNetwork.InternetGatewayID string
 field PrivateNetwork.NATBlocked string
 field PrivateNetwork.NATGatewayID string
 field PrivateNetwork.NATGatewaySubnetID string
@@ -627,6 +628,7 @@ func (*Client) DescribeSporedLiveness(ctx context.Context, region, instanceID st
 func (*Client) DiscoverManagedResources(ctx context.Context, opts DiscoverOptions) ([]ManagedResource, int, error)
 func (*Client) EFACapacityInRegion(ctx context.Context, instanceType, region string) (EFACapacity, error)
 func (*Client) EFSMountTargetIP(ctx context.Context, filesystemID, region, subnetID, az string) (string, error)
+func (*Client) EgressProxyBlockPublicAccess(ctx context.Context, region string, n *PrivateNetwork, allow bool, out io.Writer) error
 func (*Client) ElasticIPQuotaInRegion(ctx context.Context, region string) (ElasticIPQuota, error)
 func (*Client) EnableTracing()
 func (*Client) EnsureDNSInvokeGrant(ctx context.Context, roleName, functionARN string) error

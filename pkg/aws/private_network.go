@@ -211,6 +211,11 @@ type PrivateNetwork struct {
 	RouteTableID string
 	// NATGatewayID is the NAT gateway the route table sends 0.0.0.0/0 to.
 	NATGatewayID string
+	// InternetGatewayID is the internet gateway (igw-) the route table sends
+	// 0.0.0.0/0 to, or "": the path VPC Block Public Access judges for an
+	// instance with a public IP (#1691). A virtual private gateway (vgw-),
+	// which the same GatewayId field can name, is not one.
+	InternetGatewayID string
 	// NATGatewaySubnetID is the NAT gateway's own subnet, which VPC Block
 	// Public Access judges its traffic by (#1691), read with
 	// ec2:DescribeNatGateways. "" when there is no NAT gateway or it could
@@ -587,6 +592,9 @@ func describePrivateNetwork(ctx context.Context, api privateNetworkAPI, region, 
 	n.RouteTableID = aws.ToString(rt.RouteTableId)
 	route := defaultRoute(*rt)
 	n.NATGatewayID, n.DefaultRoute = route.nat, route.desc
+	if strings.HasPrefix(route.gateway, "igw-") {
+		n.InternetGatewayID = route.gateway
+	}
 	if n.NATGatewayID != "" {
 		n.NATGatewaySubnetID = natGatewaySubnet(ctx, api, n.NATGatewayID)
 	}
@@ -714,7 +722,16 @@ func defaultRoute(rt types.RouteTable) routeTarget {
 			return routeTarget{nat: aws.ToString(r.NatGatewayId)}
 		case aws.ToString(r.GatewayId) != "":
 			t.gateway = aws.ToString(r.GatewayId)
-			t.desc = "internet gateway " + t.gateway
+			switch {
+			case strings.HasPrefix(t.gateway, "igw-"):
+				t.desc = "internet gateway " + t.gateway
+			case strings.HasPrefix(t.gateway, "vgw-"):
+				t.desc = "virtual private gateway " + t.gateway
+			default:
+				t.desc = "gateway " + t.gateway
+			}
+		case aws.ToString(r.VpcPeeringConnectionId) != "":
+			t.desc = "VPC peering connection " + aws.ToString(r.VpcPeeringConnectionId)
 		case aws.ToString(r.TransitGatewayId) != "":
 			t.desc = "transit gateway " + aws.ToString(r.TransitGatewayId)
 		case aws.ToString(r.InstanceId) != "":

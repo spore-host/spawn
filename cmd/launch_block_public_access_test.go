@@ -8,11 +8,15 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
+	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/spore-host/spawn/pkg/aws"
+	"github.com/spore-host/spawn/pkg/pipeline"
 	"github.com/spore-host/spawn/pkg/queue"
 	"github.com/spore-host/spawn/pkg/sweep"
 )
@@ -389,6 +393,19 @@ func TestLaunchingCommandsCheckBPABeforeCreatingAnything(t *testing.T) {
 			_, err = launchServiceInstance(context.Background(), io.Discard, client, "us-east-1")
 			return err
 		},
+		// #1691 third review, finding 4: before the queue upload, the key
+		// pair and the role.
+		"batch queue": func(t *testing.T) error {
+			p := filepath.Join(t.TempDir(), "queue.json")
+			body := `{"queue_id": "q-1", "queue_name": "q", "jobs": [{"job_id": "a", "command": "true", "timeout": "1m"}]}`
+			if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			prevF, prevQ, prevT, prevR, prevA := batchQueueFile, queueTemplate, instanceType, region, ami
+			batchQueueFile, queueTemplate, instanceType, region, ami = p, "", "c7i.large", "us-east-1", "ami-0123456789abcdef0"
+			t.Cleanup(func() { batchQueueFile, queueTemplate, instanceType, region, ami = prevF, prevQ, prevT, prevR, prevA })
+			return launchWithBatchQueue(context.Background(), nil, nil)
+		},
 		"burst": func(t *testing.T) error {
 			prevC, prevT, prevA, prevJ, prevTTL := burstCount, burstInstanceType, burstAMI, burstJobArrayID, burstTTL
 			burstCount, burstInstanceType, burstAMI, burstJobArrayID, burstTTL = 1, "c7i.large", "ami-0123456789abcdef0", "arr-1", "1h"
@@ -414,5 +431,196 @@ func TestLaunchingCommandsCheckBPABeforeCreatingAnything(t *testing.T) {
 				t.Errorf("mutating AWS call(s) before the refusal: %v", m)
 			}
 		})
+	}
+}
+
+// #1691 third review, finding 2: the public-IP re-check rebuilds what the
+// subnet check does (tags, target OS) and carries the member's AMI, its
+// row's or the defaults', so the check counts the image's aws CLI download;
+// members that differ only in AMI are checked apart.
+func TestDetachedPublicIPRecheckRebuildsTheMember(t *testing.T) {
+	b, _ := json.Marshal(aws.NewLaunchSettings(aws.LaunchConfig{SubnetID: "subnet-a", AvailabilityZone: "us-east-1a"}, "", 0))
+	var settings map[string]interface{}
+	_ = json.Unmarshal(b, &settings)
+	tags := map[string]interface{}{"spawn:os": "windows", "spawn:burst": "true"}
+	pf := &ParamFileFormat{Defaults: map[string]interface{}{"region": "us-east-1", "ami": "ami-default"}, Params: []map[string]interface{}{
+		{detachedLaunchSettingsKey: settings, detachedTagsKey: tags, "ami": "ami-row"},
+		{detachedLaunchSettingsKey: settings, detachedTagsKey: tags}, // the defaults' AMI: another check
+		{detachedLaunchSettingsKey: settings, detachedTagsKey: tags}, // the same again: no new check
+	}}
+	checks, err := detachedPublicIPRechecks(&sweep.SweepRecord{TotalParams: 3}, pf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(checks) != 2 {
+		t.Fatalf("%d checks, want 2 (one per AMI): %+v", len(checks), checks)
+	}
+	for i, ami := range []string{"ami-row", "ami-default"} {
+		cfg := checks[i].cfg
+		if cfg.AMI != ami || cfg.TargetOS != "windows" || cfg.Tags["spawn:burst"] != "true" || cfg.AvailabilityZone != "us-east-1a" || cfg.NoPublicIP {
+			t.Errorf("check %d rebuilt %+v, want AMI %s, the tags and the target OS", i, cfg, ami)
+		}
+	}
+	// No AMI anywhere: the config says so, and the check warns rather than
+	// counting a way out it cannot see (TestBPARefusesOnlyWhenCertain).
+	delete(pf.Defaults, "ami")
+	checks, err = detachedPublicIPRechecks(&sweep.SweepRecord{TotalParams: 3}, pf)
+	if err != nil || len(checks) != 2 || checks[1].cfg.AMI != "" {
+		t.Errorf("with no default AMI: %+v, %v; want the second member rebuilt with none", checks, err)
+	}
+}
+
+// #1691 third review, finding 3: params that can't be read still leave the
+// record's regions, and a region whose BPA is on is warned about by name;
+// the resume goes on.
+func TestDetachedResumeWarnsOfBPAWhenParamsUnreadable(t *testing.T) {
+	stubDetachedParams(t, nil, errors.New("connection reset"))
+	modes := map[string]string{"us-east-1": aws.BPAModeBlockIngress, "us-west-2": aws.BPAModeOff, "eu-west-1": aws.BPAModeBlockBidirectional}
+	var read []string
+	prev := readRegionBlockPublicAccess
+	readRegionBlockPublicAccess = func(_ context.Context, _ *aws.Client, region string) (aws.BlockPublicAccess, error) {
+		read = append(read, region)
+		if region == "ap-south-1" {
+			return aws.BlockPublicAccess{}, errors.New("denied")
+		}
+		return aws.BlockPublicAccess{Region: region, Mode: modes[region]}, nil
+	}
+	t.Cleanup(func() { readRegionBlockPublicAccess = prev })
+	var c countedRecheck
+	c.install(t, nil)
+
+	var out bytes.Buffer
+	rec := &sweep.SweepRecord{TotalParams: 5, NextToLaunch: 2, Region: "us-east-1", S3ParamsKey: "s3://k"}
+	if err := detachedResumeRecheck(context.Background(), awssdk.Config{}, rec, false, c.newClient, &out); err != nil {
+		t.Fatalf("refused: %v", err)
+	}
+	for _, w := range []string{"skipped re-checking", "VPC Block Public Access is block-ingress in us-east-1", "retires at boot", "Resuming anyway"} {
+		if !strings.Contains(out.String(), w) {
+			t.Errorf("printed %q, want %q", out.String(), w)
+		}
+	}
+
+	out.Reset()
+	read = nil
+	rec = &sweep.SweepRecord{TotalParams: 5, MultiRegion: true, RegionStatus: map[string]*sweep.RegionProgress{
+		"us-west-2": {NextToLaunch: []int{1}}, "eu-west-1": {NextToLaunch: []int{2}}, "ap-south-1": {NextToLaunch: []int{3}},
+		"sa-east-1": {}, // nothing left to launch: not read
+	}}
+	if err := detachedResumeRecheck(context.Background(), awssdk.Config{}, rec, false, c.newClient, &out); err != nil {
+		t.Fatalf("refused: %v", err)
+	}
+	if got := strings.Join(read, ","); got != "ap-south-1,eu-west-1,us-west-2" {
+		t.Errorf("read %s, want the regions with members left", got)
+	}
+	if !strings.Contains(out.String(), "block-bidirectional in eu-west-1") || strings.Contains(out.String(), "in us-west-2,") ||
+		strings.Contains(out.String(), "ap-south-1") || strings.Count(out.String(), "VPC Block Public Access is") != 1 {
+		t.Errorf("printed %q, want only eu-west-1's BPA warned about", out.String())
+	}
+
+	// A sweep with nothing left names no region and makes no client.
+	c.clients = 0
+	if err := detachedResumeRecheck(context.Background(), awssdk.Config{}, &sweep.SweepRecord{TotalParams: 5, NextToLaunch: 5, Region: "us-east-1"}, false, c.newClient, io.Discard); err != nil || c.clients != 0 {
+		t.Errorf("nothing pending: err %v, %d clients; want none", err, c.clients)
+	}
+}
+
+// #1691 third review, finding 6: `spawn pipeline launch` checks each stage's
+// region (once per region, image and EFA setting) before it creates
+// anything, and warns, never refuses: the orchestrator launches the stages
+// later, into the default VPC, without the check.
+func TestPipelineStagesWarnOfBlockPublicAccess(t *testing.T) {
+	p := &pipeline.Pipeline{Stages: []pipeline.Stage{
+		{StageID: "a", Region: "us-east-1", InstanceType: "c7i.large"},
+		{StageID: "b", Region: "us-east-1", InstanceType: "c7i.large"}, // the same check as a
+		{StageID: "c", Region: "us-west-2", AMI: "ami-1"},
+		{StageID: "d", Region: "eu-west-1"},
+		{StageID: "e", Region: "ap-south-1"},
+	}}
+	var seen []aws.LaunchConfig
+	check := func(_ context.Context, cfg aws.LaunchConfig) (aws.BPACheck, error) {
+		seen = append(seen, cfg)
+		switch cfg.Region {
+		case "us-east-1":
+			return aws.BPACheck{BPA: aws.BlockPublicAccess{Region: cfg.Region, Mode: aws.BPAModeBlockIngress},
+				Target: aws.BPATarget{VPCID: "vpc-def"}, Blocked: true}, nil
+		case "us-west-2":
+			return aws.BPACheck{BPA: aws.BlockPublicAccess{Region: cfg.Region, Mode: aws.BPAModeBlockIngress}, Unknown: "subnet subnet-1 sends 0.0.0.0/0 to transit gateway tgw-1"}, nil
+		case "eu-west-1":
+			return aws.BPACheck{}, errors.New("denied")
+		}
+		return aws.BPACheck{BPA: aws.BlockPublicAccess{Region: cfg.Region, Mode: aws.BPAModeOff}}, nil
+	}
+	var out bytes.Buffer
+	warnPipelineBlockPublicAccess(context.Background(), p, check, &out)
+	if len(seen) != 4 || seen[1].AMI != "ami-1" {
+		t.Errorf("checked %+v, want one per region (a and b together)", seen)
+	}
+	for _, w := range []string{"blocks stage(s) a, b", "--vpc-id vpc-def", "allow-bidirectional", "weakens the control",
+		"If it blocks stage(s) c", "tgw-1", "could not check VPC Block Public Access in eu-west-1 for stage(s) d"} {
+		if !strings.Contains(out.String(), w) {
+			t.Errorf("printed %q, want %q", out.String(), w)
+		}
+	}
+	if strings.Contains(out.String(), "stage(s) e") {
+		t.Errorf("printed %q: BPA is off for stage e", out.String())
+	}
+	// Before the stage profile, the upload and the record.
+	calls := funcCalls(t, "pipeline.go")["runLaunchPipeline"]
+	at := func(name string) int { return slices.Index(calls, name) }
+	if w := at("warnPipelineBlockPublicAccess"); w < 0 || w > at("CreateOrGetInstanceProfile") || w > at("PutObject") {
+		t.Errorf("runLaunchPipeline calls %v: want warnPipelineBlockPublicAccess before CreateOrGetInstanceProfile and PutObject", calls)
+	}
+}
+
+// #1691 third review, finding 7: a multi-region schedule warns once per
+// region where BPA is on, not once in all.
+func TestScheduleStaleWarningIsPerRegion(t *testing.T) {
+	prev := preflightBlockPublicAccessFor
+	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, cfg *aws.LaunchConfig, _ []string, _ io.Writer) (aws.BPACheck, error) {
+		mode := aws.BPAModeBlockIngress
+		if cfg.Region == "eu-west-1" {
+			mode = aws.BPAModeOff
+		}
+		return aws.BPACheck{BPA: aws.BlockPublicAccess{Region: cfg.Region, Mode: mode}}, nil
+	}
+	t.Cleanup(func() { preflightBlockPublicAccessFor = prev })
+	var out bytes.Buffer
+	check := scheduleBlockPublicAccessCheck(context.Background(), nil, &out)
+	for _, r := range []string{"us-east-1", "us-west-2", "us-east-1", "eu-west-1", "us-west-2"} {
+		if err := check(&aws.LaunchConfig{Region: r}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for r, want := range map[string]int{"us-east-1": 1, "us-west-2": 1, "eu-west-1": 0} {
+		if got := strings.Count(out.String(), "block-ingress in "+r+"."); got != want {
+			t.Errorf("warned about %s %d times, want %d:\n%s", r, got, want, out.String())
+		}
+	}
+}
+
+// #1691 third review, finding 8: `spawn service` writes the BPA check's
+// lines to its own output, not straight to stderr.
+func TestServiceBPALinesGoToItsOutput(t *testing.T) {
+	prevT, prevA, prevTTL := serviceInstanceType, serviceAMI, serviceTTL
+	serviceInstanceType, serviceAMI, serviceTTL = "m7i.large", "ami-0123456789abcdef0", "1h"
+	t.Cleanup(func() { serviceInstanceType, serviceAMI, serviceTTL = prevT, prevA, prevTTL })
+	f := &efaSubnetAWS{}
+	serveEFASubnetAWS(t, f)
+	prev := preflightBlockPublicAccessFor
+	preflightBlockPublicAccessFor = func(_ context.Context, _ *aws.Client, _ *aws.LaunchConfig, _ []string, out io.Writer) (aws.BPACheck, error) {
+		fmt.Fprintln(out, "BPA line")
+		return aws.BPACheck{}, aws.ErrBlockPublicAccess
+	}
+	t.Cleanup(func() { preflightBlockPublicAccessFor = prev })
+	client, err := aws.NewClient(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if _, err := launchServiceInstance(context.Background(), &out, client, "us-east-1"); !errors.Is(err, aws.ErrBlockPublicAccess) {
+		t.Fatalf("err = %v, want the refusal", err)
+	}
+	if !strings.Contains(out.String(), "BPA line") {
+		t.Errorf("service output %q lacks the BPA check's line", out.String())
 	}
 }
