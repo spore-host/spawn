@@ -69,6 +69,9 @@ func Execute() {
 	// import cmd to resolve this itself, so it's pushed in here once at
 	// startup.
 	aws.CallerVersion = version()
+	// A VPC Block Public Access refusal names the flag every launching
+	// command registers, not the LaunchConfig field a Go caller sets (#1691).
+	aws.BlockPublicAccessOverride = "--" + allowBlockPublicAccessFlag
 	// And so a release build's user data fetches the bootstrap body published
 	// for exactly this release (#1274); pkg/launcher cannot import cmd either.
 	launcher.CallerVersion = version()

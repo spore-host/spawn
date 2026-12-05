@@ -65,6 +65,10 @@ type Check struct {
 	Detail  string `json:"detail,omitempty"` // e.g. resolved account/region, or the value found
 	Fix     string `json:"fix,omitempty"`    // actionable hint shown on Warn/Fail
 	Skipped bool   `json:"-"`                // internal: convenience alias for Status==Skip
+	// BlocksDefaultLaunch marks a Warn that a default `spawn launch` cannot
+	// get past (VPC Block Public Access, #1691): not a Fail, since a launch
+	// that avoids it can work, but the report must not say it is ready.
+	BlocksDefaultLaunch bool `json:"blocks_default_launch,omitempty"`
 }
 
 // Report is the full set of checks plus a derived summary.
@@ -82,6 +86,19 @@ func (r *Report) OK() bool {
 		}
 	}
 	return true
+}
+
+// DefaultLaunchBlockedBy names the checks that block a default launch
+// (Check.BlocksDefaultLaunch): while there is one, the environment is not
+// ready to launch as the Quick Start does, though nothing failed.
+func (r *Report) DefaultLaunchBlockedBy() []string {
+	var out []string
+	for _, c := range r.Checks {
+		if c.BlocksDefaultLaunch {
+			out = append(out, c.Name)
+		}
+	}
+	return out
 }
 
 // Counts returns how many checks landed in each status.
@@ -124,6 +141,12 @@ type Prober interface {
 	IAMInstanceProfileAccess(ctx context.Context) error
 	SporedRolePresent(ctx context.Context) (detail string, err error)
 	VPCAndSubnet(ctx context.Context) (detail string, err error)
+	// BlockPublicAccess reports whether the region's VPC Block Public Access
+	// lets a default launch (a public IP in the default VPC) reach S3 and EC2
+	// (#1691). An error wrapping ErrBlocksDefaultLaunch is a Warn that keeps
+	// the report from being ready; any other error is a Warn. The detail is
+	// shown either way.
+	BlockPublicAccess(ctx context.Context) (detail string, err error)
 	SSMAvailable(ctx context.Context) (detail string, err error)
 
 	// SweepCrossAccountRole reports SpawnSweepCrossAccountRole, which detached
@@ -154,6 +177,11 @@ type Prober interface {
 // ErrMustRemove is wrapped by a probe that found something spawn must never
 // have created where it is: a Fail, not a Warn.
 var ErrMustRemove = errors.New("must be removed")
+
+// ErrBlocksDefaultLaunch is wrapped by a probe that found something a
+// default launch cannot get past, though a launch that avoids it can work:
+// VPC Block Public Access blocking the default VPC (#1691).
+var ErrBlocksDefaultLaunch = errors.New("a default launch would retire at boot")
 
 // ErrNoDefaultVPC is wrapped by a VPCAndSubnet probe when the region has no
 // default VPC but does have subnets, so launches passing --subnet-id still work.
@@ -201,7 +229,7 @@ func Run(ctx context.Context, p Prober) *Report {
 		// missing here fails the test (Nitro fleet was, #1161).
 		for _, name := range []string{
 			"account", "region", "EC2 describe permission", "EC2 launch permission",
-			"IAM instance-profile permission", "spored role", "VPC & subnet",
+			"IAM instance-profile permission", "spored role", "VPC & subnet", "VPC Block Public Access",
 			"Session Manager", "sweep cross-account role", "TTL reaper backstop", "idle teardown", "Route 53 (DNS)", "Nitro fleet",
 		} {
 			add(name, Skip, "", "requires valid credentials")
@@ -257,6 +285,25 @@ func Run(ctx context.Context, p Prober) *Report {
 		add("VPC & subnet", Fail, "", "no usable VPC/subnet in this region; create a default VPC, or a subnet to pass with --subnet-id: "+errText(err))
 	} else {
 		add("VPC & subnet", Pass, detail, "")
+	}
+
+	// VPC Block Public Access (#1691). New Isengard and Merlon accounts are
+	// created with block-ingress, under which a default launch cannot reach S3
+	// and retires at boot. A Warn, as a missing default VPC is (#1161): a
+	// launch into an excluded subnet, or with --no-public-ip behind a NAT
+	// gateway or VPC endpoints, still works. But while it blocks the default
+	// launch the report does not say it is ready (DefaultLaunchBlockedBy).
+	if detail, err := p.BlockPublicAccess(ctx); err != nil {
+		blocks := errors.Is(err, ErrBlocksDefaultLaunch)
+		fix := errText(err)
+		if blocks {
+			// The verdict says what blocks the launch; the sentinel is
+			// for errors.Is.
+			fix = strings.TrimPrefix(fix, ErrBlocksDefaultLaunch.Error()+": ")
+		}
+		r.Checks = append(r.Checks, Check{Name: "VPC Block Public Access", Status: Warn, Detail: detail, Fix: fix, BlocksDefaultLaunch: blocks})
+	} else {
+		add("VPC Block Public Access", Pass, detail, "")
 	}
 
 	if detail, err := p.SSMAvailable(ctx); err != nil {

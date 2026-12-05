@@ -95,6 +95,7 @@ func init() {
 	appLaunchCmd.Flags().StringVar(&appLaunchInstanceType, "instance-type", "", "Override instance type (default: first catalog family + .xlarge)")
 	appLaunchCmd.Flags().StringVar(&appLaunchRegion, "region", "", "AWS region (default: from AWS config)")
 	appLaunchCmd.Flags().BoolVar(&appLaunchSpot, "spot", false, "Use Spot pricing")
+	addAllowBlockPublicAccessFlag(appLaunchCmd)
 	appLaunchCmd.Flags().StringVar(&appLaunchTTL, "ttl", appDefaultTTL, "Hard termination deadline (e.g. 4h, 8h, 1d). Always set: idle only stops the instance, so the TTL is what ends an abandoned session")
 	appLaunchCmd.Flags().StringVar(&appLaunchIdleTimeout, "idle-timeout", "", "Stop when DCV has no clients for this duration (default: catalog default)")
 	appLaunchCmd.Flags().BoolVar(&appLaunchNoOpen, "no-open", false, "Write session file but do not open browser automatically")
@@ -354,6 +355,14 @@ func runAppLaunch(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("%s is a web app but no port is set — add `port:` to its catalog entry or pass --web-port <n>", entry.Name)
 	}
 
+	// VPC Block Public Access (#1691): before the key import, the instance
+	// profile and the security group below, which a refusal at Launch would
+	// leave behind. An app launches into the default VPC with a public IP.
+	if err := preflightBlockPublicAccess(ctx, client, &spawnclient.LaunchConfig{Region: region, InstanceType: instanceType,
+		AllowBlockPublicAccess: allowBlockPublicAccess}, os.Stderr); err != nil {
+		return err
+	}
+
 	// 5. Resolve image + base AMI (container catalog, #290).
 	//
 	// Container apps run a Docker image (entry.Image:tag) on the SSM-resolved base
@@ -530,6 +539,9 @@ func runAppLaunch(cmd *cobra.Command, args []string) error {
 		// launch path floors this at the AMI's own snapshot size, so it can only
 		// grow the root, never undershoot the DLAMI.
 		RootVolumeSizeGiB: 100,
+		// --allow-block-public-access (#1691): Launch refuses what VPC Block
+		// Public Access blocks on every path.
+		AllowBlockPublicAccess: allowBlockPublicAccess,
 	}
 
 	// 12. Launch

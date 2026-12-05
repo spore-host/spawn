@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -396,6 +397,10 @@ func runLaunchPipeline(cmd *cobra.Command, args []string) error {
 	if err := checkEFAStages(ctx, p, awsClient.ValidateInstanceTypeForEFAInRegion); err != nil {
 		return err
 	}
+	// VPC Block Public Access (#1691), before anything is created.
+	warnPipelineBlockPublicAccess(ctx, p, func(ctx context.Context, cfg spawnaws.LaunchConfig) (spawnaws.BPACheck, error) {
+		return pipelineBPACheck(ctx, awsClient, cfg)
+	}, os.Stderr)
 
 	// The stages' instance profile, scoped to the pipeline's bucket and prefix.
 	// The shared default spored profile has no access to pipeline data, so the
@@ -514,6 +519,60 @@ func runLaunchPipeline(cmd *cobra.Command, args []string) error {
 		return waitForPipeline(ctx, store, p.PipelineID, flagWaitTimeout)
 	}
 	return nil
+}
+
+// pipelineBPACheck is aws.Client.CheckLaunchBlockPublicAccess. A seam so
+// tests need no AWS.
+var pipelineBPACheck = func(ctx context.Context, client *spawnaws.Client, cfg spawnaws.LaunchConfig) (spawnaws.BPACheck, error) {
+	return client.CheckLaunchBlockPublicAccess(ctx, cfg)
+}
+
+// warnPipelineBlockPublicAccess warns, per stage region, image and EFA
+// setting, when VPC Block Public Access would block the pipeline's stages
+// (#1691 third review): the orchestrator launches each later into its
+// region's default VPC with a public IP and does not check BPA. A warning,
+// not a refusal: the stages launch later, maybe after the account owner has
+// added an exclusion, and the stage spec has no subnet to move them to.
+func warnPipelineBlockPublicAccess(ctx context.Context, p *pipeline.Pipeline, check func(context.Context, spawnaws.LaunchConfig) (spawnaws.BPACheck, error), out io.Writer) {
+	type group struct {
+		cfg    spawnaws.LaunchConfig
+		stages []string
+	}
+	var groups []*group
+	byKey := map[string]*group{}
+	for i := range p.Stages {
+		st := &p.Stages[i]
+		key := fmt.Sprintf("%s|%s|%v", st.EffectiveRegion(), st.AMI, st.EFAEnabled)
+		g := byKey[key]
+		if g == nil {
+			g = &group{cfg: spawnaws.LaunchConfig{Region: st.EffectiveRegion(), AMI: st.AMI, InstanceType: st.InstanceType, EFAEnabled: st.EFAEnabled}}
+			byKey[key] = g
+			groups = append(groups, g)
+		}
+		g.stages = append(g.stages, st.StageID)
+	}
+	for _, g := range groups {
+		stages, region := strings.Join(g.stages, ", "), g.cfg.Region
+		c, err := check(ctx, g.cfg)
+		switch {
+		case err != nil:
+			fmt.Fprintf(out, "⚠️  could not check VPC Block Public Access in %s for stage(s) %s (%v). If it blocks them, they cannot "+
+				"reach S3 or EC2 and retire at boot. More: %s\n", region, stages, err, spawnaws.BlockPublicAccessDocURL)
+		case c.Blocked:
+			vpc := c.Target.VPCID
+			if vpc == "" {
+				vpc = "<vpc-id>"
+			}
+			fmt.Fprintf(out, "⚠️  VPC Block Public Access is %s in %s and blocks stage(s) %s: the orchestrator launches them later into "+
+				"the default VPC %s with a public IP, without checking BPA, so they cannot reach S3 or EC2 and retire at boot. A stage "+
+				"names no subnet, so ask the account owner for an allow-bidirectional exclusion on that VPC, which weakens the control "+
+				"they chose:\n    aws ec2 create-vpc-block-public-access-exclusion --region %s --vpc-id %s --internet-gateway-exclusion-mode allow-bidirectional\n"+
+				"   More: %s\n", c.BPA.Mode, region, stages, vpc, region, vpc, spawnaws.BlockPublicAccessDocURL)
+		case c.Unknown != "":
+			fmt.Fprintf(out, "⚠️  VPC Block Public Access is %s in %s, and %s. If it blocks stage(s) %s, they cannot reach S3 or EC2 "+
+				"and retire at boot. More: %s\n", c.BPA.Mode, region, c.Unknown, stages, spawnaws.BlockPublicAccessDocURL)
+		}
+	}
 }
 
 // checkEFAStages checks every efa_enabled stage's instance type supports EFA in

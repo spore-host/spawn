@@ -40,6 +40,7 @@ spawn burst [flags]
 
 | Flag | Short | Type | Default | Description |
 |------|-------|------|---------|-------------|
+| `--allow-block-public-access` |  | bool |  | Launch even when spawn refuses because VPC Block Public Access blocks the instance's public IP: before anything is created spawn reads the region's BPA mode and exclusions, and refuses a launch with a public IP into the default VPC as AWS creates it when no exclusion opens it, since the instance would retire at boot (new Isengard and Merlon accounts are created with block-ingress). Anywhere else, and for --no-public-ip, spawn only warns, and this flag changes nothing. What BPA blocks is still printed. See https://github.com/spore-host/spawn/blob/main/docs/account-prerequisites.md#vpc-block-public-access |
 | `--ami` |  | string |  | Linux AMI ID (default: the newest self-owned spawn-* AMI that fits --instance-type, else Amazon Linux 2023) |
 | `--count` |  | int | `1` | Number of instances to launch |
 | `--idle-timeout` |  | string |  | Also terminate an instance after it has been idle this long (e.g. 1h). Empty disables the idle terminate. |

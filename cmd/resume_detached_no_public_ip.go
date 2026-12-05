@@ -73,13 +73,162 @@ func detachedResumeRecheck(ctx context.Context, infra awssdk.Config, rec *sweep.
 			errors.As(err, &respErr) && respErr.HTTPStatusCode() == 404:
 			why = "was not found (the orchestrator, which reads it on every invocation, will report it)"
 		}
-		fmt.Fprintf(out, "⚠️  --no-public-ip: skipped re-checking this sweep's private subnets: its uploaded params %s %s (%v).\n"+
+		fmt.Fprintf(out, "⚠️  skipped re-checking this sweep's subnets (--no-public-ip and VPC Block Public Access): its uploaded params %s %s (%v).\n"+
 			"   Resuming anyway. If the sweep used --no-public-ip and a subnet has lost its VPC endpoints or NAT route, "+
 			"its new members' spored cannot report in, and the orchestrator terminates them after its spored budget (5-10 min).\n",
 			orUnknown(rec.S3ParamsKey), why, err)
+		warnDetachedRegionBlockPublicAccess(ctx, rec, newClient, out)
 		return nil
 	}
-	return recheckDetachedNoPublicIP(ctx, rec, pf, allow, newClient, out)
+	if err := recheckDetachedNoPublicIP(ctx, rec, pf, allow, newClient, out); err != nil {
+		return err
+	}
+	// The launch's --allow-block-public-access, recorded, or resume's own
+	// (#1691).
+	return recheckDetachedBlockPublicAccess(ctx, rec, pf, allowBlockPublicAccess, newClient, out)
+}
+
+// readRegionBlockPublicAccess reads a region's VPC Block Public Access
+// settings. A seam so tests need no AWS.
+var readRegionBlockPublicAccess = func(ctx context.Context, client *aws.Client, region string) (aws.BlockPublicAccess, error) {
+	return client.BlockPublicAccess(ctx, region)
+}
+
+// warnDetachedRegionBlockPublicAccess is what a resume whose params could
+// not be read can still say about VPC Block Public Access (#1691 third
+// review): the params name the subnets, so no member can be judged, but the
+// record names the regions its pending members launch in, and a region
+// whose BPA is on is warned about, naming it. Never refuses: nothing says
+// the members have a public IP, or where they land. A failed read is
+// skipped quietly, as the params' was already warned about.
+func warnDetachedRegionBlockPublicAccess(ctx context.Context, rec *sweep.SweepRecord, newClient func(context.Context) (*aws.Client, error), out io.Writer) {
+	regions := detachedPendingRegions(rec)
+	if len(regions) == 0 {
+		return
+	}
+	client, err := newClient(ctx)
+	if err != nil {
+		return
+	}
+	for _, region := range regions {
+		b, err := readRegionBlockPublicAccess(ctx, client, region)
+		if err != nil || !b.On() {
+			continue
+		}
+		fmt.Fprintf(out, "⚠️  VPC Block Public Access is %s in %s, and without the params spawn cannot tell which subnets this "+
+			"sweep's members land in. A member with a public IP in a subnet no allow-bidirectional exclusion opens cannot reach "+
+			"S3 or EC2 and retires at boot. More: %s\n", b.Mode, region, aws.BlockPublicAccessDocURL)
+	}
+}
+
+// detachedPendingRegions is the regions rec's orchestrator will launch
+// pending members in: each multi-region queue with members left, or the
+// record's region. Sorted.
+func detachedPendingRegions(rec *sweep.SweepRecord) []string {
+	var out []string
+	if rec.MultiRegion && len(rec.RegionStatus) > 0 {
+		for region, rs := range rec.RegionStatus {
+			if rs != nil && len(rs.NextToLaunch) > 0 && region != "" {
+				out = append(out, region)
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+	if rec.Region != "" && rec.NextToLaunch < rec.TotalParams {
+		out = append(out, rec.Region)
+	}
+	return out
+}
+
+// detachedMemberConfig rebuilds, for a subnet re-check, what a pending
+// member's uploaded params carry and the check reads: its region, subnet
+// and AZ from its settings, its tags (a burst member needs DynamoDB) and its
+// target OS from them (a Windows bootstrap needs NAT).
+func detachedMemberConfig(row map[string]interface{}, region string, s aws.LaunchSettings) aws.LaunchConfig {
+	tags := map[string]string{}
+	if m, ok := row[detachedTagsKey].(map[string]interface{}); ok {
+		for k, v := range m {
+			if sv, ok := v.(string); ok {
+				tags[k] = sv
+			}
+		}
+	}
+	return aws.LaunchConfig{
+		Region: region, SubnetID: s.SubnetID, AvailabilityZone: s.AvailabilityZone,
+		NoPublicIP: s.NoPublicIP, Tags: tags,
+		// The tag aws.buildTags writes from LaunchConfig.TargetOS.
+		TargetOS: tags["spawn:os"],
+	}
+}
+
+// detachedPublicIPRechecks is the VPC Block Public Access checks resuming rec
+// needs (#1691): one per distinct region, subnet, AZ, image and need set
+// among the pending members whose uploaded launch settings ask for a public
+// IP. Each config is rebuilt as detachedMemberConfig does, with the member's
+// AMI (its row's, else the defaults'): the check counts the image's aws CLI
+// download, and with no AMI it cannot, so a way out through VPC endpoints is
+// only warned about (#1691 third review). Pure: params only. A member with
+// no settings (params from an older CLI) is not rebuilt: nothing says where
+// it lands.
+func detachedPublicIPRechecks(rec *sweep.SweepRecord, pf *ParamFileFormat) ([]detachedSubnetRecheck, error) {
+	var out []detachedSubnetRecheck
+	seen := map[string]bool{}
+	for _, idx := range detachedResumePending(rec) {
+		if idx < 0 || idx >= len(pf.Params) {
+			return nil, fmt.Errorf("the sweep's record has parameter set %d pending, but its uploaded params have %d sets", idx, len(pf.Params))
+		}
+		raw, ok := pf.Params[idx][detachedLaunchSettingsKey]
+		if !ok {
+			continue
+		}
+		s, err := aws.DecodeLaunchSettings(raw)
+		if err != nil {
+			return nil, fmt.Errorf("parameter set %d: %w", idx, err)
+		}
+		region := paramSetRegion(pf, idx)
+		if s.NoPublicIP || region == "" {
+			continue
+		}
+		cfg := detachedMemberConfig(pf.Params[idx], region, s)
+		cfg.AMI = stringParam(pf.Params[idx], "ami")
+		if cfg.AMI == "" {
+			cfg.AMI = stringParam(pf.Defaults, "ami")
+		}
+		key := fmt.Sprintf("%s|%s|%s|%s|%v", region, s.SubnetID, s.AvailabilityZone, cfg.AMI, privateNeedsKey(cfg))
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, detachedSubnetRecheck{index: idx, cfg: cfg})
+	}
+	return out, nil
+}
+
+// recheckDetachedBlockPublicAccess re-runs the VPC Block Public Access check
+// for the pending members with a public IP before a detached resume
+// re-invokes the orchestrator, which launches them without it (#1691). allow
+// is resume's --allow-block-public-access, beside the launch's, which the
+// sweep record keeps.
+func recheckDetachedBlockPublicAccess(ctx context.Context, rec *sweep.SweepRecord, pf *ParamFileFormat, allow bool,
+	newClient func(context.Context) (*aws.Client, error), out io.Writer) error {
+	checks, err := detachedPublicIPRechecks(rec, pf)
+	if err != nil || len(checks) == 0 {
+		return err
+	}
+	allow = allow || rec.AllowBlockPublicAccess
+	client, err := newClient(ctx)
+	if err != nil {
+		return fmt.Errorf("VPC Block Public Access: re-check the pending members: %w", err)
+	}
+	for _, c := range checks {
+		cfg := c.cfg
+		cfg.AllowBlockPublicAccess = allow
+		if err := preflightBlockPublicAccess(ctx, client, &cfg, out); err != nil {
+			return fmt.Errorf("parameter set %d: %w", c.index, err)
+		}
+	}
+	return nil
 }
 
 func orUnknown(s string) string {
@@ -129,10 +278,8 @@ func detachedResumePending(rec *sweep.SweepRecord) []int {
 // uploaded launch settings carry no_public_ip. Pure: params only.
 //
 // Each check's config is rebuilt from what the params carry and the check
-// reads: the region, the pinned subnet and AZ, the member's tags (a burst
-// member needs DynamoDB) and its target OS from them (a Windows bootstrap
-// needs NAT). Settings with no_public_ip and no subnet were not written by
-// the CLI, which pins one, and are refused.
+// reads (detachedMemberConfig). Settings with no_public_ip and no subnet were
+// not written by the CLI, which pins one, and are refused.
 func detachedSubnetRechecks(rec *sweep.SweepRecord, pf *ParamFileFormat) ([]detachedSubnetRecheck, error) {
 	var out []detachedSubnetRecheck
 	seen := map[string]bool{}
@@ -160,20 +307,7 @@ func detachedSubnetRechecks(rec *sweep.SweepRecord, pf *ParamFileFormat) ([]deta
 		if region == "" {
 			return nil, fmt.Errorf("parameter set %d: its uploaded params name no region, so its subnet %s cannot be checked", idx, s.SubnetID)
 		}
-		tags := map[string]string{}
-		if m, ok := row[detachedTagsKey].(map[string]interface{}); ok {
-			for k, v := range m {
-				if sv, ok := v.(string); ok {
-					tags[k] = sv
-				}
-			}
-		}
-		cfg := aws.LaunchConfig{
-			Region: region, SubnetID: s.SubnetID, AvailabilityZone: s.AvailabilityZone,
-			NoPublicIP: true, Tags: tags,
-			// The tag aws.buildTags writes from LaunchConfig.TargetOS.
-			TargetOS: tags["spawn:os"],
-		}
+		cfg := detachedMemberConfig(row, region, s)
 		key := fmt.Sprintf("%s|%s|%v", region, s.SubnetID, privateNeedsKey(cfg))
 		if seen[key] {
 			continue

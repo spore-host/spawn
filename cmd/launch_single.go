@@ -1435,6 +1435,13 @@ func ensureAMIAndPreflight(ctx context.Context, awsClient *aws.Client, config *a
 	if err := resolveEFASubnet(ctx, awsClient, config, cohortHasAZChain(config, count), os.Stderr); err != nil {
 		return err
 	}
+	// VPC Block Public Access (#1691): with a public IP the instance reaches
+	// S3 and EC2 through the internet gateway, which BPA can block, and would
+	// retire at boot. After every step that can pin the subnet, so the check
+	// is of where the instance lands; --dry-run runs it too.
+	if err := preflightBlockPublicAccess(ctx, awsClient, config, os.Stderr); err != nil {
+		return err
+	}
 	// More than one EFA interface means an Elastic IP per instance (#661):
 	// check the region has that many left before anything is created.
 	if err := preflightElasticIPQuota(ctx, awsClient, config, count, os.Stderr); err != nil {

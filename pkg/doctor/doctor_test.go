@@ -19,6 +19,8 @@ type mockProber struct {
 	iamErr          error
 	sporedErr       error
 	vpcErr          error
+	bpaDetail       string
+	bpaErr          error
 	ssmErr          error
 	reaperErr       error
 	sweepRoleErr    error
@@ -45,6 +47,12 @@ func (m mockProber) SporedRolePresent(context.Context) (string, error) {
 }
 func (m mockProber) VPCAndSubnet(context.Context) (string, error) {
 	return "vpc-abc / 3 subnets", m.vpcErr
+}
+func (m mockProber) BlockPublicAccess(context.Context) (string, error) {
+	if m.bpaDetail == "" && m.bpaErr == nil {
+		return "off in us-east-1", nil
+	}
+	return m.bpaDetail, m.bpaErr
 }
 func (m mockProber) SSMAvailable(context.Context) (string, error)     { return "reachable", m.ssmErr }
 func (m mockProber) ReaperConfigured(context.Context) (string, error) { return "enforce", m.reaperErr }

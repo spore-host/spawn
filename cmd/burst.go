@@ -69,6 +69,7 @@ func init() {
 	rootCmd.AddCommand(burstCmd)
 
 	burstCmd.Flags().IntVar(&burstCount, "count", 1, "Number of instances to launch")
+	addAllowBlockPublicAccessFlag(burstCmd)
 	burstCmd.Flags().StringVar(&burstJobArrayID, "job-array-id", "", "Job array ID to join (required)")
 	burstCmd.Flags().StringVar(&burstJobArrayName, "job-array-name", "", "Job array name, used by spawn array status/cancel (defaults to the job array ID)")
 	burstCmd.Flags().StringVar(&burstInstanceType, "instance-type", "t3.micro", "EC2 instance type")
@@ -145,6 +146,13 @@ func runBurst(cmd *cobra.Command, args []string) error {
 	}
 	launchParams.AMI = amiID
 	fmt.Fprintf(os.Stderr, "Using AMI: %s\n", launchParams.AMI)
+
+	// VPC Block Public Access (#1691): before the registry table and the
+	// instance profile, which a refusal at Launch would leave behind.
+	if err := preflightBlockPublicAccess(ctx, awsClient, &spawnaws.LaunchConfig{Region: launchParams.Region, InstanceType: launchParams.InstanceType,
+		AMI: launchParams.AMI, SubnetID: launchParams.SubnetID, AllowBlockPublicAccess: allowBlockPublicAccess}, os.Stderr); err != nil {
+		return err
+	}
 
 	// Ensure DynamoDB table exists
 	fmt.Fprintln(os.Stderr, "Ensuring DynamoDB registry table exists...")
@@ -373,12 +381,14 @@ func burstMemberConfigs(params *LaunchParams) ([]spawnaws.LaunchConfig, error) {
 			// EBS volume until the TTL. Same mechanism as pool workers and
 			// services (#1200).
 			TerminateOnIdle: true,
-			OnComplete:      "terminate",
-			JobArrayID:      params.JobArrayID,
-			JobArrayName:    params.JobArrayName,
-			JobArraySize:    params.Count,
-			JobArrayIndex:   i,
-			Tags:            map[string]string{tagprefix.Tag("burst"): "true"},
+			// --allow-block-public-access (#1691).
+			AllowBlockPublicAccess: allowBlockPublicAccess,
+			OnComplete:             "terminate",
+			JobArrayID:             params.JobArrayID,
+			JobArrayName:           params.JobArrayName,
+			JobArraySize:           params.Count,
+			JobArrayIndex:          i,
+			Tags:                   map[string]string{tagprefix.Tag("burst"): "true"},
 		})
 	}
 	return members, nil

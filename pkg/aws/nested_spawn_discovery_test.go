@@ -99,7 +99,18 @@ var nestedSpawnNotGranted = map[string]string{
 	"lambda:Invoke":                 "detached sweep orchestrator; sweeps are not a child launch",
 	"sts:AssumeRole":                "cross-account sweep validation; nested spawn stays in its own account",
 	"account:GetAccountInformation": "best effort: DNS falls back to the base36 account label",
+	// VPC Block Public Access (#1691): a denied read is warned about and the
+	// launch goes on, and the head's own boot shows BPA lets its subnet out.
+	// The nested role's inline fallback is within a few bytes of IAM's
+	// 10,240-byte limit (TestSporedRolesFitTheInlineLimitWhenMixed).
+	"ec2:DescribeVpcBlockPublicAccessOptions":    nestedBPANotGranted,
+	"ec2:DescribeVpcBlockPublicAccessExclusions": nestedBPANotGranted,
+	// The NAT gateway's subnet, which BPA judges it by (#1691): read only
+	// for BPA's precision, so a denial leaves the verdict at the VPC.
+	"ec2:DescribeNatGateways": nestedBPANotGranted,
 }
+
+const nestedBPANotGranted = "the VPC Block Public Access read (#1691): denied, the launch warns and goes on; the role's inline fallback has no room left"
 
 // nestedLeaseMarkNotGranted is why the nested role holds no grant on the
 // lifecycle lease table (spawn#1672). A child's mark is refused, silently by

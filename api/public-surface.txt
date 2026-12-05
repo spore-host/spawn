@@ -12,6 +12,12 @@ const AMI_AL2023_GPU_ARM
 const AMI_AL2023_GPU_X86
 const AMI_AL2023_X86
 const AppRoleName
+const BPAExclusionAllowBidirectional
+const BPAExclusionAllowEgress
+const BPAModeBlockBidirectional
+const BPAModeBlockIngress
+const BPAModeOff
+const BlockPublicAccessDocURL
 const BootstrapEgressFlag
 const BootstrapEgressNone
 const BootstrapEgressProxy
@@ -94,6 +100,35 @@ field AttachVolumeSpec.MountPoint string
 field AttachVolumeSpec.ReadOnly bool
 field AttachVolumeSpec.SizeGiB int32
 field AttachVolumeSpec.SnapshotID string
+field BPACheck.BPA BlockPublicAccess
+field BPACheck.Blocked bool
+field BPACheck.By *BPAExclusion
+field BPACheck.Likely bool
+field BPACheck.Open []string
+field BPACheck.Target BPATarget
+field BPACheck.Unknown string
+field BPAExclusion.ID string
+field BPAExclusion.Mode string
+field BPAExclusion.ResourceARN string
+field BPAExclusion.State string
+field BPAExclusion.SubnetID string
+field BPAExclusion.SubnetVPCID string
+field BPAExclusion.VPCID string
+field BPATarget.AvailabilityZone string
+field BPATarget.DefaultVPC bool
+field BPATarget.NoDefaultSubnet bool
+field BPATarget.NoDefaultVPC bool
+field BPATarget.Pinned bool
+field BPATarget.Region string
+field BPATarget.Subnets []string
+field BPATarget.Unread string
+field BPATarget.VPCID string
+field BlockPublicAccess.Exclusions []BPAExclusion
+field BlockPublicAccess.ExclusionsAllowed string
+field BlockPublicAccess.ManagedBy string
+field BlockPublicAccess.Mode string
+field BlockPublicAccess.Region string
+field BlockPublicAccess.State string
 field BoundaryMissingError.Account string
 field BoundaryMissingError.Cause error
 field BoundaryOutcome.ARN string
@@ -272,6 +307,7 @@ field InstanceInfo.Tags map[string]string
 field LaunchConfig.AMI string
 field LaunchConfig.ActivePortsRaw string
 field LaunchConfig.ActiveProcessesRaw string
+field LaunchConfig.AllowBlockPublicAccess bool
 field LaunchConfig.AllowMissingEndpoints bool
 field LaunchConfig.AppMode string
 field LaunchConfig.AppName string
@@ -442,8 +478,10 @@ field PrivateNetwork.AvailabilityZone string
 field PrivateNetwork.DefaultRoute string
 field PrivateNetwork.Endpoints []PrivateEndpoint
 field PrivateNetwork.NATGatewayID string
+field PrivateNetwork.NATGatewaySubnetID string
 field PrivateNetwork.NATInstanceID string
 field PrivateNetwork.NATInstanceProblem string
+field PrivateNetwork.NATInstanceSubnetID string
 field PrivateNetwork.PublicSubnets []PublicSubnet
 field PrivateNetwork.Region string
 field PrivateNetwork.RouteTableID string
@@ -549,9 +587,11 @@ func (*BoundaryMissingError) Unwrap() error
 func (*Client) AccountFootprint(ctx context.Context, account string, regions []string, now time.Time) *footprint.Report
 func (*Client) AccountFootprintWithGaps(ctx context.Context, account string, regions []string, now time.Time) (*footprint.Report, []FootprintGap)
 func (*Client) AttachSnapshotToSelf(ctx context.Context, snapshotID string) (*MountSnapshotResult, error)
+func (*Client) BlockPublicAccess(ctx context.Context, region string) (BlockPublicAccess, error)
 func (*Client) BuildSnapshotFromReader(ctx context.Context, in BuildSnapshotInput, image io.Reader) (*BuildSnapshotResult, error)
 func (*Client) CheckAMIHealth(ctx context.Context, ami AMIInfo, region string) (*AMIHealthCheck, error)
 func (*Client) CheckKeyPairExists(ctx context.Context, region, keyName string) (bool, error)
+func (*Client) CheckLaunchBlockPublicAccess(ctx context.Context, cfg LaunchConfig) (BPACheck, error)
 func (*Client) Config() aws.Config
 func (*Client) CopyAMI(ctx context.Context, in CopyAMIInput) (*CopyAMIResult, error)
 func (*Client) CreateAMI(ctx context.Context, region string, input CreateAMIInput) (string, error)
@@ -585,6 +625,7 @@ func (*Client) DescribeSporedLiveness(ctx context.Context, region, instanceID st
 func (*Client) DiscoverManagedResources(ctx context.Context, opts DiscoverOptions) ([]ManagedResource, int, error)
 func (*Client) EFACapacityInRegion(ctx context.Context, instanceType, region string) (EFACapacity, error)
 func (*Client) EFSMountTargetIP(ctx context.Context, filesystemID, region, subnetID, az string) (string, error)
+func (*Client) EgressProxyBlockPublicAccess(ctx context.Context, region string, n *PrivateNetwork, allow bool, out io.Writer) error
 func (*Client) ElasticIPQuotaInRegion(ctx context.Context, region string) (ElasticIPQuota, error)
 func (*Client) EnableTracing()
 func (*Client) EnsureDNSInvokeGrant(ctx context.Context, roleName, functionARN string) error
@@ -638,6 +679,7 @@ func (*Client) ListS3Keys(ctx context.Context, region, bucket, prefix, expectedO
 func (*Client) LiveInstancesWithTag(ctx context.Context, region, key, value string) ([]InstanceInfo, error)
 func (*Client) NewLaunchTagger(ctx context.Context) (*LaunchTagger, error)
 func (*Client) OpenImageSource(ctx context.Context, source, region string) (io.ReadCloser, error)
+func (*Client) PreflightBlockPublicAccess(ctx context.Context, cfg *LaunchConfig, out io.Writer) (BPACheck, error)
 func (*Client) PreflightNoPublicIP(ctx context.Context, cfg *LaunchConfig, internet []string, out io.Writer) (PrivateCheck, error)
 func (*Client) PrepareSnapshotImage(ctx context.Context, source, region string, maxBytes int64, tempDir string) (*PreparedImage, error)
 func (*Client) PurchaseCapacityBlock(ctx context.Context, region, offeringID, platform string, dryRun bool, tags map[string]string) (string, error)
@@ -688,6 +730,10 @@ func (*TagLimitError) Error() string
 func (*UserDataTooLargeError) Error() string
 func (*ZoneFallbackError) Error() string
 func (*ZoneFallbackError) Unwrap() error
+func (BPACheck) Explain() string
+func (BPACheck) Summary() string
+func (BPACheck) Warning() string
+func (BlockPublicAccess) On() bool
 func (DisplayPrice) Origin() truffleaws.PriceOrigin
 func (DisplayPrice) SourceLabel() string
 func (EFACapacity) ResolveInterfaces(requested int) (int, error)
@@ -841,6 +887,10 @@ type AccessDeniedError struct
 type AccountRemovalPlan struct
 type AccountSetupAPI interface
 type AttachVolumeSpec struct
+type BPACheck struct
+type BPAExclusion struct
+type BPATarget struct
+type BlockPublicAccess struct
 type BoundaryAdminAPI interface
 type BoundaryMissingError struct
 type BoundaryOutcome struct
@@ -911,8 +961,10 @@ type UserPolicyOutcome struct
 type ZoneAttempt struct
 type ZoneFallbackError struct
 type ZoneOfferings struct
+var BlockPublicAccessOverride
 var CallerVersion
 var ErrAMIWaitExhausted
+var ErrBlockPublicAccess
 var ErrEFANeedsSubnet
 var ErrNestedSpawnNeedsTTL
 var ErrNestedSpawnRoleReserved
@@ -1046,6 +1098,7 @@ type Observer struct
 ## pkg/tasklaunch (imported by: spore-host-mcp)
 const CompletionFile
 field Deps.AWS AWS
+field Deps.AllowBlockPublicAccess bool
 field Deps.Finder taskproto.InstanceFinder
 field Deps.Out io.Writer
 field Deps.Provisioner Provisioner

@@ -581,6 +581,9 @@ func relaunchArrayMembers(ctx context.Context, rec arrayrec.Record, indexes []in
 	prog := progress.NewProgress()
 
 	base := rec.Base
+	// --allow-block-public-access (#1691): the record keeps the launch's;
+	// retry's own adds to it, for BPA turned on since.
+	base.AllowBlockPublicAccess = base.AllowBlockPublicAccess || allowBlockPublicAccess
 	mp := memberParams{
 		name:          rec.Name,
 		size:          rec.Size,

@@ -121,6 +121,10 @@ type SweepRecord struct {
 	// egress proxy (#1515), recorded by the CLI and ensured before each
 	// launch (egress_proxy.go).
 	EgressProxies []deploy.SweepTarget `dynamodbav:"egress_proxies,omitempty"`
+	// AllowBlockPublicAccess is the CLI's (pkg/sweep.SweepRecord), kept so
+	// this function's PutItem does not drop it before a detached resume
+	// reads it (#1691).
+	AllowBlockPublicAccess bool `dynamodbav:"allow_block_public_access,omitempty"`
 }
 
 // RegionConstraint defines constraints for region selection

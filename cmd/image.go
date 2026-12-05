@@ -211,6 +211,15 @@ func runImageImport(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("init AWS client: %w", err)
 	}
+	// VPC Block Public Access (#1691): the warm seed (the default) launches
+	// with a public IP into the default VPC, after the ISO upload and a 30+
+	// minute import. Checked first, so a refusal costs nothing.
+	if !imageImportNoWarm {
+		if err := preflightBlockPublicAccess(ctx, awsClient, &aws.LaunchConfig{Region: imageImportRegion, InstanceType: imageImportWarmType,
+			TargetOS: "windows", AllowBlockPublicAccess: allowBlockPublicAccess}, os.Stderr); err != nil {
+			return err
+		}
+	}
 
 	// Resolve the S3 URI: either the ISO is already in S3, or we upload a local
 	// file to a staging bucket. import-disk-image requires an uppercase .ISO key.
@@ -532,6 +541,8 @@ func buildWarmAMI(ctx context.Context, awsClient *aws.Client, region, name, vers
 		Name:               name + "-warmseed",
 		TTL:                "3h", // safety backstop: reaper kills the seed if we crash
 		Tags:               map[string]string{"spawn:purpose": "warm-build-seed"},
+		// --allow-block-public-access (#1691).
+		AllowBlockPublicAccess: allowBlockPublicAccess,
 	})
 	if err != nil {
 		prog.Error("Launching warm-build seed instance", err)
@@ -691,5 +702,6 @@ func init() {
 	// so future launches skip the ~30 min Sysprep first boot.
 	f.BoolVar(&imageImportNoWarm, "no-warm", false, "Skip building the warm (fast-boot) AMI; produce only the raw imported base AMI")
 	f.StringVar(&imageImportWarmType, "warm-instance-type", "m7i.xlarge", "Instance type for the warm-build seed (non-burstable; Windows)")
+	addAllowBlockPublicAccessFlag(imageImportCmd)
 	f.IntVar(&imageImportWarmTimeout, "warm-timeout", 30, "Safety-net minutes to wait for the warm seed's first boot (Administrator password) before giving up")
 }

@@ -7,6 +7,100 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`--allow-block-public-access`**, on every command that launches (#1691).
+  When spawn refuses a launch because VPC Block Public Access blocks it
+  (Changed, below), the flag launches anyway and prints what BPA blocks. A
+  detached sweep records it, so a detached resume honours it too. It changes
+  nothing where spawn only warns, including every `--no-public-ip` launch.
+  From Go, set `LaunchConfig.AllowBlockPublicAccess` or
+  `tasklaunch.Deps.AllowBlockPublicAccess`.
+- **Go API for VPC Block Public Access** (#1691):
+  - methods: `Client.BlockPublicAccess`, `Client.CheckLaunchBlockPublicAccess`,
+    `Client.PreflightBlockPublicAccess` and `Client.EgressProxyBlockPublicAccess`;
+  - types: `BlockPublicAccess`, `BPAExclusion`, `BPATarget` and `BPACheck`,
+    whose `Blocked` is a refusal and `Likely` a warning, with `Explain`,
+    `Warning` and `Summary`;
+  - `ErrBlockPublicAccess`, `BlockPublicAccessOverride` and the `BPAMode*` and
+    `BPAExclusion*` constants;
+  - `PrivateNetwork.NATGatewaySubnetID` and `NATInstanceSubnetID`.
+- **`spawn doctor -o json`** adds `ready_to_launch` and, on a check,
+  `blocks_default_launch` (#1691).
+
+### Changed
+
+- **A launch with a public IP into the default VPC, as AWS creates it, is
+  refused when VPC Block Public Access blocks it** (#1691). It used to launch
+  and retire at boot. spawn refuses only when all of these hold:
+  - the launch names no subnet, or names a default subnet of the default VPC;
+  - your account owns the VPC (the subnets aren't shared through AWS RAM);
+  - BPA is `block-ingress` or `block-bidirectional`, and no exclusion, in any
+    state but `delete-complete`, is on the VPC or a subnet in it;
+  - the route tables have only local routes and 0.0.0.0/0 to the internet
+    gateway;
+  - the VPC has no VPC endpoints.
+
+  There, nothing else can get the instance to S3 and EC2. The refusal comes
+  before anything is created. It explains BPA and its mode, names the VPC and
+  subnets, and gives the exact `aws ec2 create-vpc-block-public-access-exclusion`
+  commands, noting that an exclusion weakens the control the account owner
+  chose. It also lists the other options: a NAT gateway, or VPC endpoints with
+  `--no-public-ip`. `spawn egress-proxy upgrade` refuses in the same case when
+  no public subnet is excluded. The refusal covers every launch path:
+  - `spawn launch`, with `--dry-run`, job arrays, MPI clusters, sweeps and
+    `--batch-queue`;
+  - `app launch`, `burst`, `service`, `pool create`, `task run`,
+    `array retry`, `image import` and `resume`;
+  - the Go library's `Launch`, `launcher.Provision` and `tasklaunch.Launch`;
+  - a detached sweep at `--detach`, and a detached resume before the
+    orchestrator relaunches its members.
+
+### Fixed
+
+- **spawn detects VPC Block Public Access and says when it may block a
+  launch** (#1691). New Isengard and Merlon accounts are created with BPA set
+  to `block-ingress`. Under it, a spore with a public IP can't reach S3 or EC2
+  through the internet gateway. Until now it retired at boot ("FATAL: no
+  verified bootstrap body") after you'd paid for the boot, while
+  `spawn doctor` said "Ready to launch" and `--dry-run` passed.
+  - **Everywhere but the refusal case, spawn warns.** Your own VPCs, subnets
+    that aren't default subnets, shared subnets, exclusions not yet in effect,
+    and VPCs with other routes or endpoints can all give the instance a way out
+    spawn can't judge, such as endpoints reached over a transit gateway or a
+    private NAT gateway. So spawn says BPA may block the launch, says why it
+    can't be sure, shows how to check (the route table, the endpoints, the
+    exclusions), gives the same remedies, and launches.
+  - **`--no-public-ip` launches are never refused for BPA.** The subnet check
+    decides as it did before. spawn warns when BPA may block the NAT route or
+    the egress proxy the launch counts on. When the subnet check refuses for
+    its own reasons, the message also says what BPA may block of the egress
+    proxy it suggests. Where only some public subnets are excluded, the egress
+    proxy is placed in, and reused from, only those.
+  - **`spawn pipeline launch`** warns, before it creates anything, about each
+    stage region where BPA may block its stages. The orchestrator launches the
+    stages later.
+  - **`spawn schedule create`** checks each member when the schedule is
+    created, and warns, once for each region where BPA is on, that its later
+    runs aren't checked again.
+  - **A detached resume** that can't read the sweep's params still warns about
+    each of the sweep's regions where BPA is on.
+  - **`spawn doctor`** has a new "VPC Block Public Access" check for the
+    default VPC. In the refusal case it warns with the same remedies, and
+    doctor doesn't print "Ready to launch". Anywhere else it warns without
+    blocking.
+  - **A read that fails or is denied** doesn't stop a launch: spawn warns and
+    launches. It re-reads the settings and the network after a minute, so a
+    long-running caller sees a new exclusion or route. The reads need
+    `ec2:DescribeVpcBlockPublicAccessOptions` and
+    `ec2:DescribeVpcBlockPublicAccessExclusions`, beside the subnet, route
+    table, endpoint and NAT gateway reads spawn already made. All are listed
+    in `docs/reference/cli-iam-actions.md`.
+  - spawn only reads BPA. It never creates an exclusion or anything else.
+  - [docs/account-prerequisites.md](docs/account-prerequisites.md#vpc-block-public-access)
+    explains BPA, when spawn refuses and when it warns, what each kind of
+    launch needs under each mode, and what to ask the account owner for.
+
 ## [0.170.0] - 2026-12-03
 
 ### Changed

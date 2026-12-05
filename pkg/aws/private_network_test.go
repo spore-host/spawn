@@ -489,6 +489,13 @@ type natAPI struct {
 	instances []types.Instance
 	descErr   error
 	described int
+	// natGateways answers DescribeNatGateways (#1691); natErr refuses it.
+	natGateways []types.NatGateway
+	natErr      error
+}
+
+func (f *natAPI) DescribeNatGateways(_ context.Context, in *ec2.DescribeNatGatewaysInput, _ ...func(*ec2.Options)) (*ec2.DescribeNatGatewaysOutput, error) {
+	return &ec2.DescribeNatGatewaysOutput{NatGateways: f.natGateways}, f.natErr
 }
 
 func (f *natAPI) DescribeSubnets(_ context.Context, in *ec2.DescribeSubnetsInput, _ ...func(*ec2.Options)) (*ec2.DescribeSubnetsOutput, error) {

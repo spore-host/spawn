@@ -458,6 +458,11 @@ func launchParameterSweep(ctx context.Context, baseConfig *aws.LaunchConfig, pla
 	if err := resolveSweepEFASubnets(ctx, awsClient, launchConfigs, nil, os.Stderr); err != nil {
 		return err
 	}
+	// VPC Block Public Access (#1691): each member with a public IP, where it
+	// lands, before anything is created.
+	if err := preflightSweepBlockPublicAccess(ctx, awsClient, launchConfigs, nil, os.Stderr); err != nil {
+		return err
+	}
 
 	// Look the members' --fsx-id filesystem up before the key pair and IAM role
 	// below are set up, so one that is not there (or not in a member's region)
@@ -1436,6 +1441,9 @@ func launchSweepDetached(ctx context.Context, paramFormat *ParamFileFormat, base
 	// credentials, because the orchestrator cannot (#1437).
 	boot := newDetachedBootstrap(ctx, regionClient, plat)
 	boot.privateNetOf = detachedSubnetCheck(ctx, regionClient)
+	// VPC Block Public Access (#1691): each member with a public IP, checked
+	// here for the same reason.
+	boot.publicAccessOf = detachedBlockPublicAccessCheck(ctx, regionClient, os.Stderr)
 	// --bootstrap-egress proxy (#1515): the members that count on the egress
 	// proxy, by VPC, whose proxies are found or created after the prompt.
 	boot.egress = &detachedEgressProxies{}
@@ -1530,6 +1538,8 @@ func launchSweepDetached(ctx context.Context, paramFormat *ParamFileFormat, base
 		EstimatedCost:          costEstimate.TotalCost,
 		Budget:                 budget,
 		EgressProxies:          egressTargets,
+		// So a detached resume honours it (#1691).
+		AllowBlockPublicAccess: baseConfig.AllowBlockPublicAccess,
 	}
 
 	// Check if multi-region sweep

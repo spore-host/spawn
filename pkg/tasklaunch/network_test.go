@@ -161,3 +161,20 @@ func TestInstanceSizeSummary_FractionalMemory(t *testing.T) {
 		}
 	}
 }
+
+// #1691 review: `spawn task run --allow-block-public-access` and a Go caller
+// setting Deps.AllowBlockPublicAccess reach the LaunchConfig Provision gets,
+// where aws.Client.Launch reads it.
+func TestLaunch_AllowBlockPublicAccessReachesLaunchConfig(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		prov := &capacityProvisioner{}
+		deps := networkDeps(&vpcAWS{}, prov)
+		deps.AllowBlockPublicAccess = allow
+		if _, err := Launch(context.Background(), deps, networkSpec("subnet-0aaa1111bbbb2222c"), "us-west-2"); err != nil {
+			t.Fatalf("Launch: %v", err)
+		}
+		if len(prov.configs) != 1 || prov.configs[0].AllowBlockPublicAccess != allow {
+			t.Errorf("Deps.AllowBlockPublicAccess=%v: Provision got %+v", allow, prov.configs)
+		}
+	}
+}

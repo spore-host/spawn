@@ -562,3 +562,21 @@ func TestProbeHostIsAllowlisted(t *testing.T) {
 		t.Errorf("probe %q", ProbeCommand("10.0.0.7"))
 	}
 }
+
+// #1691 review: where VPC Block Public Access lets only some public subnets
+// out, the launch offers only those (Want.Subnets), and a proxy in another
+// one is not reused: it could not forward anything. No list reuses any.
+func TestEvaluateRefusesAProxyOutsideTheUsableSubnets(t *testing.T) {
+	w := want("sg-proxy")
+	w.Subnets = []string{"subnet-open"}
+	if _, why := Evaluate(goodProxy("i-good", "sg-proxy"), w); !strings.Contains(why, "subnet-pub") || !strings.Contains(why, "subnet-open") {
+		t.Errorf("a proxy in a subnet BPA blocks: why = %q, want it refused naming both subnets", why)
+	}
+	w.Subnets = []string{"subnet-open", "subnet-pub"}
+	if _, why := Evaluate(goodProxy("i-good", "sg-proxy"), w); why != "" {
+		t.Errorf("a proxy in a usable subnet was refused: %q", why)
+	}
+	if ids := SubnetIDs([]spawnaws.PublicSubnet{{SubnetID: "subnet-a"}, {SubnetID: "subnet-b"}}); strings.Join(ids, ",") != "subnet-a,subnet-b" {
+		t.Errorf("SubnetIDs = %v", ids)
+	}
+}

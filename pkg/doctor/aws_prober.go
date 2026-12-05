@@ -258,6 +258,37 @@ func (p *awsProber) VPCAndSubnet(ctx context.Context) (string, error) {
 	return fmt.Sprintf("%s / %d subnet(s)", vpcID, len(subnets)), nil
 }
 
+// BlockPublicAccess checks the region's VPC Block Public Access against a
+// default launch: a public IP in a default subnet of the default VPC (#1691).
+func (p *awsProber) BlockPublicAccess(ctx context.Context) (string, error) {
+	check, err := p.client.CheckLaunchBlockPublicAccess(ctx, aws.LaunchConfig{Region: p.cfg.Region})
+	return bpaVerdict(check, err)
+}
+
+// bpaVerdict is the BlockPublicAccess probe's result for check, read with
+// err. Pure.
+func bpaVerdict(check aws.BPACheck, err error) (string, error) {
+	switch {
+	case err != nil:
+		return "", fmt.Errorf("could not read it (%v). If it is on, a launch it blocks cannot reach S3 or EC2 and retires at boot "+
+			"(spawn launch warns and goes on); the IAM baseline grants ec2:DescribeVpcBlockPublicAccessOptions and "+
+			"ec2:DescribeVpcBlockPublicAccessExclusions. %s", err, aws.BlockPublicAccessDocURL)
+	case check.Blocked:
+		return check.BPA.Mode + " in " + check.BPA.Region, fmt.Errorf("%w: %s", ErrBlocksDefaultLaunch, check.Summary())
+	case check.Unknown != "":
+		return check.BPA.Mode + " in " + check.BPA.Region, errors.New(check.Summary())
+	case check.BPA.On() && (check.Target.NoDefaultVPC || check.Target.NoDefaultSubnet):
+		what := "no default VPC"
+		if check.Target.NoDefaultSubnet {
+			what = "no default subnet in the default VPC " + check.Target.VPCID
+		}
+		return check.BPA.Mode + " in " + check.BPA.Region, fmt.Errorf("%s in %s and %s: a launch with a public IP works only "+
+			"in a subnet an allow-bidirectional exclusion covers, or one behind a NAT gateway or VPC endpoints BPA does not block. %s",
+			check.BPA.Mode, check.BPA.Region, what, aws.BlockPublicAccessDocURL)
+	}
+	return check.Summary(), nil
+}
+
 func (p *awsProber) SSMAvailable(ctx context.Context) (string, error) {
 	cli := ssm.NewFromConfig(p.cfg)
 	// A cheap read that confirms the SSM endpoint is reachable and callable.

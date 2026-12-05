@@ -67,11 +67,30 @@ type fakeEC2 struct {
 	// imagesByID, when it has the requested ImageId.1, answers with that
 	// item instead (a spawn-built image and its base, #1515).
 	imagesByID map[string]string
+
+	// bpaMode is DescribeVpcBlockPublicAccessOptions' InternetGatewayBlockMode
+	// (#1691); "" answers off. bpaExclusionsXML is the exclusion item set
+	// DescribeVpcBlockPublicAccessExclusions answers with. bpaDenied refuses
+	// both, as an identity without the grant is.
+	bpaMode, bpaExclusionsXML string
+	bpaDenied                 bool
+	// defaultVPC answers DescribeVpcs with that default VPC.
+	defaultVPC string
+	// natGatewaySubnet, when set, answers DescribeNatGateways with nat-1 in
+	// that subnet (#1691); otherwise the call is refused.
+	natGatewaySubnet string
+	// routeDenied refuses DescribeRouteTables.
+	routeDenied bool
 }
 
 type fakeSubnet struct {
 	id, vpc, az string
 	free        int
+	// owner is the subnet's OwnerId; "" is the caller's, 123456789012.
+	// nonDefault marks a subnet of the default VPC that is not its AZ's
+	// default subnet; every other default-VPC subnet is (#1691).
+	owner      string
+	nonDefault bool
 }
 
 func (f *fakeEC2) actions() []string {
@@ -188,12 +207,34 @@ func (f *fakeEC2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if v, ok := want["availability-zone"]; ok && v != sn.az {
 				continue
 			}
-			fmt.Fprintf(&b, `<item><subnetId>%s</subnetId><vpcId>%s</vpcId><availabilityZone>%s</availabilityZone><availableIpAddressCount>%d</availableIpAddressCount></item>`,
-				sn.id, sn.vpc, sn.az, sn.free)
+			isDefault := sn.vpc == f.defaultVPC && f.defaultVPC != "" && !sn.nonDefault
+			if v, ok := want["default-for-az"]; ok && v == "true" && !isDefault {
+				continue
+			}
+			owner := sn.owner
+			if owner == "" {
+				owner = "123456789012"
+			}
+			fmt.Fprintf(&b, `<item><subnetId>%s</subnetId><vpcId>%s</vpcId><availabilityZone>%s</availabilityZone><availableIpAddressCount>%d</availableIpAddressCount>`+
+				`<ownerId>%s</ownerId><defaultForAz>%v</defaultForAz></item>`, sn.id, sn.vpc, sn.az, sn.free, owner, isDefault)
 		}
 		b.WriteString(`</subnetSet></DescribeSubnetsResponse>`)
 		_, _ = w.Write(b.Bytes()) // nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, go.lang.security.injection.raw-html-format.raw-html-format -- test fixture: a fake EC2 Query API answering the SDK in XML, not HTML served to a browser
+	case "DescribeNatGateways":
+		if f.natGatewaySubnet == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`<Response><Errors><Error><Code>InvalidAction</Code><Message>not in this fake</Message></Error></Errors><RequestID>r</RequestID></Response>`))
+			return
+		}
+		// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, go.lang.security.injection.raw-html-format.raw-html-format -- test fixture: a fake EC2 Query API answering the SDK in XML, not HTML served to a browser
+		_, _ = w.Write([]byte(`<DescribeNatGatewaysResponse ` + ns + `><requestId>r</requestId><natGatewaySet><item><natGatewayId>nat-1</natGatewayId><subnetId>` +
+			f.natGatewaySubnet + `</subnetId><vpcId>vpc-1</vpcId><state>available</state></item></natGatewaySet></DescribeNatGatewaysResponse>`))
 	case "DescribeRouteTables":
+		if f.routeDenied {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<Response><Errors><Error><Code>UnauthorizedOperation</Code><Message>denied</Message></Error></Errors><RequestID>r</RequestID></Response>`))
+			return
+		}
 		// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, go.lang.security.injection.raw-html-format.raw-html-format -- test fixture: a fake EC2 Query API answering the SDK in XML, not HTML served to a browser
 		_, _ = w.Write([]byte(`<DescribeRouteTablesResponse ` + ns + `><requestId>r</requestId><routeTableSet>` + f.routeTablesXML + `</routeTableSet></DescribeRouteTablesResponse>`))
 	case "DescribeImages":
@@ -212,6 +253,37 @@ func (f *fakeEC2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "DescribeVpcEndpoints":
 		// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, go.lang.security.injection.raw-html-format.raw-html-format -- test fixture: a fake EC2 Query API answering the SDK in XML, not HTML served to a browser
 		_, _ = w.Write([]byte(`<DescribeVpcEndpointsResponse ` + ns + `><requestId>r</requestId><vpcEndpointSet>` + f.vpcEndpointsXML + `</vpcEndpointSet></DescribeVpcEndpointsResponse>`))
+	case "DescribeVpcBlockPublicAccessOptions", "DescribeVpcBlockPublicAccessExclusions":
+		if f.bpaDenied {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<Response><Errors><Error><Code>UnauthorizedOperation</Code><Message>denied</Message></Error></Errors><RequestID>r</RequestID></Response>`))
+			return
+		}
+		if form.Get("Action") == "DescribeVpcBlockPublicAccessExclusions" {
+			// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, go.lang.security.injection.raw-html-format.raw-html-format -- test fixture: a fake EC2 Query API answering the SDK in XML, not HTML served to a browser
+			_, _ = w.Write([]byte(`<DescribeVpcBlockPublicAccessExclusionsResponse ` + ns + `><requestId>r</requestId><vpcBlockPublicAccessExclusionSet>` +
+				f.bpaExclusionsXML + `</vpcBlockPublicAccessExclusionSet></DescribeVpcBlockPublicAccessExclusionsResponse>`))
+			return
+		}
+		mode := f.bpaMode
+		if mode == "" {
+			mode = BPAModeOff
+		}
+		// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, go.lang.security.injection.raw-html-format.raw-html-format -- test fixture: a fake EC2 Query API answering the SDK in XML, not HTML served to a browser
+		_, _ = w.Write([]byte(`<DescribeVpcBlockPublicAccessOptionsResponse ` + ns + `><requestId>r</requestId><vpcBlockPublicAccessOptions>` +
+			`<awsRegion>us-west-2</awsRegion><internetGatewayBlockMode>` + mode + `</internetGatewayBlockMode><state>update-complete</state>` +
+			`<exclusionsAllowed>allowed</exclusionsAllowed><managedBy>account</managedBy></vpcBlockPublicAccessOptions></DescribeVpcBlockPublicAccessOptionsResponse>`))
+	case "DescribeVpcs":
+		var b bytes.Buffer
+		b.WriteString(`<DescribeVpcsResponse ` + ns + `><requestId>r</requestId><vpcSet>`)
+		if id := form.Get("VpcId.1"); id != "" {
+			// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, go.lang.security.injection.raw-html-format.raw-html-format -- test fixture: a fake EC2 Query API answering the SDK in XML, not HTML served to a browser
+			fmt.Fprintf(&b, `<item><vpcId>%s</vpcId><isDefault>%v</isDefault></item>`, id, id == f.defaultVPC)
+		} else if f.defaultVPC != "" {
+			fmt.Fprintf(&b, `<item><vpcId>%s</vpcId><isDefault>true</isDefault></item>`, f.defaultVPC)
+		}
+		b.WriteString(`</vpcSet></DescribeVpcsResponse>`)
+		_, _ = w.Write(b.Bytes()) // nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, go.lang.security.injection.raw-html-format.raw-html-format -- test fixture: a fake EC2 Query API answering the SDK in XML, not HTML served to a browser
 	case "TerminateInstances":
 		_, _ = w.Write([]byte(`<TerminateInstancesResponse ` + ns + `><requestId>r</requestId><instancesSet/></TerminateInstancesResponse>`))
 	case "DescribeAddresses":

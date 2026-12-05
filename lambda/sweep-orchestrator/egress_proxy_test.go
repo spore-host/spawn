@@ -396,3 +396,27 @@ func TestEgressProxiesRoundTripTheRecord(t *testing.T) {
 		t.Error("the orchestrator's save drops egress_proxies")
 	}
 }
+
+// #1691: the launch's --allow-block-public-access survives this function's
+// PutItem of its own copy, so a detached resume reads it.
+func TestAllowBlockPublicAccessRoundTripsTheRecord(t *testing.T) {
+	item, err := attributevalue.MarshalMap(&sweep.SweepRecord{SweepID: "sw", AllowBlockPublicAccess: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state SweepRecord
+	if err := attributevalue.UnmarshalMap(item, &state); err != nil {
+		t.Fatal(err)
+	}
+	if !state.AllowBlockPublicAccess {
+		t.Fatal("the orchestrator's record lost allow_block_public_access")
+	}
+	again, err := attributevalue.MarshalMap(&state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back sweep.SweepRecord
+	if err := attributevalue.UnmarshalMap(again, &back); err != nil || !back.AllowBlockPublicAccess {
+		t.Errorf("the orchestrator's save drops allow_block_public_access: %+v, %v", back, err)
+	}
+}

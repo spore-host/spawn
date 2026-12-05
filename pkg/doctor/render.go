@@ -26,9 +26,16 @@ func RenderText(w io.Writer, r *Report) {
 		fmt.Fprintf(w, ", %d skipped", skip)
 	}
 	fmt.Fprintln(w)
-	if r.OK() {
+	blocked := r.DefaultLaunchBlockedBy()
+	switch {
+	case r.OK() && len(blocked) == 0:
 		fmt.Fprintln(w, "\nReady to launch. If this passes, the Quick Start should work as written.")
-	} else {
+	case r.OK():
+		// #1691: nothing failed, but a default launch cannot get past a
+		// warning, so the Quick Start would not work as written.
+		fmt.Fprintf(w, "\nNot ready for a default launch: %s (⚠ above) blocks it, and `spawn launch` refuses it rather than\n", strings.Join(blocked, ", "))
+		fmt.Fprintln(w, "boot an instance that retires. A launch that avoids it, as the fix above says, can still work.")
+	default:
 		fmt.Fprintln(w, "\nNot ready — resolve the ✗ items above before launching. If you're on an")
 		fmt.Fprintln(w, "institution-managed account, send the IAM baseline to your cloud administrator.")
 	}
@@ -54,22 +61,27 @@ func oneLine(s string) string {
 // RenderJSON writes the report as JSON for automation.
 func RenderJSON(w io.Writer, r *Report) error {
 	type jsonCheck struct {
-		Name   string `json:"name"`
-		Status string `json:"status"`
-		Detail string `json:"detail,omitempty"`
-		Fix    string `json:"fix,omitempty"`
+		Name                string `json:"name"`
+		Status              string `json:"status"`
+		Detail              string `json:"detail,omitempty"`
+		Fix                 string `json:"fix,omitempty"`
+		BlocksDefaultLaunch bool   `json:"blocks_default_launch,omitempty"`
 	}
 	pass, warn, fail, skip := r.Counts()
 	out := struct {
-		OK      bool           `json:"ok"`
-		Summary map[string]int `json:"summary"`
-		Checks  []jsonCheck    `json:"checks"`
+		OK bool `json:"ok"`
+		// ReadyToLaunch is OK with nothing blocking a default launch (#1691).
+		ReadyToLaunch bool           `json:"ready_to_launch"`
+		Summary       map[string]int `json:"summary"`
+		Checks        []jsonCheck    `json:"checks"`
 	}{
-		OK:      r.OK(),
-		Summary: map[string]int{"pass": pass, "warn": warn, "fail": fail, "skip": skip},
+		OK:            r.OK(),
+		ReadyToLaunch: r.OK() && len(r.DefaultLaunchBlockedBy()) == 0,
+		Summary:       map[string]int{"pass": pass, "warn": warn, "fail": fail, "skip": skip},
 	}
 	for _, c := range r.Checks {
-		out.Checks = append(out.Checks, jsonCheck{Name: c.Name, Status: c.Status.String(), Detail: c.Detail, Fix: c.Fix})
+		out.Checks = append(out.Checks, jsonCheck{Name: c.Name, Status: c.Status.String(), Detail: c.Detail, Fix: c.Fix,
+			BlocksDefaultLaunch: c.BlocksDefaultLaunch})
 	}
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")

@@ -264,6 +264,11 @@ without the bootstrap — but then the spore won't self-manage; prefer `Provisio
 
 Full reference at **[docs.spore.host/tools/spawn](https://docs.spore.host/tools/spawn)**.
 
+- **[Account prerequisites](docs/account-prerequisites.md)** — account settings
+  outside IAM that stop a launch, starting with VPC Block Public Access, which
+  new Isengard and Merlon accounts are created with: what spawn checks, and what
+  to ask the account owner for.
+
 - **[Windows beta guide](docs/windows-beta-guide.md)** — end-to-end: Windows 11
   ISO → custom (auto-warmed) AMI → launch → connect via RDP, PowerShell-over-SSM,
   or SSH.

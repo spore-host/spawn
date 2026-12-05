@@ -143,6 +143,7 @@ func init() {
 	f.StringVar(&egressProxyUpgradeVPC, "vpc", "", "The VPC whose proxy to upgrade (a vpc- ID; required)")
 	f.BoolVarP(&egressProxyUpgradeYes, "yes", "y", false, "Do not ask for confirmation")
 	f.BoolVar(&egressProxyUpgradeKeepOld, "keep-old", false, "Leave the old proxy running until it expires on its own")
+	addAllowBlockPublicAccessFlag(egressProxyUpgradeCmd)
 }
 
 // egressProxyEnv is what the commands reach AWS through; a seam so tests need
@@ -155,6 +156,10 @@ type egressProxyEnv struct {
 	client func(region string) deploy.Client
 	// network reads the VPC's public subnets, from a subnet in it.
 	network func(ctx context.Context, region, subnetID string) (aws.PrivateNetwork, error)
+	// blockPublicAccess narrows n's public subnets to those VPC Block Public
+	// Access lets the proxy out of, and refuses when none does unless allow
+	// (aws.Client.EgressProxyBlockPublicAccess, #1691).
+	blockPublicAccess func(ctx context.Context, region string, n *aws.PrivateNetwork, allow bool, out io.Writer) error
 	// audit records each termination and group deletion.
 	audit *audit.AuditLogger
 	now   func() time.Time
@@ -181,9 +186,10 @@ var newEgressProxyEnv = func(ctx context.Context) (*egressProxyEnv, error) {
 		network: func(ctx context.Context, region, subnetID string) (aws.PrivateNetwork, error) {
 			return client.DescribePrivateNetwork(ctx, region, subnetID)
 		},
-		audit:  newAuditLogger(userID, uuid.New().String()),
-		now:    time.Now,
-		awsCfg: client.Config(),
+		blockPublicAccess: client.EgressProxyBlockPublicAccess,
+		audit:             newAuditLogger(userID, uuid.New().String()),
+		now:               time.Now,
+		awsCfg:            client.Config(),
 	}, nil
 }
 
@@ -736,14 +742,20 @@ func runEgressProxyUpgrade(cmd *cobra.Command, _ []string) error {
 		fmt.Fprintln(out, "\n  A member that is mid-bootstrap through the old proxy when it is terminated can fail its download;\n"+
 			"  members that have finished their bootstrap do not use it.")
 	}
-	if !egressProxyConfirm(egressProxyUpgradeYes, "Upgrade the egress proxy?") {
-		return newAborted("Aborted: no egress proxy was launched or terminated.")
-	}
 
 	subnet := plan.Replace[0].Proxy.SubnetID
 	network, err := env.network(ctx, region, subnet)
 	if err != nil {
 		return fmt.Errorf("read %s's public subnets (from the old proxy's subnet %s): %w", vpc, subnet, err)
+	}
+	// VPC Block Public Access (#1691): the new proxy goes only where an
+	// exclusion lets it out, and none is launched where nothing does. Before
+	// the prompt, so a refusal asks nothing.
+	if err := env.blockPublicAccess(ctx, region, &network, allowBlockPublicAccess, out); err != nil {
+		return err
+	}
+	if !egressProxyConfirm(egressProxyUpgradeYes, "Upgrade the egress proxy?") {
+		return newAborted("Aborted: no egress proxy was launched or terminated.")
 	}
 	profile, err := client.Profile(ctx)
 	if err != nil {

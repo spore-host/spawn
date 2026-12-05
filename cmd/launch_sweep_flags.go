@@ -276,6 +276,10 @@ var sweepLaunchFlags = map[string]sweepFlagRule{
 	// paths; a detached member carries it in its launch settings (#1437).
 	"no-public-ip":            viaConfig(whySweepEC2 + "; each member's subnet is checked, at --detach for a detached sweep (#1433, #1437)"),
 	"allow-missing-endpoints": viaConfig(whySweepConfig + "; read by --no-public-ip's subnet check (#1433)"),
+	// VPC Block Public Access (#1691): each member is checked where it lands,
+	// by the CLI on both paths (a detached sweep at --detach).
+	"allow-block-public-access": viaConfig(whySweepConfig + "; read by each member's VPC Block Public Access check, " +
+		"at --detach for a detached sweep (#1691)"),
 	// The egress proxy (#1515): a foreground sweep finds or creates the proxy
 	// of each VPC its members count on (ensureSweepEgressProxies); a detached
 	// one does so at --detach and records it for the orchestrator, which
