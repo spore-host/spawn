@@ -238,6 +238,10 @@ type Agent struct {
 	// read period (zero means spotPriceSampleInterval; tests only).
 	spot               spotAccrual
 	spotSampleInterval time.Duration
+
+	// shutdownSync keeps the OS-shutdown behaviour in step with the lifecycle
+	// after every config load (#1695, shutdown_behavior.go).
+	shutdownSync shutdownSync
 }
 
 // cfg returns the current config under a read lock. Callers get a stable pointer
@@ -2190,6 +2194,7 @@ func (a *Agent) refreshConfigFromTags(ctx context.Context) {
 	}
 	if fresh, err := a.provider.GetConfig(ctx); err == nil && fresh != nil {
 		a.setConfig(fresh)
+		a.syncShutdownBehavior(ctx)
 	}
 }
 
@@ -2859,6 +2864,10 @@ func (a *Agent) Reload(ctx context.Context) error {
 
 	// Update config (but keep startTime - TTL is absolute)
 	a.setConfig(newConfig)
+	// A reload is how `spored config set` reaches the daemon, and on-complete,
+	// idle-timeout and hibernate can each move the lifecycle between one that
+	// stops and one that terminates (#1695).
+	a.syncShutdownBehavior(ctx)
 
 	log.Printf("Configuration reloaded successfully")
 	log.Printf("New config: TTL=%v, IdleTimeout=%v, OnComplete=%s, Hibernate=%v",

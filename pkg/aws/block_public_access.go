@@ -561,8 +561,10 @@ func (c BPACheck) Explain() string {
 	s.WriteString("This launch gives the instance a public IP, so it reaches S3, EC2 and spawn's bootstrap hosts through the " +
 		"VPC's internet gateway, the path BPA blocks: the bootstrap cannot download spored from S3, spored cannot read its tags " +
 		"or enforce the TTL through EC2, and the instance retires at boot (\"FATAL: no verified bootstrap body\"). It cannot reach " +
-		"EC2 to terminate itself either, so it shuts down, which stops it, and its volumes bill until it is terminated.\n" +
-		"(Making such an instance terminate instead is spawn#1695.)\n")
+		"EC2 to terminate itself either, so it shuts down. When its lifecycle ends in terminate (a TTL alone, an on-complete or " +
+		"idle terminate), spawn launches it to terminate on a shutdown, so that ends it; when its lifecycle stops or hibernates (an " +
+		"idle or on-complete stop or hibernate, spawn launch's 1h idle default among them, or hibernation), the shutdown stops it, " +
+		"and its volumes bill until it is terminated.\n")
 	if c.Blocked {
 		fmt.Fprintf(&s, "Nothing else gets it out: %s is the default VPC as AWS creates it, with only local routes and 0.0.0.0/0 to "+
 			"its internet gateway, no VPC endpoints and no exclusion. This is the one case spawn refuses; in any other network it "+

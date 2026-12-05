@@ -48,6 +48,9 @@ type EC2Provider struct {
 
 	// launch loads the launch config object once per boot (#1359).
 	launch *launchConfigLoader
+
+	// shutdown caches the facts the OS-shutdown behaviour depends on (#1695).
+	shutdown shutdownFactsCache
 }
 
 // NewEC2Provider creates an EC2 provider

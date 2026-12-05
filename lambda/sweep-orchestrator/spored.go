@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	spawnaws "github.com/spore-host/spawn/pkg/aws"
+	"github.com/spore-host/spawn/pkg/shutdownbehavior"
 )
 
 // spored on detached sweep members (#1323, #1313).
@@ -109,6 +110,11 @@ func buildRunInstancesInput(state *SweepRecord, params map[string]interface{}, p
 	// IMDSv2 with hop limit 1 (#1588), for legacy params too, which carry no
 	// launch settings; a member's settings set it again, with their hop limit.
 	input.MetadataOptions = spawnaws.IMDSMetadataOptions(0)
+	// A shutdown from inside the member terminates it when its lifecycle ends
+	// in terminate (#1695), for legacy params too: the lifecycle is in the tags
+	// either way. A member's settings decide it again, with its hibernation
+	// (spawnaws.LaunchSettings.Apply), from the same tags.
+	input.InstanceInitiatedShutdownBehavior = memberShutdownBehavior(tags)
 	// The params as uploaded: a legacy member's log line names the spawn that
 	// rendered its params, not this Lambda's own spawn:version.
 	if err := applyMemberLaunchSettings(input, state, params, paramIndex); err != nil {
@@ -118,6 +124,21 @@ func buildRunInstancesInput(state *SweepRecord, params map[string]interface{}, p
 		return nil, err
 	}
 	return input, nil
+}
+
+// memberShutdownBehavior is what a shutdown from inside a member does, from
+// its instance tags (#1695): terminate when the lifecycle they give spored
+// ends in terminate, else EC2's stop (nothing set). Legacy params carry no
+// hibernation and only a one-time Spot request, so the tags decide alone.
+func memberShutdownBehavior(tags []ec2types.Tag) ec2types.ShutdownBehavior {
+	m := make(map[string]string, len(tags))
+	for _, t := range tags {
+		m[aws.ToString(t.Key)] = aws.ToString(t.Value)
+	}
+	if shutdownbehavior.FromTags(m).Behavior() == shutdownbehavior.Terminate {
+		return ec2types.ShutdownBehaviorTerminate
+	}
+	return ""
 }
 
 // refuseNestedSpawnProfile refuses a member whose instance profile is a

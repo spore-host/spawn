@@ -1371,6 +1371,53 @@ func sporedOwnElasticIPStatementsJSON() string {
 	return strings.Join(parts, ",\n    ")
 }
 
+// sporedShutdownBehaviorStatement lets an instance set what a shutdown from
+// inside it does, and nothing else (#1695): ec2:ModifyInstanceAttribute on the
+// caller itself (aws:ARN equal to ${ec2:SourceInstanceARN}, as in
+// TerminateOnlySelf), and only on its InstanceInitiatedShutdownBehavior
+// (ec2:Attribute is the attribute a call changes). spored uses it to keep the
+// behaviour in step with the lifecycle when `spored config set` moves the
+// lifecycle between one that stops and one that terminates
+// (pkg/agent shutdown_behavior.go).
+//
+// Neither value gives the instance anything it lacks: it can already stop
+// (StopOnlySelf) and terminate (TerminateOnlySelf) itself. No other attribute
+// is reachable through it: not DisableApiTermination, which would let an
+// instance refuse the TTL reaper, nor a volume's DeleteOnTermination, which
+// would leave the volume behind, nor its security groups, type or user data.
+//
+// Only spored-instance-role carries it, the role every launch that names no
+// IAM uses. The spored baselines (spawn-instance-*, nested-spawn) cannot take
+// it: their inline fallback, the copy written when the caller may not create
+// a managed policy, has no room left for another statement
+// (TestSporedRolesFitTheInlineLimitWhenMixed, #1706). On one of those roles
+// spored is refused when a lifecycle change calls for the other behaviour; it
+// says so once, with the command to run, and the behaviour the launch set
+// stands.
+func sporedShutdownBehaviorStatement() map[string]interface{} {
+	return map[string]interface{}{
+		"Sid":      "ShutdownBehaviorOnlySelf",
+		"Effect":   "Allow",
+		"Action":   "ec2:ModifyInstanceAttribute",
+		"Resource": "*",
+		"Condition": map[string]interface{}{
+			"StringEquals": map[string]interface{}{
+				"aws:ARN":       "${ec2:SourceInstanceARN}",
+				"ec2:Attribute": "InstanceInitiatedShutdownBehavior",
+			},
+		},
+	}
+}
+
+// sporedShutdownBehaviorStatementJSON renders it for the static DCV policy.
+func sporedShutdownBehaviorStatementJSON() string {
+	b, err := json.Marshal(sporedShutdownBehaviorStatement())
+	if err != nil {
+		panic(err) // static content; cannot fail
+	}
+	return string(b)
+}
+
 // sporedSelfTerminateStatementJSON renders it for the static DCV policy, so the
 // two policies cannot drift on it.
 func sporedSelfTerminateStatementJSON() string {
@@ -1970,9 +2017,10 @@ var sporedDCVRolePolicy = fmt.Sprintf(`{
     %s,
     %s,
     %s,
+    %s,
     %s
   ]
-}`, sporedInstanceScopeStatementsJSON(), spawnconfig.DefaultDNSFunctionARN, sporedTLSKeyDenyJSON(), sporedHybridRegistryStatementJSON(), sporedLaunchConfigReadStatementJSON(), sporedSelfTerminateStatementJSON(), sporedOwnElasticIPStatementsJSON())
+}`, sporedInstanceScopeStatementsJSON(), spawnconfig.DefaultDNSFunctionARN, sporedTLSKeyDenyJSON(), sporedHybridRegistryStatementJSON(), sporedLaunchConfigReadStatementJSON(), sporedSelfTerminateStatementJSON(), sporedOwnElasticIPStatementsJSON(), sporedShutdownBehaviorStatementJSON())
 
 // waitForInstanceProfile polls until the instance profile is retrievable (IAM
 // is eventually consistent after creation), or a bounded deadline passes. It

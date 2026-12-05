@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/spore-host/spawn/pkg/aws"
 	"github.com/spore-host/spawn/pkg/taskproto"
 )
@@ -251,5 +253,29 @@ func TestTaskLaunchConfig_IMDSHopLimit(t *testing.T) {
 	ctr := taskLaunchConfig(&taskproto.TaskSpec{TaskID: "c", Command: []string{"true"}, Container: "public.ecr.aws/x/y:1"}, sized, "us-east-1", "p", "w")
 	if ctr.IMDSv2HopLimit != aws.IMDSHopLimitBridgedContainers {
 		t.Errorf("container task hop limit = %d, want %d", ctr.IMDSv2HopLimit, aws.IMDSHopLimitBridgedContainers)
+	}
+}
+
+// A task's lifecycle ends in terminate (on_complete defaults to terminate), so
+// RunInstances is told to terminate it on a shutdown from inside (#1695); a
+// task that asks to stop on completion keeps EC2's stop.
+func TestTaskLaunchShutdownBehavior(t *testing.T) {
+	for _, c := range []struct {
+		onComplete string
+		want       types.ShutdownBehavior
+	}{{"", types.ShutdownBehaviorTerminate}, {"terminate", types.ShutdownBehaviorTerminate}, {"stop", ""}} {
+		spec := &taskproto.TaskSpec{TaskID: "t", Command: []string{"x"}, Lifecycle: taskproto.Lifecycle{TTL: "1h", OnComplete: c.onComplete}}
+		cfg := taskLaunchConfig(spec, &taskproto.SizeResult{InstanceType: "m7i.large"}, "us-east-1", "p", "w")
+		tags, err := aws.BuildLaunchTags(cfg, "123456789012", "arn:aws:iam::123456789012:user/u", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := &ec2.RunInstancesInput{TagSpecifications: []types.TagSpecification{{ResourceType: types.ResourceTypeInstance, Tags: tags}}}
+		if err := aws.NewLaunchSettings(cfg, "/dev/xvda", 0).Apply(in); err != nil {
+			t.Fatal(err)
+		}
+		if got := in.InstanceInitiatedShutdownBehavior; got != c.want {
+			t.Errorf("on_complete %q: InstanceInitiatedShutdownBehavior = %q, want %q", c.onComplete, got, c.want)
+		}
 	}
 }
