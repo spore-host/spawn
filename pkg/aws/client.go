@@ -65,6 +65,11 @@ type Client struct {
 	// spore-host:owner tag on what spawn creates (#1652). Empty until then:
 	// the owner is tagged only when it is known without an extra call.
 	callerUserID sync.Map
+	// callerAccount is the caller's account ID once accountIDCached has read
+	// it: the BPA check needs it for every refusal and every job array
+	// member, and an uncached read that a throttle fails turns a refusal into
+	// a warning (#1702). A failed read is not kept.
+	callerAccount sync.Map
 }
 
 // CallerVersion is the resolved version of the launching spawn binary,
@@ -261,6 +266,12 @@ type LaunchConfig struct {
 	// Anywhere else, and for a NoPublicIP launch, BPA is only warned about,
 	// and this changes nothing.
 	AllowBlockPublicAccess bool
+	// BlockPublicAccessRemedies is which ways out a VPC Block Public Access
+	// refusal or warning names (#1702): the zero value, every one, is what a
+	// Go caller and `spawn launch` can do. A command that cannot choose the
+	// subnet, or launch without a public IP, says so here, so it is not told
+	// to use a flag it does not have.
+	BlockPublicAccessRemedies BPARemedies
 	// BootstrapEgress is how a NoPublicIP launch reaches the few hosts outside
 	// AWS its bootstrap fetches from when the subnet has no NAT route (#1515):
 	// "" or [BootstrapEgressNone], not at all, so such a launch is refused; or

@@ -84,6 +84,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       `--allow-missing-endpoints` lets through is `Not ready (overridden): …`.
     - `-o json` adds `readiness`.
 
+### Fixed
+
+- **VPC Block Public Access: more launches into the untouched default VPC are
+  refused instead of warned about, and the messages fit the command**
+  (#1702). spawn still refuses only in the default VPC as AWS creates it.
+  These cases are certain, but only got a warning before, and the instance
+  retired at boot:
+  - any exclusion, when a declarative policy doesn't allow exclusions;
+  - an `allow-egress` exclusion under `block-ingress`, which AWS ignores (one
+    being updated still only warns, since its mode may be changing);
+  - an exclusion on a subnet that no longer exists;
+  - with `--subnet-id` naming the default subnet, an exclusion on another
+    subnet;
+  - VPC endpoints that are deleted, rejected, failed or expired.
+
+  Also:
+  - If spawn can't read the VPC of a subnet that has an exclusion, the
+    warning says which read failed, and the result isn't cached for the
+    next minute.
+  - Your account ID is read once per run. Before, a throttled STS call on
+    a later check could turn a refusal into a warning.
+  - The warning's "To check" commands include the VPC's main route table,
+    which default subnets use. The subnet filter finds nothing for them.
+  - `spawn app launch`, `spawn pool create` and `spawn image import`'s warm
+    seed no longer suggest `--subnet-id`, `--no-public-ip` or the egress
+    proxy, which they don't have (image import's `--subnet-id` is Image
+    Builder's). They ask only for an exclusion on the VPC, and image import
+    also suggests `--no-warm`. Go callers can set this with
+    `LaunchConfig.BlockPublicAccessRemedies`.
+  - With `--allow-block-public-access`, the printed refusal no longer tells
+    you to pass `--allow-block-public-access`.
+
 ## [0.171.0] - 2026-12-05
 
 ### Added

@@ -111,10 +111,17 @@ FATAL: no verified bootstrap body for spawn ...
   - your account owns the VPC (its subnets aren't shared with you through AWS
     RAM);
   - BPA is `block-ingress` or `block-bidirectional`, and there's no exclusion,
-    in any state but `delete-complete`, on the VPC or a subnet in it;
+    in any state but `delete-complete`, on the VPC or a subnet in it. An
+    exclusion that can't open the instance's way out doesn't count: any
+    exclusion where a declarative policy doesn't allow them, an
+    `allow-egress` exclusion under `block-ingress` (AWS ignores it; one being
+    updated still counts, since its mode may be changing), one on a subnet
+    that no longer exists, and, when you name the default subnet, one on
+    another subnet;
   - the subnets' route tables have only local routes and 0.0.0.0/0 to the
     internet gateway;
-  - the VPC has no VPC endpoints.
+  - the VPC has no VPC endpoints, apart from deleted, rejected, failed or
+    expired ones, which carry no traffic.
 
   There, nothing but the internet gateway can get the instance to S3 and EC2,
   so it would retire at boot. The refusal names the VPC and subnets, explains
@@ -126,7 +133,8 @@ FATAL: no verified bootstrap body for spawn ...
   the instance a way out that spawn can't judge: a transit gateway to central
   endpoints, a private NAT gateway, a route to a firewall. So spawn warns that
   BPA may block the launch, says why it can't be sure, shows how to check
-  (the subnet's route table, the VPC's endpoints and the exclusions), gives the
+  (the subnet's route table, or the VPC's main route table, which every
+  default subnet uses; the VPC's endpoints; and the exclusions), gives the
   same remedies, and launches. So does any read that fails.
 - **`--no-public-ip` is never refused for BPA.** Its subnet check decides as it
   always did. When BPA may block the NAT route or egress proxy the launch
@@ -199,7 +207,11 @@ asks them to build something, so ask for the narrowest one that works.
      --vpc-id vpc-0123456789abcdef0 --internet-gateway-exclusion-mode allow-bidirectional
    ```
 
-   For a subnet exclusion, launch with `--subnet-id` set to that subnet. The
+   For a subnet exclusion, launch with `--subnet-id` set to that subnet.
+   `spawn app launch`, `spawn pool create` and `spawn image import`'s warm
+   seed can't choose the subnet (image import's `--subnet-id` is Image
+   Builder's), so for them only the VPC's exclusion works, and spawn asks
+   only for that. `spawn image import --no-warm` builds no warm seed. The
    exclusion takes effect a few minutes after it's created, once its state is
    `create-complete`; until then spawn warns that BPA may still block the
    launch. If the settings are
