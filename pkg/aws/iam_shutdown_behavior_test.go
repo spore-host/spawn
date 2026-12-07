@@ -15,9 +15,9 @@ import (
 // reaches every attribute of an instance, DisableApiTermination, its type, its
 // user data and a volume's DeleteOnTermination among them, so the grants must
 // stay on the caller itself and, for the write, on this one attribute. These
-// tests pin the form and model what it authorizes. The model is not IAM: the
-// live check before release is what proves which key EC2 fills (see the
-// comment on sporedShutdownBehaviorStatements).
+// tests pin the form proven on real IAM (PR #1708, see the comment on
+// sporedShutdownBehaviorStatements) and model what it authorizes. The model
+// is not IAM: it keeps a later edit from widening what was proven.
 
 // shutdownBehaviorStatementsIn returns doc's statements whose actions include
 // ec2:DescribeInstanceAttribute or ec2:ModifyInstanceAttribute, or a wildcard
@@ -72,9 +72,10 @@ func wantShutdownBehaviorStatements(t *testing.T) []map[string]interface{} {
 	return out
 }
 
-// The form: one read and two writes, every one on the caller only, the
-// writes on the shutdown behaviour only. A change to any key or value here is
-// back in unverified territory (#1069) and goes through the live check again.
+// The form: one read and one write, both on the caller only, the write on the
+// shutdown behaviour only. It is the form proven on real IAM; a change to any
+// key or value here is back in unverified territory (#1069) and goes through
+// the live check again.
 func TestShutdownBehaviorStatementsForm(t *testing.T) {
 	got := wantShutdownBehaviorStatements(t)
 	want := []map[string]interface{}{
@@ -85,11 +86,6 @@ func TestShutdownBehaviorStatementsForm(t *testing.T) {
 				"aws:ARN": "${ec2:SourceInstanceARN}",
 				"ec2:Attribute/InstanceInitiatedShutdownBehavior": []interface{}{"stop", "terminate"},
 			}}},
-		{"Sid": "ShutdownBehaviorOnlySelfByName", "Effect": "Allow", "Action": "ec2:ModifyInstanceAttribute", "Resource": "*",
-			"Condition": map[string]interface{}{
-				"StringEquals":           map[string]interface{}{"aws:ARN": "${ec2:SourceInstanceARN}"},
-				"StringEqualsIgnoreCase": map[string]interface{}{"ec2:Attribute": "InstanceInitiatedShutdownBehavior"},
-			}},
 	}
 	if !reflect.DeepEqual(got, want) {
 		gj, _ := json.Marshal(got)
@@ -181,8 +177,6 @@ func allowedBy(t *testing.T, sts []map[string]interface{}, r shutdownRequest) bo
 			switch op {
 			case "StringEquals":
 				eq = func(a, b string) bool { return a == b }
-			case "StringEqualsIgnoreCase":
-				eq = strings.EqualFold
 			default:
 				t.Fatalf("the model does not evaluate %s", op)
 			}
@@ -207,9 +201,9 @@ func allowedBy(t *testing.T, sts []map[string]interface{}, r shutdownRequest) bo
 	return false
 }
 
-// TestShutdownBehaviorGrantAuthorizesNoOtherAttribute: in either form EC2 may
-// fill, the grants allow setting the caller's own shutdown behaviour and
-// nothing else. In particular never DisableApiTermination, with which an
+// TestShutdownBehaviorGrantAuthorizesNoOtherAttribute: the grants allow
+// setting the caller's own shutdown behaviour and nothing else, whichever
+// attribute keys a request carries. In particular never DisableApiTermination, with which an
 // instance could refuse the TTL reaper, nor its type, user data, stop
 // protection, groups or a volume's DeleteOnTermination; and never another
 // instance's.
@@ -218,18 +212,22 @@ func TestShutdownBehaviorGrantAuthorizesNoOtherAttribute(t *testing.T) {
 	modify := func(name, resource string, keys map[string]string) shutdownRequest {
 		return shutdownRequest{name: name, action: "ec2:ModifyInstanceAttribute", resource: resource, keys: keys}
 	}
+	// EC2 fills both keys for spored's call (proven live, PR #1708).
+	both := func(v string) map[string]string {
+		return map[string]string{"ec2:Attribute": "InstanceInitiatedShutdownBehavior", "ec2:Attribute/InstanceInitiatedShutdownBehavior": v}
+	}
 	allowed := []shutdownRequest{
-		modify("terminate, the AttributeValue member", sbSelfARN, map[string]string{"ec2:Attribute/InstanceInitiatedShutdownBehavior": "terminate"}),
-		modify("stop, the AttributeValue member", sbSelfARN, map[string]string{"ec2:Attribute/InstanceInitiatedShutdownBehavior": "stop"}),
-		modify("by name, as a decoded context showed it", sbSelfARN, map[string]string{"ec2:Attribute": "InstanceInitiatedShutdownBehavior"}),
-		modify("by name, as the enum spells it", sbSelfARN, map[string]string{"ec2:Attribute": "instanceInitiatedShutdownBehavior"}),
-		modify("both keys", sbSelfARN, map[string]string{"ec2:Attribute": "InstanceInitiatedShutdownBehavior", "ec2:Attribute/InstanceInitiatedShutdownBehavior": "terminate"}),
+		modify("terminate, as EC2 fills it", sbSelfARN, both("terminate")),
+		modify("stop, as EC2 fills it", sbSelfARN, both("stop")),
+		modify("terminate, the AttributeValue key alone", sbSelfARN, map[string]string{"ec2:Attribute/InstanceInitiatedShutdownBehavior": "terminate"}),
 		{name: "read its own", action: "ec2:DescribeInstanceAttribute", resource: sbSelfARN},
 	}
 	refused := []shutdownRequest{
 		modify("another instance's, by member", sbOtherARN, map[string]string{"ec2:Attribute/InstanceInitiatedShutdownBehavior": "terminate"}),
-		modify("another instance's, by name", sbOtherARN, map[string]string{"ec2:Attribute": "InstanceInitiatedShutdownBehavior"}),
-		modify("a value that is neither", sbSelfARN, map[string]string{"ec2:Attribute/InstanceInitiatedShutdownBehavior": "hibernate"}),
+		modify("another instance's, as EC2 fills it", sbOtherARN, both("terminate")),
+		modify("a value that is neither", sbSelfARN, both("hibernate")),
+		// The name alone no longer suffices: the documented key is the grant.
+		modify("the attribute name alone", sbSelfARN, map[string]string{"ec2:Attribute": "InstanceInitiatedShutdownBehavior"}),
 		modify("no attribute key at all", sbSelfARN, nil),
 		{name: "read another instance's", action: "ec2:DescribeInstanceAttribute", resource: sbOtherARN},
 		{name: "terminate itself (not this grant's)", action: "ec2:TerminateInstances", resource: sbSelfARN,
