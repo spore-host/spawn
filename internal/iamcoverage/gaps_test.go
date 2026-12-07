@@ -17,6 +17,14 @@ var knownGaps = map[string]string{
 	"spored | spawn-instance-* (spored-baseline-policy) | xray:PutTraceSegments": "#1344",
 	"spored | spored-instance-role | xray:PutTraceSegments":                      "#1344",
 
+	// Reading and keeping the OS-shutdown behaviour in step with the lifecycle
+	// (#1695): spored-instance-role grants both (sporedShutdownBehaviorStatements),
+	// the spored baseline has no room left in its inline fallback. There
+	// spored takes the launch's value from the lifecycle it booted with, says
+	// so once, and a set is refused with the command to run.
+	"spored | spawn-instance-* (spored-baseline-policy) | ec2:DescribeInstanceAttribute": "#1706",
+	"spored | spawn-instance-* (spored-baseline-policy) | ec2:ModifyInstanceAttribute":   "#1706",
+
 	// The reaper's account-idle sweep (#1654) inventories calque through
 	// calquefootprint.Inventory, whose Collect lists S3 objects only in the
 	// buckets Options.Buckets names. The reaper names none (calque records

@@ -238,6 +238,10 @@ type Agent struct {
 	// read period (zero means spotPriceSampleInterval; tests only).
 	spot               spotAccrual
 	spotSampleInterval time.Duration
+
+	// shutdownSync keeps the OS-shutdown behaviour in step with the lifecycle
+	// after every config load (#1695, shutdown_behavior.go).
+	shutdownSync shutdownSync
 }
 
 // cfg returns the current config under a read lock. Callers get a stable pointer
@@ -2190,6 +2194,8 @@ func (a *Agent) refreshConfigFromTags(ctx context.Context) {
 	}
 	if fresh, err := a.provider.GetConfig(ctx); err == nil && fresh != nil {
 		a.setConfig(fresh)
+		// Off the monitor loop: it makes AWS calls (#1695, #65).
+		a.requestShutdownSync(ctx)
 	}
 }
 

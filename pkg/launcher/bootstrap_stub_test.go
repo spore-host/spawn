@@ -504,8 +504,16 @@ func assertRetired(t *testing.T, sb *bootSandbox, out string, err error, reason 
 		if !strings.Contains(sb.read("shutdowns"), "-h now") {
 			t.Errorf("with no working terminate, the instance was not shut down; shutdowns: %q", sb.read("shutdowns"))
 		}
-		if !strings.Contains(out, "STOPS") {
-			t.Errorf("the shutdown fallback does not say it only stops the instance\n%s", out)
+		// The launch set what the shutdown does from the lifecycle (#1695),
+		// which the bootstrap cannot read without the EC2 API it lacks, so
+		// the line says what happens in each case.
+		for _, want := range []string{
+			"shutting down instead, which terminates it",
+			"or STOPS it if its lifecycle stops or hibernates: then its volumes bill until it is terminated",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("the shutdown fallback does not say %q\n%s", want, out)
+			}
 		}
 	}
 }

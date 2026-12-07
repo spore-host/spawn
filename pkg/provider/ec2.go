@@ -48,6 +48,9 @@ type EC2Provider struct {
 
 	// launch loads the launch config object once per boot (#1359).
 	launch *launchConfigLoader
+
+	// shutdown caches the facts the OS-shutdown behaviour depends on (#1695).
+	shutdown shutdownFactsCache
 }
 
 // NewEC2Provider creates an EC2 provider
@@ -796,7 +799,10 @@ func configFromTags(tags []types.TagDescription) (*Config, string) {
 		case tagprefix.Tag("fsx-s3-export-path"):
 			config.FSxExportPath = *tag.Value
 		case tagprefix.Tag("on-complete"):
-			config.OnComplete = *tag.Value
+			// Trimmed, as the launch reads it (pkg/shutdownbehavior ParseAction,
+			// pkg/spotrequest NeedsStoppable), so " stop" is the stop spored
+			// acts on and the shutdown behaviour was decided from (#1695).
+			config.OnComplete = strings.TrimSpace(*tag.Value)
 		case tagprefix.Tag("completion-file"):
 			config.CompletionFile = *tag.Value
 		case tagprefix.Tag("completion-delay"):

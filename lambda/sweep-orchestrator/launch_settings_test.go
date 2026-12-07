@@ -289,3 +289,41 @@ func TestEveryMemberRequiresIMDSv2(t *testing.T) {
 		assertIMDSv2(t, in, tc.want)
 	}
 }
+
+// TestMemberShutdownBehaviorFollowsItsLifecycle (#1695): a member whose
+// lifecycle ends in terminate is launched to terminate on a shutdown from
+// inside it, and one whose lifecycle stops or hibernates keeps EC2's stop. The
+// lifecycle is the member's tags, from the CLI's params or, for legacy params,
+// as this Lambda renders them; hibernation comes from its settings.
+func TestMemberShutdownBehaviorFollowsItsLifecycle(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		tags     map[string]string
+		settings *spawnaws.LaunchConfig
+		legacy   bool
+		want     ec2types.ShutdownBehavior
+	}{
+		{"ttl only", map[string]string{"spawn:ttl": "2h"}, nil, false, ec2types.ShutdownBehaviorTerminate},
+		{"on-complete terminate", map[string]string{"spawn:ttl": "2h", "spawn:on-complete": "terminate"}, nil, false, ec2types.ShutdownBehaviorTerminate},
+		{"the 1h idle stop", map[string]string{"spawn:idle-timeout": "1h"}, nil, false, ""},
+		{"on-complete stop", map[string]string{"spawn:ttl": "2h", "spawn:on-complete": "stop"}, nil, false, ""},
+		{"configured for hibernation", map[string]string{"spawn:ttl": "2h"}, &spawnaws.LaunchConfig{Hibernate: true}, false, ""},
+		{"legacy, ttl only", map[string]string{"spawn:ttl": "2h"}, nil, true, ec2types.ShutdownBehaviorTerminate},
+		{"legacy, idle stop", map[string]string{"spawn:idle-timeout": "1h"}, nil, true, ""},
+	} {
+		config := map[string]interface{}{userDataParam: "x", tagsParam: cliTags(c.tags)}
+		if c.legacy {
+			config = legacyConfig(false)
+			config[tagsParam] = cliTags(c.tags)
+		} else {
+			config[launchSettingsParam] = cliSettings(t, c.settings)
+		}
+		in, err := buildRunInstancesInput(&SweepRecord{SweepID: "s"}, config, 0, "t3.micro", time.Now())
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if got := in.InstanceInitiatedShutdownBehavior; got != c.want {
+			t.Errorf("%s: InstanceInitiatedShutdownBehavior = %q, want %q", c.name, got, c.want)
+		}
+	}
+}

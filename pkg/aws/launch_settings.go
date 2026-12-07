@@ -251,8 +251,9 @@ func (s LaunchSettings) Apply(input *ec2.RunInstancesInput) error {
 // tags: block devices, CPU options, network interfaces (unless input already
 // has them, as multi-interface EFA does; with lc.NoPublicIP, none asking for a
 // public IP), placement, hibernation, Spot,
-// capacity reservation and IMDS. tags are the instance's, which a persistent
-// Spot request also carries.
+// capacity reservation, IMDS and the OS-shutdown behaviour, which is read from
+// the instance tags input already carries (#1695). tags are the instance's,
+// which a persistent Spot request also carries.
 func applyLaunchSettings(input *ec2.RunInstancesInput, lc LaunchConfig, rootDeviceName string, amiMinGiB int32, tags []types.Tag) {
 	// Block device mappings from the AMI's registered root device. The root
 	// mapping's DeviceName must equal the AMI's RootDeviceName or the size/
@@ -338,4 +339,10 @@ func applyLaunchSettings(input *ec2.RunInstancesInput, lc LaunchConfig, rootDevi
 
 	// IMDSv2 on every launch, compliance mode or not (#1588; imds.go).
 	input.MetadataOptions = IMDSMetadataOptions(lc.IMDSv2HopLimit)
+
+	// Terminate, not stop, on a shutdown from inside the instance when its
+	// lifecycle ends in terminate (#1695; shutdown_behavior.go). From the
+	// instance tags already on input, so a detached member gets it as a
+	// foreground launch does.
+	input.InstanceInitiatedShutdownBehavior = launchShutdownBehavior(input, lc)
 }

@@ -155,7 +155,10 @@ func TestExclusionVerdictBlockIngressWithNoExclusion(t *testing.T) {
 		"NAT gateway", "LaunchConfig.NoPublicIP and LaunchConfig.SubnetID", "VPC endpoints",
 		"does not avoid BPA on its own", "works only where an allow-bidirectional exclusion covers its public subnet or the VPC",
 		"Set LaunchConfig.AllowBlockPublicAccess to launch anyway", BlockPublicAccessDocURL,
-		"spawn#1695",
+		// What the shutdown it retires with does, in each case (#1695).
+		"so it shuts down. When its lifecycle ends in terminate",
+		"spawn launches it to terminate on a shutdown, so that ends it",
+		"when its lifecycle stops or hibernates", "the shutdown stops it, and its volumes bill until it is terminated",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("refusal does not say %q:\n%s", want, msg)
