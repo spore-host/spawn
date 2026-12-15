@@ -84,6 +84,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       `--allow-missing-endpoints` lets through is `Not ready (overridden): …`.
     - `-o json` adds `readiness`.
 
+### Changed
+
+- **Installer pins moved** (#1620): SSM agent `amazon-ssm-<region>/3.3.6133.0/windows_amd64/AmazonSSMAgentSetup.exe` (was 3.3.5828.0): sha256 `f7b91a5d1c627f3a5b63fc73f272d49952aaa9959e96d7ce328fb88509924d65`, Authenticode Valid, Amazon signer. The Windows bootstrap and the DCV install refuse any other bytes. Opened by the weekly installer pins workflow.
+
 ### Fixed
 
 - **A spore that can't end itself through EC2 now terminates instead of

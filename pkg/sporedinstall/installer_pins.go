@@ -28,8 +28,8 @@ const (
 	// The SSM agent, amazon-ssm-<region>/<version>/windows_amd64/
 	// AmazonSSMAgentSetup.exe, the newest aws/amazon-ssm-agent release the
 	// workflow could verify.
-	windowsSSMAgentVersion = "3.3.5828.0"
-	windowsSSMAgentSHA256  = "e216f63ef75822f6bec245d796db4a1da7c0a5985ec5f6881980ec9513075f25"
+	windowsSSMAgentVersion = "3.3.6133.0"
+	windowsSSMAgentSHA256  = "f7b91a5d1c627f3a5b63fc73f272d49952aaa9959e96d7ce328fb88509924d65"
 )
 
 // WindowsInstallerPin is a pinned installer: its version and sha256.
