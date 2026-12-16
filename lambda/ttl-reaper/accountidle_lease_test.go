@@ -18,7 +18,7 @@ import (
 )
 
 // spawn#1705: the account-idle sweep judges the lease by the readers' timed
-// rules of libs v0.57.0 (pkg/leasejudge), the rules lagotto and spawn-ts
+// rules of libs (pkg/leasejudge), the rules lagotto and spawn-ts
 // judge by, and claims only exactly what it judged. The fleet it judges is
 // mixed: spawn CLIs up to v0.172.0 write libs v0.55.0 items.
 

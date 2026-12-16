@@ -391,6 +391,7 @@ func TestAccountIdleReportModeIsWhatKeepsTheDeleterIdle(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.markActive("x")
+	w.clock.add(leasejudge.MarkBound) // a claim refuses a MarkActive younger than the bound (libs v0.58.0)
 	if _, _, err := w.lease.Observe(context.Background(), fs.Tool, "x", false); err != nil {
 		t.Fatal(err)
 	}

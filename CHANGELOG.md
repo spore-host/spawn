@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **spawn is on libs v0.58.0** (libs#96). The lease rule spawn added in
+  v0.173.0 (#1718) is now part of libs, so spawn uses libs's version: a
+  scope that spawn v0.172.0 or older marked counts as idle only from the
+  reaper's first run after that mark. libs also now refuses to claim a
+  scope that a launch marked less than an hour ago. The reaper's sweep
+  already waited out that hour before it claimed, so neither change shows
+  in its logs. The account-idle lines (`active`,
+  `idle for <time> of the <grace> grace`, `not claimed`, and the report
+  lines) read as before. There are no new DynamoDB calls and no IAM
+  changes. To deploy, update the reaper's Lambda code: the operated
+  reaper's SAM stack, and `spawn reaper deploy` for a self-hosted one.
+
 ## [0.173.0] - 2026-12-16
 
 ### Changed

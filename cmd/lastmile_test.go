@@ -224,8 +224,10 @@ func (w *lmWorld) writes() int {
 	return n
 }
 
-// staleLease leaves a teardown in region whose holder died: claimed, then
-// its heartbeat let go past the stale threshold.
+// staleLease leaves a teardown in region whose holder died: marked active,
+// observed idle once the mark has aged out (a claim refuses a MarkActive
+// younger than the mark bound, libs v0.58.0), claimed, then its heartbeat let
+// go past the stale threshold.
 func (w *lmWorld) staleLease(region string) {
 	w.t.Helper()
 	ctx := context.Background()
@@ -233,6 +235,7 @@ func (w *lmWorld) staleLease(region string) {
 	if err := c.MarkActive(ctx, tags.ToolSpawn, region); err != nil {
 		w.t.Fatal(err)
 	}
+	w.advance(lifecycle.DefaultMarkBound)
 	if _, _, err := c.Observe(ctx, tags.ToolSpawn, region, false); err != nil {
 		w.t.Fatal(err)
 	}

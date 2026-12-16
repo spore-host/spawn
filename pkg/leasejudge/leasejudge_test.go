@@ -16,8 +16,8 @@ import (
 
 const scope = "us-east-1"
 
-// world is one region's lifecycle table and a current (libs v0.57.0) client
-// on a clock the test moves.
+// world is one region's lifecycle table and a current client (the libs this
+// build links) on a clock the test moves.
 type world struct {
 	t   *testing.T
 	now time.Time
@@ -161,11 +161,13 @@ func TestJudgeAMixedFleet(t *testing.T) {
 
 // The hazard the stored idleSince guards against (package documentation): a
 // spawn CLI on libs v0.55.0 marks an item a current writer stamped long ago,
-// and the reaper's idle Observe stamps it again. lifecycle's IdleSince then
-// dates the item from before that mark, and a grace-0 claim on lifecycle's
-// rule alone takes the scope minutes after the older CLI began creating.
-// leasejudge dates it from the Observe that followed the mark, and a claim
-// with the grace is refused.
+// and the reaper's idle Observe stamps it again. Dated from the older
+// lastActivityAt, as lifecycle's IdleSince did up to libs v0.57.0, the item
+// is idle from before that mark, and a claim on that judgment takes the scope
+// minutes after the older CLI began creating. lifecycle's IdleSince, which
+// leasejudge's is, dates it from the Observe that followed the mark (libs#96;
+// spawn#1718 added the same rule here before libs had it), and a claim with
+// the grace is refused.
 func TestJudgeKeepsAnOlderSpawnsMark(t *testing.T) {
 	ctx := context.Background()
 	w := newWorld(t)
@@ -182,9 +184,11 @@ func TestJudgeKeepsAnOlderSpawnsMark(t *testing.T) {
 	w.now = w.now.Add(5 * time.Minute)
 	it := w.observeIdle() // the reaper's next run sees no instance yet
 
-	if libs := w.c.IdleSince(it, MarkBound); !libs.Before(marked) {
-		t.Fatalf("lifecycle.IdleSince %s is no longer before the older mark (%s): libs has changed; "+
-			"re-check whether leasejudge's stored-idleSince rule is still needed", libs, marked)
+	// lifecycle's own rule, since libs v0.58.0. leasejudge relies on it and no
+	// longer adds the stored idleSince itself.
+	if libs := w.c.IdleSince(it, MarkBound); libs.Before(marked) {
+		t.Fatalf("lifecycle.IdleSince %s is before the older mark (%s): libs no longer dates an item's idleness from its stored "+
+			"idleSince (libs#96); restore leasejudge's stored-idleSince rule (spawn#1718) or fix libs", libs, marked)
 	}
 	if got := IdleSince(w.c, it); got.Before(marked) {
 		t.Fatalf("IdleSince %s is before the older spawn's mark at %s: a claim could take what it is creating", got, marked)
@@ -197,16 +201,20 @@ func TestJudgeKeepsAnOlderSpawnsMark(t *testing.T) {
 	if _, err := w.c.ClaimIfUnchanged(ctx, tags.ToolSpawn, scope, grace, lifecycle.ExpectOf(it, true)); !errors.Is(err, lifecycle.ErrNotClaimable) {
 		t.Fatalf("a claim with the grace: %v, want refused", err)
 	}
-	// Rule 1 of CLAUDE.md's gates: what the refusal above prevents. A claim
-	// judged by lifecycle's rule alone, with no grace, takes it.
+	// Rule 1 of CLAUDE.md's gates: what the refusal above prevents. The item
+	// is claimable as such: a claim with no grace, which trusts the caller's
+	// judgment, takes it. So the judgment (idle for 0) and the grace are what
+	// keep the older CLI's scope.
 	if l, err := w.c.ClaimIfUnchanged(ctx, tags.ToolSpawn, scope, 0, lifecycle.ExpectOf(it, true)); err != nil || l == nil {
 		t.Fatalf("a grace-0 claim: %v; want it to succeed, or this test shows nothing", err)
 	}
 }
 
-// An idle Observe removes a creator mark older than MarkBound; lifecycle's
-// IdleSince then falls back to the mark's own time, an hour earlier than it
-// judged a moment before. leasejudge does not move back.
+// An idle Observe removes a creator mark older than MarkBound. Up to libs
+// v0.57.0, lifecycle's IdleSince then fell back to the mark's own time, an
+// hour earlier than it judged a moment before; since libs v0.58.0 the
+// Observe stamps the time it removed the mark (libs#96). leasejudge, which
+// judges by lifecycle's rule, does not move back.
 func TestJudgeDoesNotMoveBackWhenADeadMarkIsRemoved(t *testing.T) {
 	ctx := context.Background()
 	w := newWorld(t)
