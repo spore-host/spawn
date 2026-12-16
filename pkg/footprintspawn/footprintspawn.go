@@ -38,7 +38,9 @@
 //     dependency on its global role would not reach the role's plan; the
 //     class does. Not what a failed stack made, nor what its stack could
 //     not delete, nor what a deleted stack left: those are litter, with
-//     Facts.Litter's reason, so teardown can remove them;
+//     Facts.Litter's reason, so teardown can remove them. And what a stack
+//     in a region the footprint does not scan made (Facts.OutOfScope):
+//     that footprint cannot judge it, so no plan from it deletes it;
 //   - user-data: what holds the user's data or is the user's (a results
 //     bucket that is not provably empty, any other bucket, AMIs, snapshots,
 //     a workstation key pair, an Elastic IP spawn did not allocate);
@@ -213,6 +215,9 @@ type Facts struct {
 	// Litter: why it is litter, when that needs saying (a deleted stack's
 	// orphan, a failed stack's leftover).
 	Litter string
+	// OutOfScope: why this footprint cannot judge it (a resource made by a
+	// stack in a region it does not scan), so no plan of it deletes it.
+	OutOfScope string
 }
 
 // Classify is a resource's class, and why, by the rules in the package
@@ -236,6 +241,8 @@ func Classify(r footprint.Resource, f Facts) (footprint.Class, string) {
 	case f.Stack != "":
 		return footprint.ClassPermanent, "made by the CloudFormation stack " + f.Stack + ", which owns it: teardown leaves it to the stack " +
 			"(delete the stack instead)"
+	case f.OutOfScope != "":
+		return footprint.ClassPermanent, f.OutOfScope
 	case f.InUse != "":
 		return footprint.ClassActive, f.InUse
 	case f.Residue != "":

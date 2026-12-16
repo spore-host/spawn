@@ -649,6 +649,15 @@ func (b *fpBuilder) linkStacks() {
 		var owner *listedStack
 		var made stackResource
 		if id := r.Tags[cfnStackIDTag]; id != "" {
+			// Buckets are listed account-wide: one in, or made by a stack
+			// in, a region this footprint does not scan cannot be judged
+			// here, and is kept out of every plan, with no gap: a gap is a
+			// listing that failed, not one out of scope (#1689 review).
+			if region := b.outOfScope(r, id); region != "" {
+				f.OutOfScope = fmt.Sprintf("its CloudFormation stack %s is in %s, which this footprint does not scan, so whether the stack "+
+					"still owns it is not known here: teardown leaves it (a footprint of %s judges it)", id, region, region)
+				continue
+			}
 			owner = byARN[id]
 			if owner == nil {
 				b.unlistedStack(r, f, id)
@@ -682,10 +691,7 @@ func (b *fpBuilder) linkStacks() {
 // not list (linkStacks).
 func (b *fpBuilder) unlistedStack(r *footprint.Resource, f *fs.Facts, id string) {
 	_, name := identify(id)
-	region := ""
-	if parts := strings.SplitN(id, ":", 5); len(parts) == 5 {
-		region = parts[3]
-	}
+	region := stackRegion(id)
 	status, exists := b.stackStatus[id]
 	switch {
 	case exists && failedStackStatus[status]:
@@ -694,25 +700,30 @@ func (b *fpBuilder) unlistedStack(r *footprint.Resource, f *fs.Facts, id string)
 		f.Stack = name
 	case b.stacksListed[region]:
 		f.Litter = fmt.Sprintf("its stack %s no longer exists", id)
-	case !b.scanned[region]:
-		b.gap(r.Region, fmt.Sprintf("%s: %s %s: made by the CloudFormation stack %s, in %s, which was not scanned, so whether the stack "+
-			"still owns it is unknown", orGlobal(r.Region), r.Type, r.Name, id, orUnknownRegion(region)))
 	}
-	// Otherwise its region's stack listing failed, a gap already.
+	// Otherwise its region's stack listing failed, a gap already (an
+	// unscanned region is outOfScope's).
 }
 
-func orGlobal(region string) string {
-	if region == "" {
-		return fs.RegionGlobal
+// stackRegion is the region a stack ARN names (arn:aws:cloudformation:
+// <region>:...), or "".
+func stackRegion(id string) string {
+	if parts := strings.SplitN(id, ":", 5); len(parts) == 5 {
+		return parts[3]
 	}
-	return region
+	return ""
 }
 
-func orUnknownRegion(region string) string {
-	if region == "" {
-		return "a region its ID does not name"
+// outOfScope is the unscanned region r, tagged with stack id, is from: a
+// bucket's own region, else the stack's. "" when both are scanned (or
+// unknown).
+func (b *fpBuilder) outOfScope(r *footprint.Resource, id string) string {
+	for _, region := range []string{b.bucketRegion[r.ARN], stackRegion(id)} {
+		if region != "" && region != fs.RegionGlobal && !b.scanned[region] {
+			return region
+		}
 	}
-	return region
+	return ""
 }
 
 // owns reports whether one of the stack's resources is r (find).

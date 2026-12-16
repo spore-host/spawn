@@ -343,3 +343,30 @@ func TestReportOnlyDeleter(t *testing.T) {
 		t.Errorf("Delete = %v", err)
 	}
 }
+
+// spawn#1689 review: HoldingDeleter fails the re-check of a held scope's
+// resource, and of the residue (planned under global) when global is held;
+// anything else is the inner Deleter's.
+func TestHoldingDeleterHoldsWhatAGapHolds(t *testing.T) {
+	inner := ReportOnlyDeleter{}
+	residue := Residue("123456789012", []string{"us-east-1"})
+	held := map[string]string{fs.RegionGlobal: "the footprint is incomplete"}
+	d := HoldingDeleter{Deleter: inner, Held: func() map[string]string { return held }, Residue: residue}
+	for _, r := range residue {
+		if _, err := d.Describe(context.Background(), r); err == nil || !strings.Contains(err.Error(), "held: the footprint is incomplete") {
+			t.Errorf("residue %s (region %s): %v, want held", r.ARN, r.Region, err)
+		}
+	}
+	regional := footprint.Resource{ARN: "arn:aws:ec2:us-east-1:123456789012:security-group/sg-1", Region: "us-east-1"}
+	if _, err := d.Describe(context.Background(), regional); err != nil && strings.Contains(err.Error(), "held:") {
+		t.Errorf("a resource of a scope no gap holds was held: %v", err)
+	}
+	held = map[string]string{"us-east-1": "a gap"}
+	if _, err := d.Describe(context.Background(), regional); err == nil || !strings.Contains(err.Error(), "held: a gap") {
+		t.Errorf("a resource of a held scope: %v, want held", err)
+	}
+	held = nil
+	if _, err := d.Describe(context.Background(), residue[0]); err != nil && strings.Contains(err.Error(), "held:") {
+		t.Errorf("nothing known held, the residue was held: %v", err)
+	}
+}

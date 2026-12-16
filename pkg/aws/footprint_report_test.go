@@ -579,17 +579,71 @@ func TestFootprintStackLinksOnlyWhatItCanStillOwn(t *testing.T) {
 		!strings.Contains(k.Reason, "its stack theirs-failed is ROLLBACK_FAILED") {
 		t.Errorf("a key pair a failed stack made: %s (%s)", k.Class, k.Reason)
 	}
-	// The unscanned stack's key pair: not called permanent; its plan held.
+	// #1689 review: made by a stack in a region not scanned, it cannot be
+	// judged here: out of every plan, and no gap, which would hold the
+	// scope's plan on every run for being out of scope, not for a failed
+	// listing.
 	key := by["arn:aws:ec2:us-east-1:"+fpAcct+":key-pair/key-0123456789abcdef0"]
-	if key.Class == footprint.ClassPermanent {
-		t.Errorf("a key pair made by a stack in an unscanned region is permanent: %s", key.Reason)
+	if key.Deletable || !strings.Contains(key.Reason, "is in us-west-2, which this footprint does not scan") {
+		t.Errorf("a key pair made by a stack in an unscanned region: deletable %v (%s)", key.Deletable, key.Reason)
 	}
-	held := false
-	for _, g := range gaps {
-		held = held || (g.Region == "us-east-1" && strings.Contains(g.Warning, westStack) && strings.Contains(g.Warning, "us-west-2, which was not scanned"))
+	if len(gaps) != 0 {
+		t.Errorf("gaps %+v: being out of scope is not a failed listing", gaps)
 	}
-	if !held {
-		t.Errorf("gaps %+v do not hold the key pair's plan", gaps)
+}
+
+// #1689 review: buckets are listed account-wide, so the footprint of one
+// region lists a bucket in another, which a stack there made. It is out of
+// every plan, with no gap, or every run's global plan (and `teardown --plan`)
+// would be held for a region it was never asked about.
+func TestFootprintOutOfScopeStackBucketIsKeptWithoutAGap(t *testing.T) {
+	const westBucket = "spawn-staging-" + fpAcct + "-us-west-2"
+	const westStack = "arn:aws:cloudformation:us-west-2:" + fpAcct + ":stack/spawn-west/7"
+	base := fpAccount(t)
+	c := NewClientFromConfig(sdkanswer.Config("us-east-1", func(service, op string, in any) (any, error) {
+		if service+"."+op == "S3.GetBucketTagging" && aws.ToString(in.(*s3.GetBucketTaggingInput).Bucket) == westBucket {
+			return &s3.GetBucketTaggingOutput{TagSet: []s3types.Tag{{Key: aws.String("spawn:managed"), Value: aws.String("true")},
+				{Key: aws.String(libtags.ManagedBy), Value: aws.String("spawn")}, {Key: aws.String(cfnStackIDTag), Value: aws.String(westStack)}}}, nil
+		}
+		return base(service, op, in)
+	}))
+	in := fpInput()
+	in.Global = append(in.Global, ControlPlaneResource{Service: "s3", Kind: "bucket", Name: westBucket, ARN: "arn:aws:s3:::" + westBucket, bucketRegion: "us-west-2"})
+	rep, gaps := c.FootprintReportWithGaps(context.Background(), in)
+	if len(gaps) != 0 {
+		t.Errorf("gaps %+v for a bucket out of scope", gaps)
+	}
+	for _, r := range rep.Resources {
+		if r.ARN == "arn:aws:s3:::"+westBucket && (r.Deletable || !strings.Contains(r.Reason, "us-west-2, which this footprint does not scan")) {
+			t.Errorf("the us-west-2 bucket: deletable %v (%s); want it kept out of every plan", r.Deletable, r.Reason)
+		}
+	}
+	// A bucket in an unscanned region is out of scope whatever region its
+	// stack's ID names (here a scanned one, where the stack is gone).
+	eastStackTag := "arn:aws:cloudformation:us-east-1:" + fpAcct + ":stack/spawn-gone/6"
+	c2 := NewClientFromConfig(sdkanswer.Config("us-east-1", func(service, op string, in any) (any, error) {
+		if service+"."+op == "S3.GetBucketTagging" && aws.ToString(in.(*s3.GetBucketTaggingInput).Bucket) == westBucket {
+			return &s3.GetBucketTaggingOutput{TagSet: []s3types.Tag{{Key: aws.String(libtags.ManagedBy), Value: aws.String("spawn")},
+				{Key: aws.String(cfnStackIDTag), Value: aws.String(eastStackTag)}}}, nil
+		}
+		return base(service, op, in)
+	}))
+	rep, gaps = c2.FootprintReportWithGaps(context.Background(), in)
+	for _, r := range rep.Resources {
+		if r.ARN == "arn:aws:s3:::"+westBucket && (r.Deletable || strings.Contains(r.Reason, "no longer exists")) {
+			t.Errorf("a us-west-2 bucket, a us-east-1 stack's tag: deletable %v (%s); want it out of scope", r.Deletable, r.Reason)
+		}
+	}
+	if len(gaps) != 0 {
+		t.Errorf("gaps %+v", gaps)
+	}
+	// In scope, the same bucket's stack is judged: gone, so litter.
+	in.Regions = []string{"us-east-1", "us-west-2"}
+	rep, _ = c.FootprintReportWithGaps(context.Background(), in)
+	for _, r := range rep.Resources {
+		if r.ARN == "arn:aws:s3:::"+westBucket && !strings.Contains(r.Reason, "no longer exists") {
+			t.Errorf("the us-west-2 bucket with us-west-2 scanned: %s (%s); want its stack judged", r.Class, r.Reason)
+		}
 	}
 }
 

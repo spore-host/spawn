@@ -250,9 +250,9 @@ func lastMile(ctx context.Context, mode lastmile.Mode, logf func(string, ...any)
 		logf("lastmile: skipped: %v", err)
 		return
 	}
-	o := lastMileOptions(cfg, account, regions, lc)
+	o, live := lastMileOptions(cfg, account, regions, lc)
 	o.FullVisibility, o.Activity = lastMileVisibility(ctx, cfg, account, logf)
-	o.Mode, o.StatePath, o.Logf, o.Now = mode, statePath, logf, lastMileNow
+	o.Mode, o.StatePath, o.Logf, o.Now = mode, statePath, holdingLogf(ctx, live, logf), lastMileNow
 	if deadline, ok := ctx.Deadline(); ok {
 		o.Budget = time.Until(deadline)
 		if o.Budget <= 0 {
@@ -260,7 +260,7 @@ func lastMile(ctx context.Context, mode lastmile.Mode, logf func(string, ...any)
 			return
 		}
 	}
-	res := lastMileRun(ctx, o)
+	res := holdResult(lastMileRun(ctx, o), live)
 	logf("%s", res.Summary())
 }
 
@@ -271,21 +271,23 @@ const lastMileControlRegion = lifecyclemark.ControlRegion
 
 // lastMileOptions are the lastmile.Options for spawn in account: everything
 // but FullVisibility, Activity, the mode, state path, logger, clock and
-// budget.
-func lastMileOptions(cfg sdkaws.Config, account string, regions []string, lc *lifecycle.Client) lastmile.Options {
-	live := &lastMileFootprint{load: func(ctx context.Context) (*fp.Report, error) {
-		return completeFootprint(lastMileFootprintOf(ctx, cfg, account, regions, lastMileNow())), nil
+// budget. And the run's footprint, whose holds (spawn#1689) the caller
+// applies to the run's log and result (holdingLogf, holdResult).
+func lastMileOptions(cfg sdkaws.Config, account string, regions []string, lc *lifecycle.Client) (lastmile.Options, *lastMileFootprint) {
+	live := &lastMileFootprint{load: func(ctx context.Context) (*fp.Report, []spawnaws.FootprintGap) {
+		return lastMileFootprintOf(ctx, cfg, account, regions, lastMileNow())
 	}}
+	residue := lastmilespawn.Residue(account, regions)
 	return lastmile.Options{
 		Tool:      tags.ToolSpawn,
 		Account:   account,
 		Regions:   regions,
 		Lifecycle: lc,
 		Footprint: live.get,
-		Deleter:   lastMileDeleter(cfg, account, lastMileNow),
+		Deleter:   lastmilespawn.HoldingDeleter{Deleter: lastMileDeleter(cfg, account, lastMileNow), Held: live.heldIfRead, Residue: residue},
 		Patterns:  lastmilespawn.Patterns(),
-		Residue:   lastmilespawn.Residue(account, regions),
-	}
+		Residue:   residue,
+	}, live
 }
 
 // lastMileVisibility decides FullVisibility and Activity: whether lastmile
@@ -321,61 +323,169 @@ func lastMileVisibility(ctx context.Context, cfg sdkaws.Config, account string, 
 	return true, lastMileActivity(cfg, account)
 }
 
-// completeFootprint is rep, less the resources of every scope a gap holds
-// (spawn#1689), so the last mile plans no scope blind: a listing that failed
-// where its rows can keep a resource leaves that scope's plan unable to see
-// what it would have kept. A gap holds its own region and the global scope,
-// as the reaper's account-idle sweep holds them (incompleteHold). The scopes
-// held, and why, are a warning on the report, which lastmile logs.
-func completeFootprint(rep *fp.Report, gaps []spawnaws.FootprintGap) *fp.Report {
+// The last mile holds a scope whose footprint has a gap (spawn#1689), as the
+// reaper's account-idle sweep does (incompleteHold) and `spawn teardown
+// --plan` refuses the plan: a listing that failed where its rows can keep a
+// resource leaves a plan blind to what it would have kept. A gap holds its
+// own region and the global scope. lastmile (libs) has no hold of its own, so
+// spawn applies it around Run:
+//
+//   - the footprint lastmile plans from has no resource of a held scope
+//     (completeFootprint), and a warning naming the held scopes and why;
+//   - a held scope's resume-teardown and idle-teardown would-dos are dropped
+//     from the result (holdResult) and logged as held (holdingLogf), and its
+//     "no lifecycle item and nothing in the footprint" note says it is held,
+//     not empty;
+//   - the residue is planned under the global scope, which every gap holds:
+//     its re-check fails as held (lastmilespawn.HoldingDeleter), so none of
+//     it is a would-do. The residue check reads no footprint of its own: it is held
+//     when this run's footprint, read for a scope's plan, has a gap.
+
+// completeFootprint is rep, less the resources of every scope a gap holds,
+// with a warning naming them; and the held scopes, each with why. Nil held
+// when there is no gap.
+func completeFootprint(rep *fp.Report, gaps []spawnaws.FootprintGap) (*fp.Report, map[string]string) {
 	if len(gaps) == 0 || rep == nil {
-		return rep
+		return rep, nil
 	}
-	held := map[string]bool{fs.RegionGlobal: true}
-	var why []string
+	why := map[string][]string{}
 	for _, g := range gaps {
-		held[g.Region] = true
-		why = append(why, g.Warning)
-	}
-	out := *rep
-	out.Resources = nil
-	for _, r := range rep.Resources {
-		if !held[r.Region] {
-			out.Resources = append(out.Resources, r)
+		why[g.Region] = append(why[g.Region], g.Warning)
+		if g.Region != fs.RegionGlobal {
+			why[fs.RegionGlobal] = append(why[fs.RegionGlobal], g.Warning)
 		}
 	}
-	scopes := make([]string, 0, len(held))
-	for sc := range held {
+	held := map[string]string{}
+	scopes := make([]string, 0, len(why))
+	for sc, ws := range why {
+		held[sc] = "the footprint is incomplete, so its plan is held: " + strings.Join(ws, "; ")
 		scopes = append(scopes, sc)
 	}
 	sort.Strings(scopes)
+	out := *rep
+	out.Resources = nil
+	for _, r := range rep.Resources {
+		if held[r.Region] == "" {
+			out.Resources = append(out.Resources, r)
+		}
+	}
+	var all []string
+	for _, g := range gaps {
+		all = append(all, g.Warning)
+	}
 	out.Warnings = append(append([]string(nil), rep.Warnings...), fmt.Sprintf("the footprint is incomplete, so no plan is made for %s: %s",
-		strings.Join(scopes, ", "), strings.Join(why, "; ")))
-	return &out
+		strings.Join(scopes, ", "), strings.Join(all, "; ")))
+	return &out, held
 }
 
 // lastMileFootprint is spawn's footprint of every region, read at most once
-// per run.
+// per run, and the scopes its gaps hold.
 //
 // A mutex, not a sync.Once: the IAM inventory's call graph (internal/
 // iamcoverage) merges every function passed to sync.Once.Do, so a Once here
 // would charge the footprint's reads to every command that uses one.
 type lastMileFootprint struct {
-	load func(ctx context.Context) (*fp.Report, error)
+	load func(ctx context.Context) (*fp.Report, []spawnaws.FootprintGap)
 	mu   sync.Mutex
 	done bool
 	rep  *fp.Report
-	err  error
+	held map[string]string
+}
+
+func (l *lastMileFootprint) loadOnce(ctx context.Context) {
+	if !l.done {
+		l.done = true
+		l.rep, l.held = completeFootprint(l.load(ctx))
+	}
 }
 
 func (l *lastMileFootprint) get(ctx context.Context) (*fp.Report, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if !l.done {
-		l.done = true
-		l.rep, l.err = l.load(ctx)
+	l.loadOnce(ctx)
+	return l.rep, nil
+}
+
+// heldScopes are the scopes held, reading the footprint if it is not read.
+func (l *lastMileFootprint) heldScopes(ctx context.Context) map[string]string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.loadOnce(ctx)
+	return l.held
+}
+
+// heldIfRead are the scopes held, or nil when the footprint has not been
+// read: then nothing is known to be held.
+func (l *lastMileFootprint) heldIfRead() map[string]string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.held
+}
+
+// scopeOfKey is the scope of a lifecycle item key (lifecycle.ItemKey:
+// tool#<tool>#<scope>).
+func scopeOfKey(key string) string { return key[strings.LastIndexByte(key, '#')+1:] }
+
+// teardownKind reports whether a would-do is a scope's teardown.
+func teardownKind(k lastmile.Kind) bool {
+	return k == lastmile.KindResumeTeardown || k == lastmile.KindIdleTeardown
+}
+
+// holdingLogf is logf for lastmile.Run, with each held scope's teardown
+// would-do and empty-scope note logged as held instead. A teardown would-do
+// is about to be planned from the footprint, so reading it here to learn the
+// holds costs no extra read.
+func holdingLogf(ctx context.Context, live *lastMileFootprint, logf func(string, ...any)) func(string, ...any) {
+	return func(format string, args ...any) {
+		if len(args) == 1 {
+			switch a := args[0].(type) {
+			case lastmile.Action:
+				if teardownKind(a.Kind) {
+					if why := live.heldScopes(ctx)[a.Scope]; why != "" {
+						logf("lastmile: %s: held, no teardown would be made: %s", a.Target, why)
+						return
+					}
+				}
+			case string:
+				if key, ok := strings.CutSuffix(a, emptyScopeNote); ok {
+					if why := live.heldIfRead()[scopeOfKey(key)]; why != "" {
+						logf("lastmile: %s: held: %s", key, why)
+						return
+					}
+				}
+			}
+		}
+		logf(format, args...)
 	}
-	return l.rep, l.err
+}
+
+// emptyScopeNote is how lastmile ends its note for a scope with no
+// lifecycle item and no footprint resources.
+const emptyScopeNote = ": no lifecycle item and nothing in the footprint"
+
+// holdResult is res without the would-dos of a held scope's teardown and the
+// held residue (HoldingDeleter fails its re-check, so it has none), and with
+// a held scope's empty-scope note saying it is held.
+func holdResult(res lastmile.Result, live *lastMileFootprint) lastmile.Result {
+	held := live.heldIfRead()
+	if len(held) == 0 {
+		return res
+	}
+	var would []lastmile.Action
+	for _, a := range res.WouldDo {
+		if teardownKind(a.Kind) && held[a.Scope] != "" {
+			res.Notes = append(res.Notes, fmt.Sprintf("%s: held, no teardown would be made: %s", a.Target, held[a.Scope]))
+			continue
+		}
+		would = append(would, a)
+	}
+	res.WouldDo = would
+	for i, n := range res.Notes {
+		if key, ok := strings.CutSuffix(n, emptyScopeNote); ok && held[scopeOfKey(key)] != "" {
+			res.Notes[i] = key + ": held: " + held[scopeOfKey(key)]
+		}
+	}
+	return res
 }
 
 // lastMileRetryAfter is how long after a run the budget cut off the next one

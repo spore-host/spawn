@@ -112,7 +112,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     -o json` again to get one it accepts.
   - **The CLI's last mile doesn't plan a scope that a gap holds**: the
     gap's own region, and the global scope. The reaper's sweep holds the
-    same scopes.
+    same scopes. It reports no teardown for a held scope, and doesn't plan
+    the reaper's residue while the global scope is held. A held scope's
+    note says it's held and why, instead of "nothing in the footprint".
   - **What a stack made is kept with the stack.** The footprint now reads
     each spore.host stack's resources (`cloudformation:ListStackResources`)
     and the `aws:cloudformation:stack-id` tag. Each resource a stack made
@@ -131,8 +133,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       - what a deleted stack left behind, when its stack-id tag names a
         stack that's no longer listed in a region that was scanned ("its
         stack … no longer exists").
-    - A stack-id tag that names a stack in a region that wasn't scanned is
-      a gap, so the plan is held.
+    - A resource whose stack (or, for a bucket, whose own region) is in a
+      region the footprint didn't scan can't be judged from it, so no plan
+      from it deletes the resource. The plan isn't held for that, since
+      being out of scope isn't a failed listing.
     - A stack-made bucket that holds user data stays `user-data`.
     - The reaper's member role needs the new read:
       `ttl-reaper-cross-account-role.yaml`, the SAM template's scan-self
