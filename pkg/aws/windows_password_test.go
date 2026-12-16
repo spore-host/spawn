@@ -20,7 +20,7 @@ import (
 // with the keypair's PUBLIC key (RSA PKCS#1 v1.5), then confirm we decrypt it
 // with the private key.
 func TestDecryptWindowsPassword_RoundTrip(t *testing.T) {
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	priv, err := rsa.GenerateKey(rand.Reader, testKeyPairBits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func TestDecryptWindowsPassword_RoundTrip(t *testing.T) {
 // TestDecryptWindowsPassword_FromPKCS1File exercises the full file path with a
 // PKCS#1 PEM (what our generator and ssh-keygen -t rsa emit).
 func TestDecryptWindowsPassword_FromPKCS1File(t *testing.T) {
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	priv, err := rsa.GenerateKey(rand.Reader, testKeyPairBits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestParseRSAPrivateKey_RejectsED25519(t *testing.T) {
 
 // TestParseRSAPrivateKey_AcceptsPKCS8RSA accepts an RSA key in PKCS#8 form too.
 func TestParseRSAPrivateKey_AcceptsPKCS8RSA(t *testing.T) {
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	priv, err := rsa.GenerateKey(rand.Reader, testKeyPairBits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,9 +225,18 @@ func TestWindowsSetAdminPasswordScript(t *testing.T) {
 	}
 }
 
+// testKeyPairBits is the size of the RSA key the decryption tests stand in for
+// a launch key pair with. Decryption does not depend on it (spawn's own Windows
+// key pair is 4096 bits, pkg/sshkey); 3072 is the smallest Semgrep's
+// use-of-weak-rsa-key accepts (#1713), and the key is made per run, so no
+// private key is committed.
+const testKeyPairBits = 3072
+
 func testSealKey(t *testing.T) *rsa.PrivateKey {
 	t.Helper()
-	priv, err := rsa.GenerateKey(rand.Reader, 2048) // the size does not matter to the format; keeps the test fast
+	// The size spawn seals under, so the script and the PowerShell run see the
+	// key production sends. Semgrep's use-of-weak-rsa-key wants >= 3072 bits.
+	priv, err := rsa.GenerateKey(rand.Reader, windowsPasswordSealBits)
 	if err != nil {
 		t.Fatal(err)
 	}

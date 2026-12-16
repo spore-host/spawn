@@ -16,13 +16,14 @@ import (
 // 16 colon-separated lowercase hex pairs (e.g. "ab:cd:ef:...")
 var md5FingerprintRe = regexp.MustCompile(`^([0-9a-f]{2}:){15}[0-9a-f]{2}$`)
 
-// writeTempPublicKey generates a fresh 2048-bit RSA key, writes the SSH
+// writeTempPublicKey generates a fresh 3072-bit RSA key (Semgrep's
+// use-of-weak-rsa-key floor, #1713), writes the SSH
 // authorized_keys-format public key to a temp directory, and returns a
 // Platform pointing at it.
 func writeTempPublicKey(t *testing.T) *Platform {
 	t.Helper()
 
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	priv, err := rsa.GenerateKey(rand.Reader, 3072)
 	if err != nil {
 		t.Fatalf("rsa.GenerateKey: %v", err)
 	}
