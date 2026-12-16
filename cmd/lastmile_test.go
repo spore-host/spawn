@@ -761,9 +761,15 @@ func TestLastMileBudget(t *testing.T) {
 }
 
 // TestLastMileHookRecovers: the hook returns nil even when it is handed
-// nothing to work with.
+// nothing to work with. It must not get there by dereferencing nil and
+// recovering. On windows/amd64 with Go 1.27.5 that fault kills the test
+// binary (golang/go#81238, #1713). So lastMileSkipped(nil) is called here
+// outside any recover: if it dereferences nil, this test panics.
 func TestLastMileHookRecovers(t *testing.T) {
 	w := newLMWorld(t)
+	if !lastMileSkipped(nil) {
+		t.Error("lastMileSkipped(nil) = false: the last mile would run after no command")
+	}
 	if err := lastMileHook(nil, nil); err != nil {
 		t.Errorf("lastMileHook(nil) = %v, want nil", err)
 	}

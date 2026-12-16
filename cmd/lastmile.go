@@ -152,7 +152,17 @@ func lastMileTop(cmd *cobra.Command) *cobra.Command {
 // command in lastMileSkip, a subcommand of one, or a hidden top-level
 // command (internal plumbing). The experimental chat group (notify) is
 // hidden only until opted in, and un-hidden by Execute when it is.
+//
+// No command is skipped. That is checked here, not left to runLastMile's
+// recover. A nil dereference is a hardware fault, and on windows/amd64 hosts
+// with a large CPU extended state (AVX-512, AMX), Windows writes the exception
+// frame below a small goroutine stack. Go 1.27.5 turns that into a fatal
+// "exception dispatched below goroutine stack bottom" instead of a panic
+// (golang/go#81238, #1713).
 func lastMileSkipped(cmd *cobra.Command) bool {
+	if cmd == nil {
+		return true
+	}
 	top := lastMileTop(cmd)
 	if _, skip := lastMileSkip[top.Name()]; skip {
 		return true
