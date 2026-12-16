@@ -28,6 +28,7 @@ import (
 	"github.com/spore-host/spawn/pkg/egressproxy/deploy"
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
 	"github.com/spore-host/spawn/pkg/instancerole"
+	"github.com/spore-host/spawn/pkg/leasejudge"
 	"github.com/spore-host/spawn/pkg/lifecyclemark"
 	"github.com/spore-host/spawn/pkg/pipeline"
 	spawnsweep "github.com/spore-host/spawn/pkg/sweep"
@@ -322,17 +323,28 @@ func TestAccountIdleReportsAfterTheGraceAndDeletesNothing(t *testing.T) {
 	w := newIdleWorld(t)
 	w.markActive("us-east-1", lifecycle.ScopeGlobal)
 
+	// Within the hour of a creator's MarkActive the scope is in use by the
+	// lease, whatever the signals say (spawn#1705); the signals' verdict is
+	// recorded all the same, for older readers.
 	sum := w.run()
-	if sum.AccountIdleWaiting != 2 || sum.AccountIdleClaimed != 0 {
-		t.Fatalf("first run: %+v, want both scopes idle and waiting", sum)
+	if sum.AccountIdleActive != 2 || sum.AccountIdleClaimed != 0 {
+		t.Fatalf("first run: %+v, want both scopes in use by the creator's mark", sum)
+	}
+	if !strings.Contains(w.logs.String(), "region=us-east-1: active: in use by the lease: a creator marked it active at 2026-11-16T12:00:00Z") {
+		t.Errorf("the in-use line does not say why:\n%s", w.logs.String())
 	}
 	if it := w.item("us-east-1"); it.State != lifecycle.StateIdle || it.IdleSince.IsZero() {
 		t.Fatalf("after an idle observation the item is %+v, want IDLE with idleSince", it)
 	}
 
-	w.clock.add(23 * time.Hour)
+	w.clock.add(2 * time.Hour)
+	if sum := w.run(); sum.AccountIdleWaiting != 2 || !strings.Contains(w.logs.String(), "region=us-east-1: idle for 1h0m0s of the 24h0m0s grace") {
+		t.Fatalf("2h in: %+v, want both scopes waiting, idle from the hour after the mark\n%s", sum, w.logs.String())
+	}
+
+	w.clock.add(22 * time.Hour)
 	if sum := w.run(); sum.AccountIdleClaimed != 0 {
-		t.Fatalf("23h in: claimed %d, want none within the 24h grace", sum.AccountIdleClaimed)
+		t.Fatalf("24h in: claimed %d, want none within the 24h grace that began an hour after the mark", sum.AccountIdleClaimed)
 	}
 
 	w.clock.add(2 * time.Hour)
@@ -458,6 +470,7 @@ func sweepItem(status string) []map[string]ddbtypes.AttributeValue {
 func TestAccountIdleInfraSignalsArePerAccount(t *testing.T) {
 	w := newIdleWorld(t)
 	w.markActive("us-east-1", lifecycle.ScopeGlobal)
+	w.clock.add(leasejudge.MarkBound) // past the mark's own hour in use
 	other := "444455556666"
 	w.infra.items[sweepsTable] = append(sweepItem("COMPLETED"),
 		map[string]ddbtypes.AttributeValue{"sweep_id": s("theirs"), "aws_account_id": s(other), "status": s("RUNNING")})

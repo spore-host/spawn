@@ -140,6 +140,9 @@ type scopeJudgment struct {
 	reasons []string
 	state   int
 	idleFor time.Duration
+	// item is the lease item as observed and judged: a claim is made only
+	// while the item is still exactly this (lifecycle.ExpectOf).
+	item lifecycle.Item
 }
 
 // holdForSelfRemoval reports which due scopes wait for the others, so that

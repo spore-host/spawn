@@ -8,9 +8,24 @@
 // an FSx filesystem) calls Mark first, in the account it creates in, with the
 // region it creates in, or ScopeGlobal for IAM. Mark is lifecycle.MarkActive:
 // it records spawn ACTIVE in that scope's item of the spore-host-lifecycle
-// table, so a teardown that holds the lease loses it, and none can claim one
-// until the 24 h grace has passed again. internal/iamcoverage holds every
-// creating path to it (TestEveryCreatorMarksTheLease).
+// table, after any teardown that holds the lease has finished or given it up
+// (it waits for one, up to lifecycle's 10 minutes), and takes over a lease
+// whose holder has gone. internal/iamcoverage holds every creating path to
+// it (TestEveryCreatorMarksTheLease).
+//
+// # A pulse, not a mark that ends (spawn#1705)
+//
+// MarkActive is activity with no end of its own (libs v0.57.0 stamps it as
+// pulseAt). Readers judge it by the timed rules (lifecycle InUse and
+// IdleSince, pkg/leasejudge): the scope is in use for their mark bound (an
+// hour) after the pulse and idle from then, so no teardown claims it until a
+// grace (24 h by default) after that. It also removes idleSince, which older
+// readers (libs v0.55.0) start the grace from. lifecycle's Mark and MarkDone
+// end a creator's activity precisely; spawn does not use them: its creates are
+// fire-and-forget calls in a short-lived process, which the resources they
+// make (instances, queues, filesystems) outlive as activity the reaper sees,
+// and a mark never ended (a process killed, a Ctrl-C) ages out after the same
+// hour a pulse does. spawn-ts marks with MarkActive too.
 //
 // # A launch never fails because of the lease
 //
@@ -19,9 +34,13 @@
 // is throttling, a teardown lease is held past lifecycle's 10 minute wait), it
 // writes a line to spawn's diagnostic log (~/.spawn/spawn.log, and stderr with
 // --verbose: the standard log package, which cmd routes there) and the launch
-// goes on. A user whose IAM lacks the lease actions is the normal case today,
-// and every CLI invocation is a new process, so even a once-per-process
-// warning would be a warning on every launch. `spawn doctor` reports it
+// goes on. One line per kind of failure and table region, each worded for
+// what it means (failureLine): a refusal, a teardown holding the lease (named,
+// with its heartbeat), the table being deleted, a wait that ran out, or
+// anything else; a later failure of another kind is never silent. A user
+// whose IAM lacks the lease actions is the normal case today, and every CLI
+// invocation is a new process, so even a once-per-process warning would be a
+// warning on every launch. `spawn doctor` reports it
 // instead ("idle teardown", Probe). An identity refused one region's table is
 // not asked about that table again in the same process, so a pool of a
 // hundred workers waits for the lease at most once; a refusal of one table (an
@@ -209,7 +228,8 @@ type marker struct {
 	// that names no table).
 	refused    map[string]bool
 	refusedAll bool
-	logged     bool
+	// logged: the failures logged, by kind and table region (failKey).
+	logged map[string]bool
 	// loggedGlobal: the skip of an unreachable global scope was logged.
 	loggedGlobal bool
 	waiting      map[string]time.Duration
@@ -234,6 +254,7 @@ func newMarker() *marker {
 		debugf:    log.Printf,
 		now:       time.Now,
 		refused:   map[string]bool{},
+		logged:    map[string]bool{},
 		waiting:   map[string]time.Duration{},
 		marked:    map[string]time.Time{},
 		accountOf: defaultAccountOf,
@@ -300,13 +321,13 @@ func Override(f Factory, out io.Writer, debugf func(format string, args ...any))
 	if debugf != nil {
 		std.debugf = debugf
 	}
-	std.refused, std.refusedAll, std.logged, std.loggedGlobal = map[string]bool{}, false, false, false
+	std.refused, std.refusedAll, std.logged, std.loggedGlobal = map[string]bool{}, false, map[string]bool{}, false
 	std.waiting, std.marked, std.accounts = map[string]time.Duration{}, map[string]time.Time{}, map[string]caller{}
 	return func() {
 		std.mu.Lock()
 		defer std.mu.Unlock()
 		std.factory, std.out, std.debugf, std.now, std.sleep = saved.factory, saved.out, saved.debugf, saved.now, saved.sleep
-		std.refused, std.refusedAll, std.logged, std.loggedGlobal = map[string]bool{}, false, false, false
+		std.refused, std.refusedAll, std.logged, std.loggedGlobal = map[string]bool{}, false, map[string]bool{}, false
 		std.waiting, std.marked, std.accounts = map[string]time.Duration{}, map[string]time.Time{}, map[string]caller{}
 	}
 }
@@ -372,7 +393,7 @@ func (m *marker) mark(ctx context.Context, cfg aws.Config, scopes ...string) {
 			continue // refused earlier in this mark (a region's scope and global share us-east-1)
 		}
 		if err := c.MarkActive(ctx, Tool, s); err != nil {
-			m.fail(tableRegion(s), fmt.Errorf("scope %s: %w", s, err))
+			m.fail(s, err)
 			continue
 		}
 		if who != "" {
@@ -466,32 +487,114 @@ func (m *marker) isRefused(region string) bool {
 	return m.refusedAll || m.refused[region]
 }
 
-// fail records a failed mark of region's table ("" when the failure names no
-// table): one diagnostic log line per process, nothing the user sees, and no
-// more marks of that table after a refusal. Other tables are still marked.
-func (m *marker) fail(region string, err error) {
+// fail records a failed mark of scope ("" when the failure names no scope
+// or table): nothing the user sees, one diagnostic log line per kind of
+// failure and table region per process (failureLine), and no more marks of
+// that table after a refusal. Other tables are still marked, and the create
+// goes on whatever the kind.
+func (m *marker) fail(scope string, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if errors.Is(err, errInTest) {
 		m.refusedAll = true
 		return
 	}
-	if isRefusal(err) {
+	region := ""
+	if scope != "" {
+		region = tableRegion(scope)
+	}
+	kind := failureKind(err)
+	if kind == failRefusal {
 		if region == "" {
 			m.refusedAll = true
 		} else {
 			m.refused[region] = true
 		}
 	}
-	if m.logged {
+	key := kind + " " + region
+	if m.logged[key] {
 		return
 	}
-	m.logged = true
-	m.debugf("lifecyclemark: could not mark spawn active in the shared-account lifecycle lease (DynamoDB table %s): %v. "+
-		"The create goes on; the idle teardown treats this account's lease as unavailable and never tears it down for idleness. "+
-		"It needs %s on %s, which the policy %s grants: `spawn setup-account` creates it, and an administrator attaches it "+
-		"to this identity's group or role. `spawn doctor` checks it.",
-		lifecycle.TableName, err, strings.Join(RequiredActions, ", "), TableARNPattern, UserPolicy)
+	m.logged[key] = true
+	m.debugf("%s", failureLine(kind, scope, err))
+}
+
+// The kinds of failed mark, each logged once per table region.
+const (
+	failRefusal  = "refusal"  // this identity may not use the table (isRefusal)
+	failTeardown = "teardown" // a teardown held the lease all through the wait
+	failClosing  = "closing"  // the table was being deleted all through the wait
+	failWait     = "wait"     // the wait ran out on anything else (a table transition, contention)
+	failOther    = "other"    // throttling, a timeout, a 5xx, ...
+)
+
+// failureKind classifies a failed MarkActive.
+func failureKind(err error) string {
+	var we *lifecycle.WaitError
+	switch {
+	case isRefusal(err):
+		return failRefusal
+	case errors.As(err, &we) && we.Blocker == "lease":
+		return failTeardown
+	case errors.As(err, &we) && we.Blocker == "sentinel":
+		return failClosing
+	case errors.As(err, &we):
+		return failWait
+	}
+	return failOther
+}
+
+// where is scope as a reader knows it.
+func where(scope string) string {
+	switch scope {
+	case "":
+		return "this account"
+	case ScopeGlobal:
+		return "the global scope (" + ControlRegion + ")"
+	}
+	return scope
+}
+
+// atRisk is what of a launch a teardown in scope may delete.
+func atRisk(scope string) string {
+	if scope == ScopeGlobal {
+		return "the IAM roles and instance profiles this command creates or uses"
+	}
+	return "spawn's resources in " + scope + " that this command creates or uses, such as its security groups or key pair"
+}
+
+// failureLine is the one diagnostic line for a failed mark of scope, by kind.
+// Every kind says that the create goes on, and whether it is fenced.
+func failureLine(kind, scope string, err error) string {
+	table := "DynamoDB table " + lifecycle.TableName
+	if scope != "" {
+		table += " in " + tableRegion(scope)
+	}
+	var we *lifecycle.WaitError
+	errors.As(err, &we)
+	switch kind {
+	case failRefusal:
+		return fmt.Sprintf("lifecyclemark: could not mark spawn active in %s in the shared-account lifecycle lease (%s): %v. "+
+			"This identity may not use the lease, so its creates are not recorded there: the create goes on, not fenced from a teardown, "+
+			"and unless another identity marks the scope the idle teardown treats this account's lease as unavailable and never tears it down for idleness. "+
+			"It needs %s on %s, which the policy %s grants: `spawn setup-account` creates it, and an administrator attaches it "+
+			"to this identity's group or role. `spawn doctor` checks it.",
+			where(scope), table, err, strings.Join(RequiredActions, ", "), TableARNPattern, UserPolicy)
+	case failTeardown:
+		return fmt.Sprintf("lifecyclemark: a teardown is running in %s right now: it holds spawn's lifecycle lease (%s, heartbeat %s), "+
+			"and this mark gave up after waiting %s. The create goes on without the lease, so nothing fences it from that teardown: "+
+			"until the teardown's activity re-check sees this launch, it may delete %s. (%s)",
+			where(scope), we.Owner, we.Heartbeat.UTC().Format(time.RFC3339), we.Waited.Round(time.Second), atRisk(scope), table)
+	case failClosing:
+		return fmt.Sprintf("lifecyclemark: a teardown is deleting the lifecycle table for %s right now, and this mark gave up after waiting %s. "+
+			"The create goes on unmarked and not fenced from that teardown, which may delete %s. (%s)",
+			where(scope), we.Waited.Round(time.Second), atRisk(scope), table)
+	case failWait:
+		return fmt.Sprintf("lifecyclemark: gave up marking spawn active in %s: %v. The create goes on unmarked and not fenced from a teardown; "+
+			"the next create tries again. (%s)", where(scope), err, table)
+	}
+	return fmt.Sprintf("lifecyclemark: could not mark spawn active in %s: %v. The create goes on unmarked and not fenced from a teardown; "+
+		"the next create tries again. (%s)", where(scope), err, table)
 }
 
 // isRefusal reports whether err means this identity may not use the table at

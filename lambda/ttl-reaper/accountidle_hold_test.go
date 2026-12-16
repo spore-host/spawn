@@ -18,6 +18,7 @@ import (
 	"github.com/spore-host/spawn/internal/sdkanswer"
 	spawnaws "github.com/spore-host/spawn/pkg/aws"
 	"github.com/spore-host/spawn/pkg/instancerole"
+	"github.com/spore-host/spawn/pkg/leasejudge"
 )
 
 // spawn#1684: plans held, never run. The first account-idle report of the dev
@@ -37,12 +38,14 @@ func twoRegions(t *testing.T, mode string) *idleWorld {
 	return w
 }
 
-// due marks scopes, observes every scope idle, and runs again past the grace.
+// due marks scopes, observes every scope idle, and runs again 25 h past the
+// grace's start: a mark keeps the scope in use for leasejudge.MarkBound, and
+// its idleness runs from then (spawn#1705).
 func (w *idleWorld) due(scopes ...string) Summary {
 	w.t.Helper()
 	w.markActive(scopes...)
 	w.run()
-	w.clock.add(25 * time.Hour)
+	w.clock.add(leasejudge.MarkBound + 25*time.Hour)
 	return w.run()
 }
 

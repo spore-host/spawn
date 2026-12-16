@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The TTL reaper's account-idle sweep now judges the shared-account lease
+  by the same timed rules as lagotto and spawn-ts** (#1705). spawn is on
+  libs v0.57.0. The sweep still reports only, and it's what has to be right
+  before reaping is switched on (#1657). In the reaper's report logs:
+  - A scope a spawn launch marked in the last hour is now
+    `active: in use by the lease: a creator marked it active at <time>`, and
+    counts in `account_idle_active`, even if nothing is running there yet.
+    A scope calque holds (`held by [calque]`), or one with a creator's
+    unfinished mark, shows the same way.
+  - Idleness after a launch's mark counts from an hour after the mark. So
+    `idle for` reads an hour less than before, and with the default 24 h
+    grace a scope comes due 25 h after the last launch, not 24 h.
+  - A scope marked by spawn v0.172.0 or older, which records no time, is
+    idle only from the reaper's first run after that mark, as before.
+  - The reaper now removes a closing sentinel that a dead teardown left in a
+    region's lifecycle table, and judges the region. Before, that region was
+    `lease unavailable` on every run, and it held the global plan.
+  - A scope is claimed only if its lease item hasn't changed since the
+    reaper judged it. A launch that marks in between wins, and nothing is
+    reported for that scope.
+  - Report mode still writes only the lease: its observation of each scope
+    and, for a scope that's due, the claim, its heartbeats and the release.
+    The one new write is removing a dead teardown's sentinel. Nothing is
+    deleted.
+  - The #1684 holds are unchanged.
+
+  `spawn reaper teardown --if-idle-for` judges the reaper's record the same
+  way. No IAM changes: the reaper's member role, its SAM role, the
+  `spore-host/spawn-user-lifecycle` policy and the spored baseline already
+  grant every call. To deploy, update the reaper's Lambda code: the operated
+  reaper's SAM stack, and `spawn reaper deploy` for a self-hosted one.
+  spawn's launches still mark with `MarkActive`, as spawn-ts does.
+
+### Fixed
+
+- **A launch that a teardown held up now says so in spawn's log** (#1705).
+  When a teardown held spawn's lease for the whole 10-minute wait,
+  `~/.spawn/spawn.log` said only that the mark failed, the same line as a
+  missing permission. Now it names the teardown and its heartbeat, and says
+  the launch went ahead without the lease and what that teardown may still
+  delete. The table being deleted, a wait that ran out and a refusal each
+  have their own line, logged once per kind and region, so a second kind
+  of failure is no longer hidden behind the first.
+
 ## [0.172.0] - 2026-12-15
 
 ### Added
