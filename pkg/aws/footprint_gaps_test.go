@@ -69,6 +69,9 @@ func TestFootprintGapsAreTheReadsThatCanKeepAResource(t *testing.T) {
 		// Gaps.
 		{"stacks", call("CloudFormation", "DescribeStacks"), []string{"us-east-1"},
 			"us-east-1: cloudformation stacks: "},
+		// spawn#1689: what a stack made is kept with it.
+		{"stack resources", call("CloudFormation", "ListStackResources"), []string{"us-east-1"},
+			"us-east-1: cloudformation stack spawn-bot: its resources: "},
 		{"the managed-by tag scan", call("Resource Groups Tagging API", "GetResources"), []string{"us-east-1"},
 			"us-east-1: spore-host:managed-by tag scan"},
 		{"network interfaces", call("EC2", "DescribeNetworkInterfaces"), []string{"us-east-1"},

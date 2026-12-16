@@ -287,8 +287,9 @@ Parameters:
       'reap' does not claim or plan it. The infra account is always refused.
       The member accounts' role stack (ttl-reaper-cross-account-role.yaml)
       must be redeployed for the lease and footprint grants (cloudformation
-      ListStacks since spawn#1684); until then each scope is logged as lease
-      unavailable, or its plan held as incomplete.
+      ListStacks since spawn#1684, ListStackResources since spawn#1689);
+      until then each scope is logged as lease unavailable, or its plan held
+      as incomplete.
 
   AccountIdleGrace:
     Type: String
@@ -830,6 +831,7 @@ Resources:
                 - Effect: Allow
                   Action:
                     - cloudformation:DescribeStacks
+                    - cloudformation:ListStackResources
                     - cloudformation:ListStacks
                     - dynamodb:ListTables
                     - dynamodb:ListTagsOfResource

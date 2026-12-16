@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -34,6 +35,7 @@ import (
 	"github.com/spore-host/libs/lifecycle/lifecycletest"
 	"github.com/spore-host/libs/tags"
 
+	spawnaws "github.com/spore-host/spawn/pkg/aws"
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
 	"github.com/spore-host/spawn/pkg/lastmilespawn"
 	"github.com/spore-host/spawn/pkg/lifecyclemark"
@@ -68,8 +70,8 @@ type lmWorld struct {
 	iamErr  error
 	groups  map[string]*lmGroup // region -> the reaper's teardown schedule group
 	report  *fp.Report
-	fpErr   error
-	planned []string // ARNs the plan deleter re-checked
+	fpGaps  []spawnaws.FootprintGap // the footprint's gaps (spawn#1689)
+	planned []string                // ARNs the plan deleter re-checked
 
 	runs, regionCalls, fpCalls int
 	opts                       lastmile.Options
@@ -132,11 +134,11 @@ func newLMWorld(t *testing.T) *lmWorld {
 			return w.fake(region), nil
 		}
 	}
-	lastMileFootprintOf = func(context.Context, sdkaws.Config, string, []string, time.Time) (*fp.Report, error) {
+	lastMileFootprintOf = func(context.Context, sdkaws.Config, string, []string, time.Time) (*fp.Report, []spawnaws.FootprintGap) {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		w.fpCalls++
-		return w.report, w.fpErr
+		return w.report, w.fpGaps
 	}
 	lastMileDeleter = func(sdkaws.Config, string, func() time.Time) fp.Deleter {
 		return lastmilespawn.ReportOnlyDeleter{
@@ -648,7 +650,9 @@ func TestLastMileNeverTouchesStdoutOrExitStatus(t *testing.T) {
 		},
 		"footprint panics": func(w *lmWorld) {
 			w.staleLease(lmWest)
-			lastMileFootprintOf = func(context.Context, sdkaws.Config, string, []string, time.Time) (*fp.Report, error) { panic("boom") }
+			lastMileFootprintOf = func(context.Context, sdkaws.Config, string, []string, time.Time) (*fp.Report, []spawnaws.FootprintGap) {
+				panic("boom")
+			}
 		},
 		"Run returns warnings and would-dos": func(*lmWorld) {
 			lastMileRun = func(_ context.Context, o lastmile.Options) lastmile.Result {
@@ -1273,25 +1277,136 @@ func TestLastMileNoRegionUsesControlRegion(t *testing.T) {
 	}
 }
 
-// TestLastMileFootprintFails: when the footprint a stale lease's plan needs
-// cannot be read, nothing in it is reported removable, and the failure is a
-// warning.
+// TestLastMileFootprintFails: a footprint a stale lease's plan needs that is
+// incomplete (spawn#1689: a listing failed where its rows can keep a
+// resource) plans no scope its gap holds, its own region's and the global
+// one, as the reaper's sweep holds them: nothing there is reported
+// removable, though it lists a deletable group, its teardown would-do is
+// logged as held instead (#1689 review), and the gap is a warning. A scope
+// no gap holds is planned as before.
 func TestLastMileFootprintFails(t *testing.T) {
 	w := newLMWorld(t)
 	w.staleLease(lmWest)
-	w.fpErr = errors.New("cannot list the account's buckets")
-	runLastMile(lmListCmd(t))
-	for _, a := range w.result.WouldDo {
-		if a.Kind == lastmile.KindDelete {
-			t.Errorf("would delete %s without a footprint", a.Target)
+	w.staleLease(lmEast)
+	sg := func(region string) fp.Resource {
+		return fp.Resource{ARN: "arn:aws:ec2:" + region + ":" + lmAccount + ":security-group/sg-0123456789abcdef0", Type: fs.TypeSecurityGroup,
+			Region: region, Name: "spawn-sg-x", Ownership: fp.OwnershipTagged, Class: fp.ClassLitter, Tags: lmManaged()}
+	}
+	west, east := sg(lmWest), sg(lmEast)
+	w.report.Resources = []fp.Resource{west, east}
+	w.fpGaps = []spawnaws.FootprintGap{{Region: lmWest, Warning: "us-west-2: cloudformation stacks: AccessDenied"}}
+	lmProbe(t, "lm-probe", "", nil)
+	_, stderr, err := lmExec(t, "lm-probe", "-v")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(w.planned, west.ARN) || !slices.Contains(w.planned, east.ARN) {
+		t.Errorf("re-checked %v; want only the scope no gap holds planned", w.planned)
+	}
+	for _, want := range []string{
+		"lastmile: would resume teardown of tool#spawn#us-east-1",
+		"lastmile: would delete " + fs.TypeSecurityGroup + " " + east.ARN,
+		"lastmile: tool#spawn#us-west-2: held, no teardown would be made: the footprint is incomplete, so its plan is held: us-west-2: cloudformation stacks: AccessDenied",
+		"the footprint is incomplete, so no plan is made for global, us-west-2: us-west-2: cloudformation stacks: AccessDenied",
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("the log lacks %q:\n%s", want, stderr)
 		}
 	}
-	var failed bool
-	for _, wn := range w.result.Warnings {
-		failed = failed || strings.Contains(wn, "cannot list the account's buckets")
+	for _, never := range []string{"would resume teardown of tool#spawn#us-west-2", "would delete " + fs.TypeSecurityGroup + " " + west.ARN} {
+		if strings.Contains(stderr, never) {
+			t.Errorf("the log says %q, for the scope the gap holds:\n%s", never, stderr)
+		}
 	}
-	if !failed {
-		t.Errorf("the footprint failure is not in the warnings: %v", w.result.Warnings)
+}
+
+// #1689 review: a gap holds the global scope, where lastmile plans the
+// residue, and a scope with nothing in an incomplete footprint is held, not
+// empty. With the idle check on (FullVisibility, so every scope's footprint
+// is read) and no lifecycle item anywhere, the reaper's invoke role is
+// removable once the footprint is complete, and held while it has a gap.
+func TestLastMileHoldsTheResidueAndEmptyScopes(t *testing.T) {
+	role := reaperdeploy.TeardownInvokeRoleARN(lmAccount)
+	for _, gap := range []bool{false, true} {
+		t.Run(fmt.Sprintf("gap=%v", gap), func(t *testing.T) {
+			w := newLMWorld(t)
+			w.roles[reaperdeploy.TeardownInvokeRoleName] = lmManaged()
+			// An empty teardown schedule group in a region no gap holds: the
+			// residue is held whole, under the global scope.
+			w.groups[lmEast] = &lmGroup{tags: lmManaged()}
+			group := reaperdeploy.TeardownScheduleGroupARN(lmEast, lmAccount)
+			lastMileActivity = func(sdkaws.Config, string) func(context.Context, string) (bool, error) {
+				return func(context.Context, string) (bool, error) { return false, nil }
+			}
+			lastMileInfraReadable = func(context.Context) error { return nil }
+			if gap {
+				w.fpGaps = []spawnaws.FootprintGap{{Region: lmWest, Warning: "us-west-2: iam roles: AccessDenied"}}
+			}
+			lmProbe(t, "lm-probe", "", nil)
+			_, stderr, err := lmExec(t, "lm-probe", "-v")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if wouldRole := strings.Contains(stderr, "would delete "+fs.TypeRole+" "+role); wouldRole == gap {
+				t.Errorf("would delete the invoke role = %v with gap = %v:\n%s", wouldRole, gap, stderr)
+			}
+			if wouldGroup := strings.Contains(stderr, "would delete "+lastmilespawn.TypeScheduleGroup+" "+group); wouldGroup == gap {
+				t.Errorf("would delete the schedule group = %v with gap = %v:\n%s", wouldGroup, gap, stderr)
+			}
+			if !gap {
+				return
+			}
+			for _, want := range []string{
+				"lastmile: tool#spawn#us-west-2: held: the footprint is incomplete, so its plan is held: us-west-2: iam roles: AccessDenied",
+				"lastmile: tool#spawn#global: held: the footprint is incomplete",
+				"lastmile: tool#spawn#us-east-1: no lifecycle item and nothing in the footprint",
+				"held: the footprint is incomplete",
+			} {
+				if !strings.Contains(stderr, want) {
+					t.Errorf("the log lacks %q:\n%s", want, stderr)
+				}
+			}
+			if strings.Contains(stderr, "tool#spawn#us-west-2: no lifecycle item and nothing in the footprint") {
+				t.Errorf("a held scope is called empty:\n%s", stderr)
+			}
+		})
+	}
+}
+
+// holdResult drops a held scope's teardown would-dos, keeps the others', and
+// says a held scope is held where lastmile said it was empty.
+func TestLastMileHoldResult(t *testing.T) {
+	live := &lastMileFootprint{load: func(context.Context) (*fp.Report, []spawnaws.FootprintGap) {
+		return &fp.Report{}, []spawnaws.FootprintGap{{Region: lmWest, Warning: "us-west-2: stacks: denied"}}
+	}}
+	if _, err := live.get(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	key := func(sc string) string { return lifecycle.ItemKey(tags.ToolSpawn, sc) }
+	res := holdResult(lastmile.Result{
+		WouldDo: []lastmile.Action{
+			{Kind: lastmile.KindResumeTeardown, Scope: lmWest, Target: key(lmWest)},
+			{Kind: lastmile.KindIdleTeardown, Scope: lifecycle.ScopeGlobal, Target: key(lifecycle.ScopeGlobal)},
+			{Kind: lastmile.KindResumeTeardown, Scope: lmEast, Target: key(lmEast)},
+			{Kind: lastmile.KindCloseTable, Scope: lmWest, Target: lifecycle.TableName},
+		},
+		Notes: []string{key(lmWest) + emptyScopeNote, key(lmEast) + emptyScopeNote},
+	}, live)
+	var kept []string
+	for _, a := range res.WouldDo {
+		kept = append(kept, string(a.Kind)+" "+a.Scope)
+	}
+	if strings.Join(kept, ",") != "resume-teardown "+lmEast+",close-table "+lmWest {
+		t.Errorf("would-dos kept %v", kept)
+	}
+	if res.Notes[0] != key(lmWest)+": held: the footprint is incomplete, so its plan is held: us-west-2: stacks: denied" ||
+		res.Notes[1] != key(lmEast)+emptyScopeNote {
+		t.Errorf("notes %q", res.Notes)
+	}
+	// Nothing read, nothing held.
+	unread := &lastMileFootprint{}
+	if got := holdResult(lastmile.Result{WouldDo: []lastmile.Action{{Kind: lastmile.KindResumeTeardown, Scope: lmWest}}}, unread); len(got.WouldDo) != 1 {
+		t.Errorf("an unread footprint held %+v", got)
 	}
 }
 
@@ -1350,9 +1465,10 @@ func TestLastMileDefaultSeams(t *testing.T) {
 	if err := d.Delete(ctx, fp.Resource{ARN: "arn:x"}); !errors.Is(err, lastmilespawn.ErrReportOnly) {
 		t.Errorf("Delete = %v", err)
 	}
-	rep, err := lmDefaultFootprintOf(ctx, cfg, lmAccount, []string{lmWest}, lmT0)
-	if err != nil || rep == nil || rep.Tool != tags.ToolSpawn || rep.Account != lmAccount {
-		t.Errorf("footprint = %+v, %v; want spawn's report for %s", rep, err, lmAccount)
+	// Every read refused: the report, and its gaps (spawn#1689).
+	rep, gaps := lmDefaultFootprintOf(ctx, cfg, lmAccount, []string{lmWest}, lmT0)
+	if rep == nil || rep.Tool != tags.ToolSpawn || rep.Account != lmAccount || len(gaps) == 0 {
+		t.Errorf("footprint = %+v, gaps %v; want spawn's report for %s, with the refused listings as gaps", rep, gaps, lmAccount)
 	}
 	if err := lmDefaultInfraReadable(ctx); err == nil {
 		t.Error("the infra tables read with no infra profile")
