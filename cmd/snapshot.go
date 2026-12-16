@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 
@@ -22,6 +23,7 @@ var (
 	snapshotTempDir     string
 	snapshotTags        []string
 	snapshotMountRW     bool
+	snapshotMountKeep   bool
 )
 
 var snapshotCmd = &cobra.Command{
@@ -101,8 +103,15 @@ any EC2 box running 'nextflow run') so an nf-core pipeline's head-side db_path
 validation finds the DB. Tasks don't need this — 'spawn launch --attach-volume'
 mounts the volume on each task automatically.
 
-Example:
-  sudo spawn snapshot mount snap-0abc123 /opt/databases/kraken2`,
+The volume is this instance's copy of the snapshot: EC2 deletes it when the
+instance terminates (DeleteOnTermination), as it does each task's
+--attach-volume copy, and the snapshot stays. To keep the volume after the instance is gone, pass --keep: it is tagged
+spore-host:permanent=true, 'spawn cleanup' and spawn's teardowns leave it alone,
+and deleting it is up to you.
+
+Examples:
+  sudo spawn snapshot mount snap-0abc123 /opt/databases/kraken2
+  sudo spawn snapshot mount snap-0abc123 /data --rw --keep`,
 	Args: cobra.ExactArgs(2),
 	RunE: runSnapshotMount,
 }
@@ -112,6 +121,7 @@ func init() {
 	snapshotCmd.AddCommand(snapshotCreateCmd)
 	snapshotCmd.AddCommand(snapshotMountCmd)
 	snapshotMountCmd.Flags().BoolVar(&snapshotMountRW, "rw", false, "Mount read-write (default: read-only — the right choice for shared reference data)")
+	snapshotMountCmd.Flags().BoolVar(&snapshotMountKeep, "keep", false, "Keep the volume after this instance terminates (default: it is deleted with the instance). Tags it spore-host:permanent=true, so spawn cleanup and teardown leave it; you delete it")
 
 	snapshotCreateCmd.Flags().StringVar(&snapshotFrom, "from", "", "Source: a directory, a .tar/.tar.gz/.tgz, or a raw disk image — local path or s3://bucket/key (required)")
 	snapshotCreateCmd.Flags().Int64Var(&snapshotSizeGiB, "size", 0, "Volume size in GiB the snapshot is built for; the image must fit (required)")
@@ -205,6 +215,25 @@ func runSnapshotCreate(cmd *cobra.Command, _ []string) error {
 	return nil
 }
 
+// printSnapshotMountLifetime says whether the volume dies with the instance
+// (spawn#1686). When it was meant to and EC2 refused, it warns on errw,
+// naming the volume and the command that fixes it.
+func printSnapshotMountLifetime(out, errw io.Writer, res *aws.MountSnapshotResult) {
+	switch {
+	case res.Kept:
+		fmt.Fprintf(out, "  kept: %s outlives this instance (tagged spore-host:permanent=true); delete it with `aws ec2 delete-volume --volume-id %s` when you are done\n",
+			res.VolumeID, res.VolumeID)
+	case res.DeleteOnTermination:
+		fmt.Fprintf(out, "  %s is deleted when this instance terminates (the snapshot stays; --keep keeps the volume)\n", res.VolumeID)
+	default:
+		fmt.Fprintf(errw, "  warning: %s will NOT be deleted when this instance terminates: %v\n", res.VolumeID, res.DeleteOnTerminationErr)
+		fmt.Fprintf(errw, "  It keeps billing until it is deleted. With ec2:ModifyInstanceAttribute, this makes it die with the instance:\n")
+		fmt.Fprintf(errw, "    aws ec2 modify-instance-attribute --instance-id %s --block-device-mappings '[{\"DeviceName\":\"%s\",\"Ebs\":{\"DeleteOnTermination\":true}}]'\n",
+			res.InstanceID, res.DeviceName)
+		fmt.Fprintf(errw, "  Or delete it once the instance is gone: `spawn cleanup` removes it.\n")
+	}
+}
+
 func runSnapshotMount(cmd *cobra.Command, args []string) error {
 	ctx := cmd.Context()
 	if ctx == nil {
@@ -219,11 +248,12 @@ func runSnapshotMount(cmd *cobra.Command, args []string) error {
 	}
 
 	fmt.Fprintf(cmd.OutOrStdout(), "Creating a volume from %s and attaching it to this instance...\n", snapshotID)
-	res, err := awsClient.AttachSnapshotToSelf(ctx, snapshotID)
+	res, err := awsClient.AttachSnapshotToSelfWithOptions(ctx, snapshotID, aws.SnapshotMountOptions{Keep: snapshotMountKeep})
 	if err != nil {
 		return err
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "  volume %s attached as %s on %s\n", res.VolumeID, res.DeviceName, res.InstanceID)
+	printSnapshotMountLifetime(cmd.OutOrStdout(), cmd.OutOrStderr(), res)
 
 	// Resolve the live device: on Nitro the requested /dev/sdf is remapped to an
 	// NVMe device. AL2023's ec2-utils udev rules create a /dev/sdf symlink; prefer

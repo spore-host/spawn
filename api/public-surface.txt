@@ -468,8 +468,11 @@ field ManagedResource.ResourceType string
 field ManagedResource.Service string
 field ManagedResource.State string
 field ManagedResource.Tags map[string]string
+field MountSnapshotResult.DeleteOnTermination bool
+field MountSnapshotResult.DeleteOnTerminationErr error
 field MountSnapshotResult.DeviceName string
 field MountSnapshotResult.InstanceID string
+field MountSnapshotResult.Kept bool
 field MountSnapshotResult.VolumeID string
 field PolicyEntity.Kind string
 field PolicyEntity.Name string
@@ -547,6 +550,7 @@ field SnapshotDetail.SnapshotID string
 field SnapshotDetail.StartTime time.Time
 field SnapshotDetail.State string
 field SnapshotDetail.VolumeSize int32
+field SnapshotMountOptions.Keep bool
 field SporedLiveness.HasInstanceProfile bool
 field SporedLiveness.Heartbeat string
 field SporedLiveness.State string
@@ -613,6 +617,7 @@ func (*BoundaryMissingError) Unwrap() error
 func (*Client) AccountFootprint(ctx context.Context, account string, regions []string, now time.Time) *footprint.Report
 func (*Client) AccountFootprintWithGaps(ctx context.Context, account string, regions []string, now time.Time) (*footprint.Report, []FootprintGap)
 func (*Client) AttachSnapshotToSelf(ctx context.Context, snapshotID string) (*MountSnapshotResult, error)
+func (*Client) AttachSnapshotToSelfWithOptions(ctx context.Context, snapshotID string, opts SnapshotMountOptions) (*MountSnapshotResult, error)
 func (*Client) BlockPublicAccess(ctx context.Context, region string) (BlockPublicAccess, error)
 func (*Client) BoundaryCreatable(ctx context.Context) (*bool, string)
 func (*Client) BuildSnapshotFromReader(ctx context.Context, in BuildSnapshotInput, image io.Reader) (*BuildSnapshotResult, error)
@@ -835,6 +840,7 @@ func InternetNeedHost(need string) string
 func IsAccessDenied(err error) bool
 func IsCapacityErrorCode(code string) bool
 func IsImageProvenanceTagKey(key string) bool
+func IsKeptByTag(r ManagedResource) bool
 func IsLikelyOrphan(r ManagedResource, hasRunningInstance bool) bool
 func IsNestedSpawnRole(roleName string) bool
 func IsOrphanedSpawnAddress(r ManagedResource) bool
@@ -978,6 +984,7 @@ type RoleRemoval struct
 type S3BucketConfig struct
 type SSMRunResult struct
 type SnapshotDetail struct
+type SnapshotMountOptions struct
 type SnapshotSourceKind int
 type SporedLiveness struct
 type SporedObservability struct

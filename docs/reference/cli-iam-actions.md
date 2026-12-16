@@ -244,7 +244,7 @@ makes one of them:
 | `spawn slurm estimate` | `ec2:DescribeSpotPriceHistory`, `pricing:GetProducts` |
 | `spawn slurm submit` | `ec2:DescribeSpotPriceHistory`, `pricing:GetProducts` |
 | `spawn snapshot create` | `ebs:CompleteSnapshot`, `ebs:PutSnapshotBlock`, `ebs:StartSnapshot`, `ec2:CreateTags`, `ec2:DescribeSnapshots`, `s3:GetObject` |
-| `spawn snapshot mount` | `dynamodb:ConditionCheckItem`, `dynamodb:CreateTable`, `dynamodb:DeleteItem`, `dynamodb:DescribeTable`, `dynamodb:PutItem`, `dynamodb:TagResource`, `dynamodb:UpdateItem`, `ec2:AttachVolume`, `ec2:CreateTags`, `ec2:CreateVolume`, `ec2:DescribeInstances`, `ec2:DescribeVolumes` |
+| `spawn snapshot mount` | `dynamodb:ConditionCheckItem`, `dynamodb:CreateTable`, `dynamodb:DeleteItem`, `dynamodb:DescribeTable`, `dynamodb:PutItem`, `dynamodb:TagResource`, `dynamodb:UpdateItem`, `ec2:AttachVolume`, `ec2:CreateTags`, `ec2:CreateVolume`, `ec2:DeleteVolume`, `ec2:DescribeInstances`, `ec2:DescribeVolumes`, `ec2:ModifyInstanceAttribute` |
 | `spawn start` | `ec2:CreateTags`, `ec2:DescribeInstances`, `ec2:DescribeRegions`, `ec2:StartInstances` |
 | `spawn status` | `dynamodb:GetItem`, `ec2:DescribeAddresses`, `ec2:DescribeInstances`, `ec2:DescribeRegions`, `ec2:DescribeSpotPriceHistory`, `ssm:GetCommandInvocation`, `ssm:SendCommand` |
 | `spawn stop` | `ec2:CreateTags`, `ec2:DescribeInstances`, `ec2:DescribeRegions`, `ec2:StopInstances`, `fsx:DescribeFileSystems` |
@@ -312,7 +312,7 @@ makes one of them:
 | `ec2:DeleteSecurityGroup` | `spawn cleanup`, `spawn egress-proxy delete`, `spawn teardown`, `spawn terminate` |
 | `ec2:DeleteSnapshot` | `spawn ami delete` |
 | `ec2:DeleteTags` | `spawn dns delete` |
-| `ec2:DeleteVolume` | `spawn cleanup`, `spawn teardown` |
+| `ec2:DeleteVolume` | `spawn cleanup`, `spawn snapshot mount`, `spawn teardown` |
 | `ec2:DeregisterImage` | `spawn ami delete` |
 | `ec2:DescribeAddresses` | `spawn app launch`, `spawn array cancel`, `spawn array retry`, `spawn burst`, `spawn cleanup`, `spawn footprint`, `spawn image import`, `spawn launch`, `spawn list`, `spawn orphans`, `spawn pool create`, `spawn resources`, `spawn resume`, `spawn service`, `spawn status`, `spawn sweep resume`, `spawn task run`, `spawn teardown`, `spawn terminate` |
 | `ec2:DescribeCapacityBlockOfferings` | `spawn capacity-block purchase` |
@@ -339,6 +339,7 @@ makes one of them:
 | `ec2:GetConsoleOutput` | `spawn logs` |
 | `ec2:GetPasswordData` | `spawn connect`, `spawn image import`, `spawn launch` |
 | `ec2:ImportKeyPair` | `spawn app launch`, `spawn image import`, `spawn launch`, `spawn resume`, `spawn service`, `spawn sweep resume` |
+| `ec2:ModifyInstanceAttribute` | `spawn snapshot mount` |
 | `ec2:PurchaseCapacityBlock` | `spawn capacity-block purchase` |
 | `ec2:ReleaseAddress` | `spawn app launch`, `spawn array cancel`, `spawn array retry`, `spawn burst`, `spawn cleanup`, `spawn image import`, `spawn launch`, `spawn pool create`, `spawn resume`, `spawn service`, `spawn sweep resume`, `spawn task run`, `spawn teardown`, `spawn terminate` |
 | `ec2:RevokeSecurityGroupEgress` | `spawn egress-proxy delete`, `spawn egress-proxy upgrade`, `spawn launch`, `spawn resume`, `spawn sweep resume`, `spawn teardown` |

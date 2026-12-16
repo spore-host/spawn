@@ -91,8 +91,15 @@ any EC2 box running 'nextflow run') so an nf-core pipeline's head-side db_path
 validation finds the DB. Tasks don't need this — 'spawn launch --attach-volume'
 mounts the volume on each task automatically.
 
-Example:
+The volume is this instance's copy of the snapshot: EC2 deletes it when the
+instance terminates (DeleteOnTermination), as it does each task's
+--attach-volume copy, and the snapshot stays. To keep the volume after the instance is gone, pass --keep: it is tagged
+spore-host:permanent=true, 'spawn cleanup' and spawn's teardowns leave it alone,
+and deleting it is up to you.
+
+Examples:
   sudo spawn snapshot mount snap-0abc123 /opt/databases/kraken2
+  sudo spawn snapshot mount snap-0abc123 /data --rw --keep
 
 ```
 spawn snapshot mount <snapshot-id> <mount-point> [flags]
@@ -102,5 +109,6 @@ spawn snapshot mount <snapshot-id> <mount-point> [flags]
 
 | Flag | Short | Type | Default | Description |
 |------|-------|------|---------|-------------|
+| `--keep` |  | bool |  | Keep the volume after this instance terminates (default: it is deleted with the instance). Tags it spore-host:permanent=true, so spawn cleanup and teardown leave it; you delete it |
 | `--rw` |  | bool |  | Mount read-write (default: read-only — the right choice for shared reference data) |
 

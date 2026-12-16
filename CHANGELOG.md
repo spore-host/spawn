@@ -65,6 +65,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `spawn schedule resume` and `spawn pipeline launch` don't mark the
     lease yet either: #1722 and #1721.
 
+- **`spawn snapshot mount` no longer leaves its volume behind when the
+  instance terminates** (#1686). The volume it creates from the snapshot is
+  now deleted with the instance, as each `spawn launch --attach-volume` copy
+  is. The snapshot stays. Before, the volume outlived the instance and kept
+  billing until you deleted it or ran `spawn cleanup`.
+  - **What you'll notice:** the mount prints whether the volume is deleted
+    with the instance.
+  - **New IAM need:** it needs `ec2:ModifyInstanceAttribute`. If your
+    credentials lack it, the mount still works, but spawn warns that the
+    volume will outlive the instance and prints the
+    `aws ec2 modify-instance-attribute` command that fixes it.
+  - **A failed attach:** a volume the mount created but couldn't attach is
+    now deleted again (`ec2:DeleteVolume`). If that delete fails too, the
+    error names the volume.
+
+### Added
+
+- **`spawn snapshot mount --keep`** keeps the volume after the instance is
+  gone (#1686). The volume is tagged `spore-host:permanent=true`, and
+  deleting it is up to you.
+  - `spawn cleanup` and `spawn orphans` now leave alone anything tagged
+    `spore-host:permanent=true` or `spore-host:role=service`, as
+    `spawn teardown` and the reaper already did.
+  - Before, `spawn cleanup` offered to delete any unattached spawn volume,
+    so a volume you meant to keep was one cleanup away from deletion.
+
 ## [0.173.0] - 2026-12-16
 
 ### Changed

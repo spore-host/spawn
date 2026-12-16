@@ -168,6 +168,32 @@ trading against a per-task S3 download or an oversized root volume.
 > Snapshot Restore (FSR) pre-warms a snapshot to remove that — tracked
 > separately (it bills per-AZ-hour, so it's an explicit opt-in).
 
+## Mount it on the instance you're on
+
+A pipeline's head node (the box running `nextflow run`) sometimes needs the
+database too, to pass a pipeline's own path checks. On any EC2 instance:
+
+```bash
+sudo spawn snapshot mount snap-0abc123 /opt/databases/kraken2
+```
+
+This creates a volume from the snapshot in the instance's Availability Zone,
+attaches it, and mounts it read-only (`--rw` for read-write).
+
+- EC2 **deletes the volume when the instance terminates**
+  (`DeleteOnTermination`), as it does each task's `--attach-volume` copy. The
+  snapshot stays.
+- To keep the volume after the instance is gone, pass `--keep`. It's tagged
+  `spore-host:permanent=true`, so `spawn cleanup`, `spawn orphans` and spawn's
+  teardowns leave it alone. Deleting it is up to you:
+  `aws ec2 delete-volume --volume-id <vol-id>`.
+- Setting the volume to be deleted with the instance needs
+  `ec2:ModifyInstanceAttribute`. If your credentials lack it, the mount still
+  works, but spawn warns that the volume will outlive the instance. The warning
+  gives the `aws ec2 modify-instance-attribute` command that fixes it. Once the
+  instance is gone, `spawn cleanup` removes the leftover volume.
+- If the volume can't be attached, spawn deletes it again (unless `--keep`).
+
 ## From Nextflow (nf-spawn)
 
 The [nf-spawn](https://github.com/spore-host/nf-spawn) executor plugin exposes
