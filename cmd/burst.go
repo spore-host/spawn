@@ -150,7 +150,8 @@ func runBurst(cmd *cobra.Command, args []string) error {
 	// VPC Block Public Access (#1691): before the registry table and the
 	// instance profile, which a refusal at Launch would leave behind.
 	if err := preflightBlockPublicAccess(ctx, awsClient, &spawnaws.LaunchConfig{Region: launchParams.Region, InstanceType: launchParams.InstanceType,
-		AMI: launchParams.AMI, SubnetID: launchParams.SubnetID, AllowBlockPublicAccess: allowBlockPublicAccess}, os.Stderr); err != nil {
+		AMI: launchParams.AMI, SubnetID: launchParams.SubnetID, AllowBlockPublicAccess: allowBlockPublicAccess,
+		BlockPublicAccessRemedies: publicIPOnlyRemedies}, os.Stderr); err != nil {
 		return err
 	}
 
@@ -381,14 +382,16 @@ func burstMemberConfigs(params *LaunchParams) ([]spawnaws.LaunchConfig, error) {
 			// EBS volume until the TTL. Same mechanism as pool workers and
 			// services (#1200).
 			TerminateOnIdle: true,
-			// --allow-block-public-access (#1691).
-			AllowBlockPublicAccess: allowBlockPublicAccess,
-			OnComplete:             "terminate",
-			JobArrayID:             params.JobArrayID,
-			JobArrayName:           params.JobArrayName,
-			JobArraySize:           params.Count,
-			JobArrayIndex:          i,
-			Tags:                   map[string]string{tagprefix.Tag("burst"): "true"},
+			// --allow-block-public-access (#1691), and this command's
+			// remedies: it has no --no-public-ip (#1702).
+			AllowBlockPublicAccess:    allowBlockPublicAccess,
+			BlockPublicAccessRemedies: publicIPOnlyRemedies,
+			OnComplete:                "terminate",
+			JobArrayID:                params.JobArrayID,
+			JobArrayName:              params.JobArrayName,
+			JobArraySize:              params.Count,
+			JobArrayIndex:             i,
+			Tags:                      map[string]string{tagprefix.Tag("burst"): "true"},
 		})
 	}
 	return members, nil
