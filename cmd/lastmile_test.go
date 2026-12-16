@@ -74,6 +74,10 @@ type lmWorld struct {
 	runs, regionCalls, fpCalls int
 	opts                       lastmile.Options
 	result                     lastmile.Result
+
+	// finished, when set, gets a value each time lastMileRun returns, so a
+	// test can wait for a run the hook stopped waiting for.
+	finished chan struct{}
 }
 
 type lmGroup struct {
@@ -147,6 +151,9 @@ func newLMWorld(t *testing.T) *lmWorld {
 		defer w.mu.Unlock()
 		w.runs++
 		w.opts, w.result = o, res
+		if w.finished != nil {
+			w.finished <- struct{}{}
+		}
 		return res
 	}
 	return w
@@ -1093,8 +1100,16 @@ func TestLastMileRateLimitCostsNoAWSCall(t *testing.T) {
 // next invocation (lastmile.Run alone would retry it, and an account whose
 // check never fits would hold every command for the whole budget), but is
 // after lastMileRetryAfter.
+//
+// What is tested is lastmile.Run cut off by its budget, and the back-off
+// after it, not how long the hook waits for it: the hook stops waiting
+// lastMileSlack after the budget, which a loaded CI runner can overrun
+// before Run returns, so the test waits for the run itself (w.finished).
+// It flaked on spawn#1704's CI with "0 run(s)" in 0.67s, past the 0.55s the
+// hook waits.
 func TestLastMileCutOffBacksOff(t *testing.T) {
 	w := newLMWorld(t)
+	w.finished = make(chan struct{}, 4)
 	lastMileBudget = 300 * time.Millisecond
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
@@ -1105,9 +1120,21 @@ func TestLastMileCutOffBacksOff(t *testing.T) {
 		}
 		return w.fake(region)
 	}
+	waitRun := func(which string) {
+		t.Helper()
+		select {
+		case <-w.finished:
+		case <-time.After(30 * time.Second):
+			t.Fatalf("%s: lastMileRun did not return", which)
+		}
+	}
 	runLastMile(lmListCmd(t))
-	if w.runCount() != 1 || len(w.result.Warnings) == 0 {
-		t.Fatalf("first run: %d run(s), warnings %v; want one run cut off by its budget", w.runCount(), w.result.Warnings)
+	waitRun("first run")
+	w.mu.Lock()
+	result := w.result
+	w.mu.Unlock()
+	if w.runCount() != 1 || len(result.Warnings) == 0 {
+		t.Fatalf("first run: %d run(s), warnings %v; want one run cut off by its budget", w.runCount(), result.Warnings)
 	}
 	w.advance(30 * time.Minute)
 	runLastMile(lmListCmd(t))
@@ -1116,6 +1143,7 @@ func TestLastMileCutOffBacksOff(t *testing.T) {
 	}
 	w.advance(lastMileRetryAfter)
 	runLastMile(lmListCmd(t))
+	waitRun("the retry")
 	if w.runCount() != 2 {
 		t.Errorf("not retried %s after a cut-off run", lastMileRetryAfter+30*time.Minute)
 	}
