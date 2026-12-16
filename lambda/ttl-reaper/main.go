@@ -917,7 +917,11 @@ type Summary struct {
 	// claimed), HeldIncomplete scopes held because a footprint listing that
 	// can keep a resource failed (reap: released unplanned). Report mode
 	// logs a held plan labelled held=true and counts it here, not in
-	// Reported, WouldDelete or Kept.
+	// Reported, WouldDelete or Kept. Each held plan is counted once, in
+	// HeldUnmarked if it is that, and the same in both modes (#1689). Under
+	// reap a held global scope is never claimed, so it is counted on every
+	// run until the hold lifts, not once per grace (accountidle.go, Held
+	// plans).
 	AccountIdleHeldUnmarked   int `json:"account_idle_held_unmarked"`
 	AccountIdleHeldIncomplete int `json:"account_idle_held_incomplete"`
 

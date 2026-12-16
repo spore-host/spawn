@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -70,9 +71,17 @@ AMIs (calque's, so never spawn's to delete).
              spawn:managed matched; never deleted), foreign (another tool's)
   class      permanent (the two pieces of account setup: the boundary and the
              user lifecycle policy; spore-host:permanent, role=service, the
-             infra account), user-data (results, AMIs, snapshots, a user's key
-             or Elastic IP), active (in use now), residue (spawn's machinery),
-             litter (the rest)
+             infra account; anything a CloudFormation stack made, which the
+             stack owns, unless the stack failed or could not delete it),
+             user-data (results, AMIs, snapshots, a user's key or Elastic IP),
+             active (in use now), residue (spawn's machinery), litter (the
+             rest, a deleted stack's leftovers among it)
+
+A listing that fails where what it lists can keep a resource (a stack and
+what it made, roles, instance profiles, attachments, what instances use)
+leaves a plan blind to what it would have to keep: the report lists those
+failures under "Incomplete", and -o json as "gaps", and 'spawn teardown
+--plan' refuses a report that has any.
 
 Only tagged resources of a type spawn's teardown can delete, whose class is
 not permanent or user-data, are deletable.`,
@@ -120,6 +129,24 @@ func runFootprint(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("resolve regions: %w", err)
 	}
 
+	rep, full, gaps := gatherFootprintReport(ctx, client, regions)
+
+	// The root -o/--output, not a local --json: the repo's flag convention
+	// (spawn#40) keeps one spelling across every command, and
+	// TestFlagConventions enforces it.
+	if spawnOutputFormat == "json" {
+		return writeFootprintJSON(os.Stdout, full, gaps)
+	}
+	renderFootprint(os.Stdout, rep)
+	renderFootprintVerdicts(os.Stdout, full)
+	renderFootprintGaps(os.Stdout, gaps, rep.Notes)
+	return nil
+}
+
+// gatherFootprintReport runs the footprint's scans for regions: the tables
+// `spawn footprint` prints, the libs/footprint report, and its gaps (pkg/aws
+// FootprintGap), the scans' and the report's own.
+func gatherFootprintReport(ctx context.Context, client *aws.Client, regions []string) (footprintReport, *footprint.Report, []aws.FootprintGap) {
 	// The same scans the reaper's account-idle sweep plans from (spawn#1654).
 	in := client.GatherFootprint(ctx, regions)
 	rep := footprintReport{Tagged: in.Tagged, ControlPlane: in.ControlPlane, Global: in.Global, Notes: in.Notes}
@@ -141,28 +168,88 @@ func runFootprint(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		rep.Notes = append(rep.Notes, fmt.Sprintf("account: %v (ARNs built from it are left without one)", err))
 	}
-	full := client.FootprintReport(ctx, aws.FootprintInput{
-		Account: account, Regions: regions, Tagged: rep.Tagged, ControlPlane: rep.ControlPlane,
-		Global: rep.Global, Notes: rep.Notes, Now: time.Now(),
-	})
-
-	// The root -o/--output, not a local --json: the repo's flag convention
-	// (spawn#40) keeps one spelling across every command, and
-	// TestFlagConventions enforces it.
-	if spawnOutputFormat == "json" {
-		return writeFootprintJSON(os.Stdout, full)
-	}
-	renderFootprint(os.Stdout, rep)
-	renderFootprintVerdicts(os.Stdout, full)
-	return nil
+	// GatherFootprint's own input, not one rebuilt from its fields: that
+	// would drop the scans' gaps, and a plan made from the report would not
+	// know it is incomplete (spawn#1689).
+	in.Account, in.Notes, in.Now = account, rep.Notes, time.Now()
+	full, gaps := client.FootprintReportWithGaps(ctx, in)
+	return rep, full, gaps
 }
 
-// writeFootprintJSON writes the libs/footprint report, the shape
-// `spawn teardown --plan` reads back with footprint.Decode.
-func writeFootprintJSON(w io.Writer, rep *footprint.Report) error {
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	return enc.Encode(rep)
+// footprintGapsKey is the key `spawn footprint -o json` adds to the
+// libs/footprint report for its gaps (pkg/aws FootprintGap, spawn#1689): the
+// listings that failed where their rows can keep a resource, so a plan made
+// from the report has a blind spot. footprint.Decode ignores keys it does not
+// know; `spawn teardown --plan` reads this one, and refuses a report with a
+// gap, or with no such key (an older spawn's, which did not record them).
+const footprintGapsKey = "gaps"
+
+// writeFootprintJSON writes the libs/footprint report with its gaps as one
+// more key, "gaps" (always an array), the shape `spawn teardown --plan` reads
+// back (readTeardownPlan).
+func writeFootprintJSON(w io.Writer, rep *footprint.Report, gaps []aws.FootprintGap) error {
+	body, err := json.Marshal(rep)
+	if err != nil {
+		return err
+	}
+	if gaps == nil {
+		gaps = []aws.FootprintGap{}
+	}
+	g, err := json.Marshal(gaps)
+	if err != nil {
+		return err
+	}
+	// The report is an object (libs/footprint's wire form): the gaps go in
+	// as its last member, so its own keys keep their order.
+	body = bytes.TrimSpace(body)
+	if len(body) < 2 || body[0] != '{' || body[len(body)-1] != '}' {
+		return fmt.Errorf("footprint: the report is not a JSON object")
+	}
+	sep := ","
+	if bytes.Equal(body, []byte("{}")) {
+		sep = ""
+	}
+	joined := make([]byte, 0, len(body)+len(g)+16)
+	joined = append(joined, body[:len(body)-1]...)
+	joined = append(joined, sep+`"`+footprintGapsKey+`":`...)
+	joined = append(joined, g...)
+	joined = append(joined, '}')
+	var out bytes.Buffer
+	if err := json.Indent(&out, joined, "", "  "); err != nil {
+		return err
+	}
+	out.WriteByte('\n')
+	_, err = w.Write(out.Bytes())
+	return err
+}
+
+// renderFootprintGaps says, under the teardown view, that the footprint is
+// incomplete and that `spawn teardown --plan` refuses a plan made from it.
+// A gap already printed under "Could not read" (printed, the notes) is
+// counted, not printed again (spawn#1689 review).
+func renderFootprintGaps(w io.Writer, gaps []aws.FootprintGap, printed []string) {
+	if len(gaps) == 0 {
+		return
+	}
+	above := map[string]bool{}
+	for _, n := range printed {
+		above[n] = true
+	}
+	var rest []string
+	for _, g := range gaps {
+		if !above[g.Warning] {
+			rest = append(rest, g.Warning)
+		}
+	}
+	fmt.Fprintf(w, "Incomplete (%d) — listings that failed where what they list can keep a resource, so 'spawn teardown --plan' refuses a plan made now", len(gaps))
+	if n := len(gaps) - len(rest); n > 0 {
+		fmt.Fprintf(w, "; %d of them under \"Could not read\" above", n)
+	}
+	fmt.Fprintln(w)
+	for _, r := range rest {
+		fmt.Fprintf(w, "  !  %s\n", r)
+	}
+	fmt.Fprintln(w)
 }
 
 // renderFootprintVerdicts is the teardown view of the report: every resource

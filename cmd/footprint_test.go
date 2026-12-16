@@ -1,13 +1,21 @@
 package cmd
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 
+	sdkaws "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
+
+	"github.com/spore-host/spawn/internal/sdkanswer"
 	"github.com/spore-host/spawn/pkg/aws"
+	fs "github.com/spore-host/spawn/pkg/footprintspawn"
 )
 
 // #1161: --all-regions scans the regions ENABLED in the account
@@ -67,5 +75,53 @@ func TestFootprintNamesTheDeleterOfPerTaskRoles(t *testing.T) {
 	}
 	if !strings.Contains(out, "spawn cleanup --instance-roles") || !strings.Contains(out, "REAPER_INSTANCE_ROLES") {
 		t.Errorf("footprint does not name the deleters:\n%s", out)
+	}
+}
+
+// spawn#1689: the footprint's gaps reach its JSON. GatherFootprint's own
+// (here the IAM role listing, which only the scans make) were dropped when
+// the command rebuilt FootprintInput field by field, so a report made with
+// the roles unlisted planned as if complete.
+func TestFootprintKeepsTheScansGaps(t *testing.T) {
+	client := aws.NewClientFromConfig(sdkanswer.Config("us-east-1", func(service, op string, _ any) (any, error) {
+		switch service + "." + op {
+		case "IAM.ListRoles":
+			return nil, sdkanswer.Err("AccessDenied")
+		case "STS.GetCallerIdentity":
+			return &sts.GetCallerIdentityOutput{Account: sdkaws.String("123456789012"), Arn: sdkaws.String("arn:aws:iam::123456789012:user/u")}, nil
+		case "EC2.DescribeRegions":
+			return &ec2.DescribeRegionsOutput{Regions: []ec2types.Region{{RegionName: sdkaws.String("us-east-1")}}}, nil
+		}
+		return nil, nil
+	}))
+	_, full, gaps := gatherFootprintReport(context.Background(), client, []string{"us-east-1"})
+	if full == nil || full.Account != "123456789012" {
+		t.Fatalf("report %+v", full)
+	}
+	found := false
+	for _, g := range gaps {
+		found = found || (g.Region == fs.RegionGlobal && strings.Contains(g.Warning, "iam roles"))
+	}
+	if !found {
+		t.Fatalf("gaps %+v lack the role listing that failed", gaps)
+	}
+	var out strings.Builder
+	renderFootprintGaps(&out, gaps, nil)
+	if !strings.Contains(out.String(), "Incomplete (") || !strings.Contains(out.String(), "'spawn teardown --plan' refuses a plan made now") {
+		t.Errorf("the human view:\n%s", out.String())
+	}
+	// #1689 review: one already under "Could not read" is counted, not
+	// printed twice.
+	two := []aws.FootprintGap{{Region: "global", Warning: "iam roles: denied"}, {Region: "us-east-1", Warning: "us-east-1: cloudformation stacks: denied"}}
+	out.Reset()
+	renderFootprintGaps(&out, two, []string{"iam roles: denied"})
+	if got := out.String(); strings.Count(got, "iam roles: denied") != 0 || !strings.Contains(got, "Incomplete (2)") ||
+		!strings.Contains(got, `1 of them under "Could not read" above`) || !strings.Contains(got, "us-east-1: cloudformation stacks: denied") {
+		t.Errorf("gaps already printed:\n%s", got)
+	}
+	out.Reset()
+	renderFootprintGaps(&out, nil, nil)
+	if out.Len() != 0 {
+		t.Errorf("a complete footprint printed %q", out.String())
 	}
 }

@@ -1,12 +1,14 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -55,6 +57,14 @@ profile, a profile before its role, a role before its policies.
 
 --mode report (the default) re-checks everything and deletes nothing: it says
 what reap would do. --mode reap deletes, and needs --yes.
+
+A plan whose footprint is incomplete is refused in either mode, before
+anything is read: when a listing failed where what it lists can keep a
+resource (a CloudFormation stack and what it made, a role, an instance
+profile, an attachment, what an instance uses), the plan cannot see what it
+would have to keep. 'spawn footprint' lists those failures under
+"Incomplete", and -o json as "gaps". A report with no "gaps", from an older
+spawn, is refused too.
 
 This is the human-run path; the automatic idle teardown is spawn#1654. Reap
 mode needs the shared-account teardown lease that keeps one user's teardown
@@ -137,7 +147,15 @@ func teardownModeOf(mode string, yes, noLease bool) (footprint.Mode, error) {
 }
 
 // readTeardownPlan reads and checks a footprint report from path, or from in
-// for "-".
+// for "-". A report whose footprint is incomplete is refused (spawn#1689): a
+// listing that failed where its rows can keep a resource (pkg/aws
+// FootprintGap: stacks and what they made, roles, profiles, attachments,
+// what instances use) leaves the plan blind to what it would have kept, so
+// it could delete a dependency of something it cannot see. So is a report
+// with no "gaps" key, which a spawn older than this one wrote without
+// recording them. The reaper's account-idle sweep holds such a plan the
+// same way. Both modes refuse: report mode would show a plan reap may not
+// make.
 func readTeardownPlan(in io.Reader, path string) (*footprint.Report, error) {
 	r := in
 	if path != "-" {
@@ -148,11 +166,45 @@ func readTeardownPlan(in io.Reader, path string) (*footprint.Report, error) {
 		defer f.Close()
 		r = f
 	}
-	rep, err := footprint.Decode(r)
+	body, err := io.ReadAll(r)
 	if err != nil {
 		return nil, fmt.Errorf("read the plan: %w", err)
 	}
+	rep, err := footprint.Decode(bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("read the plan: %w", err)
+	}
+	if err := planComplete(body); err != nil {
+		return nil, err
+	}
 	return rep, nil
+}
+
+// planComplete refuses a report whose "gaps" (footprintGapsKey) is missing
+// or lists any gap. Nothing has been re-checked or deleted when it does.
+func planComplete(body []byte) error {
+	var wire struct {
+		Gaps *[]aws.FootprintGap `json:"gaps"`
+	}
+	if err := json.Unmarshal(body, &wire); err != nil {
+		return fmt.Errorf("read the plan's gaps: %w", err)
+	}
+	switch {
+	case wire.Gaps == nil:
+		return errors.New("the plan does not say whether its footprint is complete: it has no \"gaps\", so it was made by a spawn " +
+			"older than this one, which did not record listings that failed. Nothing was re-checked or deleted; run " +
+			"'spawn footprint -o json' again with this spawn")
+	case len(*wire.Gaps) > 0:
+		var why []string
+		for _, g := range *wire.Gaps {
+			why = append(why, g.Warning)
+		}
+		return fmt.Errorf("the plan's footprint is incomplete, so it is held: %d listing(s) failed where what they list can keep a "+
+			"resource from deletion (a stack and what it made, a role, an instance profile, an attachment, what an instance uses), "+
+			"so the plan cannot see what it would have to keep. Nothing was re-checked or deleted. Fix the access or the failure, "+
+			"then run 'spawn footprint -o json' again:\n  %s", len(why), strings.Join(why, "\n  "))
+	}
+	return nil
 }
 
 // teardownRoleReferences collects the schedules that name per-task roles, as

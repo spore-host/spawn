@@ -29,7 +29,16 @@
 //     `spawn setup-account --remove`), anything tagged
 //     spore-host:permanent=true or spore-host:role=service, and everything in
 //     spore.host's infra account (InfraAccountID), whose service shares
-//     spawn's tags with workload litter (spore-host/spore-host#750);
+//     spawn's tags with workload litter (spore-host/spore-host#750), and
+//     anything a CloudFormation stack made (Facts.Stack, spawn#1689) that
+//     holds no user data (that stays user-data, with its reason): the stack
+//     owns it, and deleting it from under the stack breaks the stack's
+//     update and deletion, so teardown leaves it to the stack. Planners run
+//     per scope (a region, or global for IAM), so a regional stack's
+//     dependency on its global role would not reach the role's plan; the
+//     class does. Not what a failed stack made, nor what its stack could
+//     not delete, nor what a deleted stack left: those are litter, with
+//     Facts.Litter's reason, so teardown can remove them;
 //   - user-data: what holds the user's data or is the user's (a results
 //     bucket that is not provably empty, any other bucket, AMIs, snapshots,
 //     a workstation key pair, an Elastic IP spawn did not allocate);
@@ -39,7 +48,7 @@
 //     an attached policy, a stack mid-operation, an enabled schedule);
 //   - residue: spawn's own machinery, removable once spawn is idle (a deployed
 //     stack, the shared spored role and profile);
-//   - litter: anything else.
+//   - litter: anything else (Facts.Litter says why, when there is a why).
 //
 // # Deletable
 //
@@ -197,6 +206,13 @@ type Facts struct {
 	InUse string
 	// Residue: it is spawn's own machinery (what).
 	Residue string
+	// Stack: the CloudFormation stack that made it (its name), read from
+	// the stack's resources or the aws:cloudformation:stack-id tag
+	// (spawn#1689).
+	Stack string
+	// Litter: why it is litter, when that needs saying (a deleted stack's
+	// orphan, a failed stack's leftover).
+	Litter string
 }
 
 // Classify is a resource's class, and why, by the rules in the package
@@ -214,13 +230,18 @@ func Classify(r footprint.Resource, f Facts) (footprint.Class, string) {
 	case f.Account == InfraAccountID:
 		return footprint.ClassPermanent, "in spore.host's infra account, whose service shares spawn's tags"
 	case f.UserData != "":
+		// Before Stack: a stack-made results bucket keeps its user-data
+		// reason (spawn#1689 review).
 		return footprint.ClassUserData, f.UserData
+	case f.Stack != "":
+		return footprint.ClassPermanent, "made by the CloudFormation stack " + f.Stack + ", which owns it: teardown leaves it to the stack " +
+			"(delete the stack instead)"
 	case f.InUse != "":
 		return footprint.ClassActive, f.InUse
 	case f.Residue != "":
 		return footprint.ClassResidue, f.Residue
 	}
-	return footprint.ClassLitter, ""
+	return footprint.ClassLitter, f.Litter
 }
 
 // Finish fills r's Ownership, Class, Deletable and Reason from its name, tags

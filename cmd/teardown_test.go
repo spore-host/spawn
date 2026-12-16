@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/spore-host/libs/lifecycle"
 	libtags "github.com/spore-host/libs/tags"
 
+	"github.com/spore-host/spawn/pkg/aws"
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
 )
 
@@ -44,7 +46,7 @@ func tdPlan(t *testing.T) *footprint.Report {
 	rep.Resources = []footprint.Resource{sg, inst}
 	// Through the wire form, as a plan file is.
 	var buf bytes.Buffer
-	if err := writeFootprintJSON(&buf, rep); err != nil {
+	if err := writeFootprintJSON(&buf, rep, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, err := readTeardownPlan(&buf, "-")
@@ -137,5 +139,50 @@ func TestTeardownRefusesTheWrongPlan(t *testing.T) {
 	}
 	if len(d.deleted) != 0 {
 		t.Errorf("deleted %v", d.deleted)
+	}
+}
+
+// spawn#1689: `spawn footprint -o json` carries its gaps, and `spawn teardown
+// --plan` refuses a plan that has any, in either mode, before reading the
+// account, and one that does not say (an older spawn's report).
+func TestTeardownRefusesAnIncompletePlan(t *testing.T) {
+	rep := footprint.NewReport(fs.Tool, tdAcct, time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC))
+	gap := aws.FootprintGap{Region: "us-east-1", Warning: "us-east-1: cloudformation stacks: AccessDenied"}
+	var buf bytes.Buffer
+	if err := writeFootprintJSON(&buf, rep, []aws.FootprintGap{gap}); err != nil {
+		t.Fatal(err)
+	}
+	wire := buf.String()
+	// libs/footprint's keys first, in its order; then the gaps.
+	if !strings.HasPrefix(wire, "{\n  \"schema\": 1,") || !strings.Contains(wire, `"gaps": [`) ||
+		!strings.Contains(wire, `"region": "us-east-1"`) || !strings.Contains(wire, `"warning": "us-east-1: cloudformation stacks: AccessDenied"`) {
+		t.Errorf("the report's JSON:\n%s", wire)
+	}
+	if _, err := footprint.Decode(strings.NewReader(wire)); err != nil {
+		t.Errorf("footprint.Decode no longer reads the report: %v", err)
+	}
+	_, err := readTeardownPlan(strings.NewReader(wire), "-")
+	if err == nil || !strings.Contains(err.Error(), "incomplete, so it is held") || !strings.Contains(err.Error(), gap.Warning) ||
+		!strings.Contains(err.Error(), "Nothing was re-checked or deleted") {
+		t.Errorf("a plan with a gap: %v, want it refused, naming the gap", err)
+	}
+	// An older spawn's report has no "gaps": it cannot say it is complete.
+	var old bytes.Buffer
+	if err := json.NewEncoder(&old).Encode(rep); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readTeardownPlan(&old, "-"); err == nil || !strings.Contains(err.Error(), "older than this one") {
+		t.Errorf("a plan with no gaps key: %v, want it refused", err)
+	}
+	// None: read as before.
+	buf.Reset()
+	if err := writeFootprintJSON(&buf, rep, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), `"gaps": []`) {
+		t.Errorf("no gaps is not an empty array:\n%s", buf.String())
+	}
+	if got, err := readTeardownPlan(&buf, "-"); err != nil || got.Account != tdAcct {
+		t.Errorf("a complete plan: %+v, %v", got, err)
 	}
 }
