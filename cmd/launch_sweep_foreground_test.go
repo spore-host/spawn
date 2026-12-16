@@ -385,6 +385,8 @@ var foregroundDispositions = map[string]foregroundDisposition{
 		prereq: func(c *aws.LaunchConfig) { c.NoPublicIP, c.SubnetID = true, "subnet-1" }},
 	"AllowBlockPublicAccess": {direct: whyDirect + " (its VPC Block Public Access check launches past what BPA blocks, #1691); " +
 		"the CLI checks each member first (preflightSweepBlockPublicAccess)"},
+	"BlockPublicAccessRemedies": {direct: whyDirect + " (its VPC Block Public Access check names only these ways out, #1702); " +
+		"a sweep member, like `spawn launch`, can take every one, so the sweep leaves it unset"},
 	"AllowMissingEndpoints": {direct: whyDirect + " (--no-public-ip's subnet check launches past what is missing, #1433)", prereq: func(c *aws.LaunchConfig) {
 		c.NoPublicIP, c.SubnetID = true, "subnet-1"
 	}},

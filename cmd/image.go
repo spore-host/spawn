@@ -216,7 +216,7 @@ func runImageImport(cmd *cobra.Command, args []string) error {
 	// minute import. Checked first, so a refusal costs nothing.
 	if !imageImportNoWarm {
 		if err := preflightBlockPublicAccess(ctx, awsClient, &aws.LaunchConfig{Region: imageImportRegion, InstanceType: imageImportWarmType,
-			TargetOS: "windows", AllowBlockPublicAccess: allowBlockPublicAccess}, os.Stderr); err != nil {
+			TargetOS: "windows", AllowBlockPublicAccess: allowBlockPublicAccess, BlockPublicAccessRemedies: warmSeedRemedies}, os.Stderr); err != nil {
 			return err
 		}
 	}
@@ -541,8 +541,10 @@ func buildWarmAMI(ctx context.Context, awsClient *aws.Client, region, name, vers
 		Name:               name + "-warmseed",
 		TTL:                "3h", // safety backstop: reaper kills the seed if we crash
 		Tags:               map[string]string{"spawn:purpose": "warm-build-seed"},
-		// --allow-block-public-access (#1691).
-		AllowBlockPublicAccess: allowBlockPublicAccess,
+		// --allow-block-public-access (#1691), and the warm seed's remedies
+		// (#1702).
+		AllowBlockPublicAccess:    allowBlockPublicAccess,
+		BlockPublicAccessRemedies: warmSeedRemedies,
 	})
 	if err != nil {
 		prog.Error("Launching warm-build seed instance", err)

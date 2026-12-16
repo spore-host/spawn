@@ -74,6 +74,9 @@ type fakeEC2 struct {
 	// both, as an identity without the grant is.
 	bpaMode, bpaExclusionsXML string
 	bpaDenied                 bool
+	// bpaNotAllowed answers ExclusionsAllowed not-allowed, as under an AWS
+	// Organizations declarative policy (#1702).
+	bpaNotAllowed bool
 	// defaultVPC answers DescribeVpcs with that default VPC.
 	defaultVPC string
 	// natGatewaySubnet, when set, answers DescribeNatGateways with nat-1 in
@@ -81,6 +84,11 @@ type fakeEC2 struct {
 	natGatewaySubnet string
 	// routeDenied refuses DescribeRouteTables.
 	routeDenied bool
+	// exclusionSubnetsDenied refuses a DescribeSubnets filtered by
+	// subnet-id: the read of each BPA exclusion's subnet's VPC (#1702).
+	exclusionSubnetsDenied bool
+	// stsDenied refuses GetCallerIdentity (#1702 review).
+	stsDenied bool
 }
 
 type fakeSubnet struct {
@@ -132,6 +140,11 @@ func (f *fakeEC2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	const ns = `xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"`
 	switch form.Get("Action") {
 	case "GetCallerIdentity":
+		if f.stsDenied {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<ErrorResponse><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>denied</Message></Error><RequestId>r</RequestId></ErrorResponse>`))
+			return
+		}
 		_, _ = w.Write([]byte(`<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult>` +
 			`<Arn>arn:aws:iam::123456789012:user/t</Arn><UserId>U</UserId><Account>123456789012</Account>` +
 			`</GetCallerIdentityResult><ResponseMetadata><RequestId>r</RequestId></ResponseMetadata></GetCallerIdentityResponse>`))
@@ -192,13 +205,26 @@ func (f *fakeEC2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			form.Get("InstanceType.1") + `</instanceType><memoryInfo><sizeInMiB>` + f.memMiB + `</sizeInMiB></memoryInfo></item></instanceTypeSet></DescribeInstanceTypesResponse>`))
 	case "DescribeSubnets":
 		want := map[string]string{}
+		ids := map[string]bool{} // a subnet-id filter's values
 		for i := 1; form.Get(fmt.Sprintf("Filter.%d.Name", i)) != ""; i++ {
-			want[form.Get(fmt.Sprintf("Filter.%d.Name", i))] = form.Get(fmt.Sprintf("Filter.%d.Value.1", i))
+			name := form.Get(fmt.Sprintf("Filter.%d.Name", i))
+			want[name] = form.Get(fmt.Sprintf("Filter.%d.Value.1", i))
+			for j := 1; name == "subnet-id" && form.Get(fmt.Sprintf("Filter.%d.Value.%d", i, j)) != ""; j++ {
+				ids[form.Get(fmt.Sprintf("Filter.%d.Value.%d", i, j))] = true
+			}
+		}
+		if _, ok := want["subnet-id"]; ok && f.exclusionSubnetsDenied {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<Response><Errors><Error><Code>UnauthorizedOperation</Code><Message>denied</Message></Error></Errors><RequestID>r</RequestID></Response>`))
+			return
 		}
 		var b bytes.Buffer
 		b.WriteString(`<DescribeSubnetsResponse ` + ns + `><requestId>r</requestId><subnetSet>`)
 		for _, sn := range f.subnets {
 			if v := form.Get("SubnetId.1"); v != "" && v != sn.id {
+				continue
+			}
+			if len(ids) > 0 && !ids[sn.id] {
 				continue
 			}
 			if v, ok := want["vpc-id"]; ok && v != sn.vpc {
@@ -269,10 +295,14 @@ func (f *fakeEC2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if mode == "" {
 			mode = BPAModeOff
 		}
+		allowed, managedBy := "allowed", "account"
+		if f.bpaNotAllowed {
+			allowed, managedBy = "not-allowed", "declarative-policy"
+		}
 		// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, go.lang.security.injection.raw-html-format.raw-html-format -- test fixture: a fake EC2 Query API answering the SDK in XML, not HTML served to a browser
 		_, _ = w.Write([]byte(`<DescribeVpcBlockPublicAccessOptionsResponse ` + ns + `><requestId>r</requestId><vpcBlockPublicAccessOptions>` +
 			`<awsRegion>us-west-2</awsRegion><internetGatewayBlockMode>` + mode + `</internetGatewayBlockMode><state>update-complete</state>` +
-			`<exclusionsAllowed>allowed</exclusionsAllowed><managedBy>account</managedBy></vpcBlockPublicAccessOptions></DescribeVpcBlockPublicAccessOptionsResponse>`))
+			`<exclusionsAllowed>` + allowed + `</exclusionsAllowed><managedBy>` + managedBy + `</managedBy></vpcBlockPublicAccessOptions></DescribeVpcBlockPublicAccessOptionsResponse>`))
 	case "DescribeVpcs":
 		var b bytes.Buffer
 		b.WriteString(`<DescribeVpcsResponse ` + ns + `><requestId>r</requestId><vpcSet>`)

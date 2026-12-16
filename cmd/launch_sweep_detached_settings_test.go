@@ -97,6 +97,8 @@ var detachedDispositions = map[string]detachedDisposition{
 		prereq: func(c *aws.LaunchConfig) { c.NoPublicIP, c.SubnetID = true, "subnet-1" }},
 	"AllowBlockPublicAccess": {why: "read only by the VPC Block Public Access check, which runs at --detach " +
 		"(detachedBootstrap.publicAccessOf, and privateNetOf for --no-public-ip, #1691)"},
+	"BlockPublicAccessRemedies": {why: "read only by the VPC Block Public Access check's messages, which run at --detach " +
+		"(#1702); a sweep member can take every remedy, so the sweep leaves it unset"},
 	"EBSKMSKeyID":     {refused: true, settings: true},
 	"FSxLustreCreate": {refused: true},
 	"FSxLustreRecall": {refused: true},

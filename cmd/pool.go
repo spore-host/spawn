@@ -332,7 +332,7 @@ var poolCreateCmd = &cobra.Command{
 		// into the default VPC. Before the bucket, the queue and the
 		// per-run instance profile, which a refusal at Launch would leave.
 		if err := preflightBlockPublicAccess(ctx, awsClient, &aws.LaunchConfig{Region: region, InstanceType: poolInstanceType,
-			AllowBlockPublicAccess: allowBlockPublicAccess}, os.Stderr); err != nil {
+			AllowBlockPublicAccess: allowBlockPublicAccess, BlockPublicAccessRemedies: defaultVPCOnlyRemedies}, os.Stderr); err != nil {
 			return err
 		}
 		account, err := awsClient.GetAccountID(ctx)
@@ -401,18 +401,20 @@ var poolCreateCmd = &cobra.Command{
 // EBS volume until the TTL.
 func poolWorkerBaseConfig(region, ami, iamProfile, userData string) aws.LaunchConfig {
 	return aws.LaunchConfig{
-		// --allow-block-public-access (#1691).
-		AllowBlockPublicAccess: allowBlockPublicAccess,
-		InstanceType:           poolInstanceType,
-		Region:                 region,
-		AMI:                    ami,
-		IamInstanceProfile:     iamProfile,
-		Spot:                   poolSpot,
-		TTL:                    poolTTL,
-		IdleTimeout:            poolIdleTimeout.String(),
-		TerminateOnIdle:        true,
-		CostLimit:              poolCostLimit,
-		OnComplete:             "terminate",
+		// --allow-block-public-access (#1691), and this command's remedies
+		// (#1702): it has no --subnet-id or --no-public-ip.
+		AllowBlockPublicAccess:    allowBlockPublicAccess,
+		BlockPublicAccessRemedies: defaultVPCOnlyRemedies,
+		InstanceType:              poolInstanceType,
+		Region:                    region,
+		AMI:                       ami,
+		IamInstanceProfile:        iamProfile,
+		Spot:                      poolSpot,
+		TTL:                       poolTTL,
+		IdleTimeout:               poolIdleTimeout.String(),
+		TerminateOnIdle:           true,
+		CostLimit:                 poolCostLimit,
+		OnComplete:                "terminate",
 		// Tagged explicitly, like `spawn task run`, so on_complete never depends on
 		// provider-side defaulting (spawn#406). The worker script writes this file
 		// when the worker loop exits (buildPoolWorkerCommand, #1146).
