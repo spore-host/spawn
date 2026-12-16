@@ -145,28 +145,61 @@ func (r *sweepRoleRefusal) resumeText(sweepID string) string {
 // role it may not converge, or may not look at, is the role the sweep used
 // before #1537, and the sweep goes on with a warning, as it did then.
 func ensureSweepRole(ctx context.Context, cfg sdkaws.Config, accountID string, strict bool, out io.Writer) error {
-	warn := func(msg string) { fmt.Fprintf(os.Stderr, "⚠️  %s\n", msg) }
-	refuse := func(why string) error {
-		if strict {
-			return fmt.Errorf("%s in account %s: %s", sweepCrossAccountRoleName, accountID, why)
-		}
-		return detachedSweepRefusal(accountID, why)
+	r, err := checkSweepRole(ctx, cfg, accountID, strict)
+	if err != nil {
+		return err
 	}
+	return r.ensure(ctx, out)
+}
 
+// sweepRole is SpawnSweepCrossAccountRole in accountID once checkSweepRole has
+// cleared the account boundary: ensure creates it, or brings it up to date.
+type sweepRole struct {
+	cfg          sdkaws.Config
+	accountID    string
+	orchestrator string // the account whose orchestrator the role trusts
+	strict       bool
+}
+
+func (r *sweepRole) refuse(why string) error {
+	if r.strict {
+		return fmt.Errorf("%s in account %s: %s", sweepCrossAccountRoleName, r.accountID, why)
+	}
+	return detachedSweepRefusal(r.accountID, why)
+}
+
+// checkSweepRole is ensureSweepRole's account-boundary check (#1583), which
+// only reads: it resolves the orchestrator the role must trust and refuses
+// the role in, or trusting, an account it may never be in. Nothing is
+// written before it passes, not even the lifecycle lease's mark.
+func checkSweepRole(ctx context.Context, cfg sdkaws.Config, accountID string, strict bool) (*sweepRole, error) {
+	r := &sweepRole{cfg: cfg, accountID: accountID, strict: strict}
 	orchestrator, err := sweepOrchestratorAccount(ctx)
 	if err != nil {
-		return refuse(fmt.Sprintf("spawn could not resolve the account of the sweep orchestrator the role must trust (%v)", err))
+		return nil, r.refuse(fmt.Sprintf("spawn could not resolve the account of the sweep orchestrator the role must trust (%v)", err))
 	}
 	mgmt := func(ctx context.Context) (string, error) { return sweepRoleManagementAccount(ctx, cfg) }
 	if err := aws.CheckSweepRoleTrust(ctx, accountID, orchestrator, mgmt, sweepOrchestratorManagementAccount); err != nil {
-		return refuse("spawn will not create it: " + err.Error())
+		return nil, r.refuse("spawn will not create it: " + err.Error())
 	}
+	r.orchestrator = orchestrator
+	return r, nil
+}
 
-	lifecyclemark.Mark(ctx, cfg, lifecyclemark.ScopeGlobal) // before the role (spawn#1654)
-	res, err := aws.EnsureSweepCrossAccountRole(ctx, sweepRoleIAM(cfg), accountID, orchestrator, warn)
+// ensure marks the lease globally and creates or converges the role. A nil r
+// (no role to check, see checkDetachedSweepRole) ensures nothing.
+func (r *sweepRole) ensure(ctx context.Context, out io.Writer) error {
+	if r == nil {
+		return nil
+	}
+	warn := func(msg string) { fmt.Fprintf(os.Stderr, "⚠️  %s\n", msg) }
+	accountID, orchestrator := r.accountID, r.orchestrator
+
+	lifecyclemark.Mark(ctx, r.cfg, lifecyclemark.ScopeGlobal) // before the role (spawn#1654)
+	res, err := aws.EnsureSweepCrossAccountRole(ctx, sweepRoleIAM(r.cfg), accountID, orchestrator, warn)
 	switch {
 	case err == nil:
-	case strict:
+	case r.strict:
 		return fmt.Errorf("%s in account %s: %w", sweepCrossAccountRoleName, accountID, err)
 	case errors.Is(err, aws.ErrSweepRoleUnknown):
 		warn(fmt.Sprintf("could not confirm %s exists in account %s (%v); the sweep orchestrator needs it to launch the members",
@@ -178,7 +211,7 @@ func ensureSweepRole(ctx context.Context, cfg sdkaws.Config, accountID string, s
 			"credentials that may manage the role updates it", sweepCrossAccountRoleName, accountID, err))
 		return nil
 	default:
-		return refuse(fmt.Sprintf("the account has none, and spawn could not create it (%v)", err))
+		return r.refuse(fmt.Sprintf("the account has none, and spawn could not create it (%v)", err))
 	}
 
 	switch {
@@ -207,24 +240,47 @@ func oneLineJSON(doc string) string { return strings.Join(strings.Fields(doc), "
 // one the role may never be in, or there is no role and spawn could not
 // create it.
 func requireDetachedSweepRole(ctx context.Context, recordAccount string) error {
-	cfg, accountID, err := loadSweepRoleAccount(ctx)
+	r, err := checkDetachedSweepRole(ctx, recordAccount)
 	if err != nil {
 		return err
+	}
+	return r.ensure(ctx, os.Stderr)
+}
+
+// checkDetachedSweepRole is requireDetachedSweepRole's checks, which only
+// read: it says where the members launch, and clears the account boundary.
+// The role is nil, and nil to ensure, when the credentials are for another
+// account than recordAccount.
+func checkDetachedSweepRole(ctx context.Context, recordAccount string) (*sweepRole, error) {
+	cfg, accountID, err := loadSweepRoleAccount(ctx)
+	if err != nil {
+		return nil, err
 	}
 	// Before anything is created, say where the members launch (#1538).
 	fmt.Fprintln(os.Stderr, memberAccountLine(accountID, recordAccount, spawnconfig.ResolveComputeProfile()))
 	if recordAccount != "" && recordAccount != accountID {
 		fmt.Fprintf(os.Stderr, "⚠️  not checking %s: the sweep's members launch in account %s, and these credentials are for %s\n",
 			sweepCrossAccountRoleName, recordAccount, accountID)
-		return nil
+		return nil, nil
 	}
-	return ensureSweepRole(ctx, cfg, accountID, false, os.Stderr)
+	return checkSweepRole(ctx, cfg, accountID, false)
 }
 
-// requireResumedSweepRole is requireDetachedSweepRole for resuming the
-// detached sweep sweepID, whose refusal names the commands that resume it.
-func requireResumedSweepRole(ctx context.Context, recordAccount, sweepID string) error {
-	err := requireDetachedSweepRole(ctx, recordAccount)
+// checkResumedSweepRole is checkDetachedSweepRole for resuming the detached
+// sweep sweepID, whose refusal names the commands that resume it.
+func checkResumedSweepRole(ctx context.Context, recordAccount, sweepID string) (*sweepRole, error) {
+	r, err := checkDetachedSweepRole(ctx, recordAccount)
+	return r, resumeRoleError(err, sweepID)
+}
+
+// ensureResumedSweepRole ensures the role checkResumedSweepRole cleared, for
+// resuming sweepID.
+func ensureResumedSweepRole(ctx context.Context, r *sweepRole, sweepID string) error {
+	return resumeRoleError(r.ensure(ctx, os.Stderr), sweepID)
+}
+
+// resumeRoleError is err with a role refusal's remedy for resuming sweepID.
+func resumeRoleError(err error, sweepID string) error {
 	var r *sweepRoleRefusal
 	if errors.As(err, &r) {
 		return errors.New(r.resumeText(sweepID))

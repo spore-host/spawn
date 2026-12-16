@@ -601,34 +601,47 @@ func resumeSweepDetached(ctx context.Context, sweepID string) error {
 		return err
 	}
 
+	// Every refusal that can be decided before the lease's mark is decided
+	// before it, with reads only (spawn#1675 review). A mark has no undo: a
+	// resume that stops after it leaves spawn marked active, holding off an
+	// idle teardown for the hour a pulse lasts, while nothing runs.
+	//
+	// The orchestrator relaunches through SpawnSweepCrossAccountRole: the same
+	// account-boundary check a detached launch makes first (#1535, #1583). A
+	// resume with credentials for an account the role may never be in, or
+	// trust, writes nothing there, not even the lease.
+	role, err := checkResumedSweepRole(ctx, state.AWSAccountID, sweepID)
+	if err != nil {
+		return err
+	}
+	// The CLI IAM flags' profile may have been deleted as idle since the sweep
+	// last ran (#1385). One that is gone and cannot be rebuilt refuses here.
+	profileClient := func(ctx context.Context) (resumeProfileEnsurer, error) { return computeClient(ctx) }
+	profile, err := checkDetachedResumeProfile(ctx, sweepID, profileClient)
+	if err != nil {
+		return err
+	}
+
 	// Leave no trace (spawn#1675): mark spawn active in the compute account,
 	// in every region the orchestrator may launch in and globally, before
 	// anything is re-created or it is re-invoked. A sweep resumed here may be
 	// FAILED or CANCELLED, which the reaper's account-idle sweep counts as
 	// finished, so without the mark nothing would make the relaunches wait
 	// for a teardown of those regions, or a teardown wait for them.
-	//
-	// Before the role check, not after: a mark waits (up to lifecycle's 10
-	// minutes) for a teardown that holds the lease, and whatever was checked
-	// before that wait may be gone after it. Checked after it, a role that is
-	// gone is re-created, or the resume stops before the orchestrator is
-	// invoked to launch through a role it cannot assume.
 	if markCfg, scopes := detachedResumeLeaseScopes(ctx, state, params, computeClient); len(scopes) > 0 {
 		lifecyclemark.Mark(ctx, markCfg, scopes...)
 	}
 
-	// The orchestrator relaunches through SpawnSweepCrossAccountRole: the same
-	// check a detached launch makes, before anything is re-created or
-	// re-invoked (#1535). It re-creates the role if it is missing.
-	if err := requireResumedSweepRole(ctx, state.AWSAccountID, sweepID); err != nil {
+	// After the mark, not before: a mark waits (up to lifecycle's 10 minutes)
+	// for a teardown that holds the lease, and the role or the profile may be
+	// gone after that wait: a teardown reaps idle spawn-instance-* profiles
+	// (the role is not in its footprint today, but the order holds if it
+	// joins). Each is re-created if it is gone. A failure here is the one kind
+	// that leaves the pulse, as a launch that fails after its mark does.
+	if err := ensureResumedSweepRole(ctx, role, sweepID); err != nil {
 		return err
 	}
-
-	// The CLI IAM flags' profile may have been deleted as idle since the sweep
-	// last ran (#1385): re-create it before the orchestrator launches with it.
-	if err := ensureDetachedResumeProfile(ctx, sweepID, func(ctx context.Context) (resumeProfileEnsurer, error) {
-		return computeClient(ctx)
-	}); err != nil {
+	if err := ensureDetachedResumeProfile(ctx, profile); err != nil {
 		return err
 	}
 
@@ -652,7 +665,7 @@ func resumeSweepDetached(ctx context.Context, sweepID string) error {
 // sweep's uploaded params, nil when they could not be read.
 //
 // The members launch in the record's account. Credentials for another
-// account cannot mark that account's lease (requireDetachedSweepRole has
+// account cannot mark that account's lease (checkResumedSweepRole has
 // already said whose they are), so then nothing is marked, and spawn's
 // diagnostic log says so, as it does for a failed mark: the lease never
 // stops a launch, and never prints to the user.

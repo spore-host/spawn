@@ -32,11 +32,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   region could run while the orchestrator relaunched members there. Now the
   resume marks, in the compute account, the sweep's region, each region it
   had members or queued members in, each egress proxy's region, every
-  region its uploaded params name when they can be read, and global. It
-  marks before it checks `SpawnSweepCrossAccountRole`, re-creates the
-  instance profile and invokes the orchestrator. The mark can wait for a
-  teardown, so the role is checked after that wait: a role that's gone by
-  then is re-created before the orchestrator is invoked.
+  region its uploaded params name when they can be read, and global.
+  - **Order:** first the checks that only read. A resume in an account
+    `SpawnSweepCrossAccountRole` may never be in is refused, as a detached
+    launch is, and so is one whose instance profile is gone and can't be
+    re-created. Neither writes anything, not even the lease. Then the
+    mark. Then the role and the profile are checked again and re-created
+    if they're gone, because the mark can wait for a teardown. Then the
+    orchestrator is invoked.
+  - A resume that stops after the mark (the role or profile is gone after
+    the wait and can't be re-created) leaves spawn marked active for up to
+    an hour, as a launch that fails after its mark does. That only delays
+    an idle teardown of those regions.
   - **What you'll notice:** usually nothing. If a teardown holds the lease
     in one of those regions, the resume waits for it, up to 10 minutes,
     and says so on stderr after 30 seconds, as a launch does.

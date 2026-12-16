@@ -324,7 +324,14 @@ func TestDetachedResume_RecreatesRecordedRole(t *testing.T) {
 	}
 	iam := &fakeProfileIAM{exists: map[string]bool{}}
 	client := func(context.Context) (resumeProfileEnsurer, error) { return iam, nil }
-	if err := ensureDetachedResumeProfile(context.Background(), "det", client); err != nil {
+	p, err := checkDetachedResumeProfile(context.Background(), "det", client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(iam.created) != 0 {
+		t.Fatalf("the check re-created %+v; it only reads", iam.created)
+	}
+	if err := ensureDetachedResumeProfile(context.Background(), p); err != nil {
 		t.Fatal(err)
 	}
 	if len(iam.created) != 1 || !reflect.DeepEqual(iam.created[0], orig) {
@@ -333,8 +340,12 @@ func TestDetachedResume_RecreatesRecordedRole(t *testing.T) {
 	// No record: nothing is called.
 	calls := 0
 	none := func(context.Context) (resumeProfileEnsurer, error) { calls++; return iam, nil }
-	if err := ensureDetachedResumeProfile(context.Background(), "unrecorded", none); err != nil || calls != 0 {
-		t.Fatalf("err=%v calls=%d for a sweep with no record", err, calls)
+	p, err = checkDetachedResumeProfile(context.Background(), "unrecorded", none)
+	if err != nil || calls != 0 || p != nil {
+		t.Fatalf("err=%v calls=%d profile=%v for a sweep with no record", err, calls, p)
+	}
+	if err := ensureDetachedResumeProfile(context.Background(), p); err != nil {
+		t.Fatalf("ensuring no profile: %v", err)
 	}
 }
 
@@ -387,5 +398,12 @@ func TestResumePathsReachTheIAMRecord(t *testing.T) {
 	before("runResume", "refuseOldCheckpointRoleDrift", "relaunchPending")
 	before("relaunchPending", "ensureResumeProfiles", "launchWithRollingQueue")
 	before("resumeSweepDetached", "ensureDetachedResumeProfile", "InvokeSweepOrchestrator")
+	// The read-only checks refuse before the lease's mark, which has no undo;
+	// the re-creation follows it, which may have waited out a teardown
+	// (spawn#1675).
+	before("resumeSweepDetached", "checkResumedSweepRole", "Mark")
+	before("resumeSweepDetached", "checkDetachedResumeProfile", "Mark")
+	before("resumeSweepDetached", "Mark", "ensureResumedSweepRole")
+	before("resumeSweepDetached", "Mark", "ensureDetachedResumeProfile")
 	before("launchSweepDetached", "saveDetachedIAMRecord", "UploadParamsToS3")
 }

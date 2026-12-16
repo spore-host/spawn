@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
@@ -40,6 +41,8 @@ type resumeAWS struct {
 	// atInvoke, when set, is recorded in the sequence as the orchestrator is
 	// invoked: what held then.
 	atInvoke func() string
+	// profileGone, when set, says IAM has no instance profile of any name.
+	profileGone func() bool
 }
 
 func (f *resumeAWS) add(s string) {
@@ -59,6 +62,17 @@ func (f *resumeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case action == "GetCallerIdentity":
 		w.Header().Set("Content-Type", "text/xml")
 		_, _ = io.WriteString(w, `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:user/test</Arn><UserId>AIDATEST</UserId><Account>123456789012</Account></GetCallerIdentityResult><ResponseMetadata><RequestId>t</RequestId></ResponseMetadata></GetCallerIdentityResponse>`)
+	case action == "GetInstanceProfile":
+		// The one profile there is: resumeTestProfile.
+		form, _ := url.ParseQuery(string(body))
+		f.add("iam:GetInstanceProfile " + form.Get("InstanceProfileName"))
+		w.Header().Set("Content-Type", "text/xml")
+		if f.profileGone != nil && f.profileGone() || form.Get("InstanceProfileName") != resumeTestProfile {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `<ErrorResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><Error><Type>Sender</Type><Code>NoSuchEntity</Code><Message>Instance Profile cannot be found.</Message></Error><RequestId>t</RequestId></ErrorResponse>`)
+			return
+		}
+		_, _ = io.WriteString(w, `<GetInstanceProfileResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><GetInstanceProfileResult><InstanceProfile><InstanceProfileName>spawn-instance-mine</InstanceProfileName><Roles><member><RoleName>spawn-instance-mine</RoleName></member></Roles></InstanceProfile></GetInstanceProfileResult><ResponseMetadata><RequestId>t</RequestId></ResponseMetadata></GetInstanceProfileResponse>`)
 	case action == "DynamoDB_20120810.GetItem":
 		f.add("dynamodb:GetItem")
 		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
@@ -75,6 +89,10 @@ func (f *resumeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"__type":"AccessDeniedException","message":"not in this fake"}`)
 	}
 }
+
+// resumeTestProfile is the instance profile resumeAWS knows (spelled out in
+// its answer, which is a constant).
+const resumeTestProfile = "spawn-instance-mine"
 
 // ddbWire is av as DynamoDB's JSON wire format.
 func ddbWire(t *testing.T, av ddbtypes.AttributeValue) any {
@@ -133,6 +151,13 @@ type leaseResume struct {
 	// onLease runs as a mark reaches the lease table in region, as a
 	// teardown that held the lease would finish then.
 	onLease func(region string)
+	// managementAccount is the compute account's Organization's management
+	// account ("": none).
+	managementAccount string
+	// iamRecord is the sweep's local IAM record (nil: none), and profileGone,
+	// when set, says IAM has no profile by its name.
+	iamRecord   *SweepIAMRole
+	profileGone func() bool
 }
 
 // resumeDetached is resumeDetachedWithLease with the role and the lease's
@@ -156,8 +181,13 @@ func resumeDetached(t *testing.T, rec *sweep.SweepRecord, o leaseResume) leaseRu
 	if err != nil {
 		t.Fatal(err)
 	}
+	if o.iamRecord != nil {
+		if err := saveDetachedIAMRecord(rec.SweepID, o.iamRecord); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var run leaseRun
-	f := &resumeAWS{record: map[string]any{}, seq: &run.seq}
+	f := &resumeAWS{record: map[string]any{}, seq: &run.seq, profileGone: o.profileGone}
 	for k, v := range item {
 		f.record[k] = ddbWire(t, v)
 	}
@@ -175,6 +205,9 @@ func resumeDetached(t *testing.T, rec *sweep.SweepRecord, o leaseResume) leaseRu
 		role = &roleIAMFake{}
 	}
 	stubSweepRoleIAM(t, role)
+	if o.managementAccount != "" {
+		sweepRoleManagementAccount = func(context.Context, awssdk.Config) (string, error) { return o.managementAccount, nil }
+	}
 	f.atInvoke = func() string {
 		role.mu.Lock()
 		defer role.mu.Unlock()
@@ -437,5 +470,87 @@ func TestDetachedResumeStopsWhenTheRoleIsGoneAfterTheLeaseWait(t *testing.T) {
 	}
 	if strings.Contains(run.err.Error(), "--no-detach") {
 		t.Errorf("refusal %q tells a detached resume to use --no-detach, which has no checkpoint to resume from", run.err)
+	}
+}
+
+// The account boundary comes before the lease (spawn#1675 review): a resume
+// with credentials for an account SpawnSweepCrossAccountRole may never be in
+// (here the compute account is its Organization's management account), the
+// account the sweep's record names, refuses as a detached launch does, and
+// writes nothing there first, not even a lease table in any region.
+func TestDetachedResumeMakesNoLifecycleCallInAForbiddenAccount(t *testing.T) {
+	role := &roleIAMFake{}
+	run := resumeDetached(t, failedResumeRecord(), leaseResume{role: role, managementAccount: "123456789012"})
+	if !isRoleRefusal(run.err) || !strings.Contains(run.err.Error(), "spawn will not create it") {
+		t.Fatalf("resume error %v, want the account-boundary refusal", run.err)
+	}
+	for _, s := range run.seq {
+		if strings.HasPrefix(s, "lease ") || strings.HasPrefix(s, "lambda:") {
+			t.Errorf("the resume reached %q in a forbidden account (calls: %v)", s, run.seq)
+		}
+	}
+	if len(run.tables) != 0 || run.debug != "" {
+		t.Errorf("the lease was touched in %d regions (log %q)", len(run.tables), run.debug)
+	}
+	if ops := role.allOps(); len(ops) != 0 {
+		t.Errorf("IAM calls %v in a forbidden account", ops)
+	}
+}
+
+// A refusal that can be decided before the lease's mark is decided before it
+// (spawn#1675 review). A mark has no undo: one followed by a refusal left
+// spawn marked active in every region the sweep may launch in, holding off
+// their idle teardowns for the hour a pulse lasts, while nothing ran. Here
+// the sweep's profile came from --instance-profile and is gone, so spawn
+// cannot re-create it, and the resume stops before it marks anything.
+func TestDetachedResumeRefusesAGoneProfileBeforeTheMark(t *testing.T) {
+	const profile = resumeTestProfile
+	run := resumeDetached(t, failedResumeRecord(), leaseResume{
+		iamRecord:   &SweepIAMRole{Profile: profile, Verbatim: true, Flags: "--instance-profile " + profile},
+		profileGone: func() bool { return true },
+	})
+	if run.err == nil || !strings.Contains(run.err.Error(), "instance profile "+profile+" no longer exists") {
+		t.Fatalf("resume error %v, want the gone profile's refusal", run.err)
+	}
+	if !slices.Contains(run.seq, "iam:GetInstanceProfile "+profile) {
+		t.Fatalf("the profile was never checked: %v", run.seq)
+	}
+	for _, s := range run.seq {
+		if strings.HasPrefix(s, "lease ") || strings.HasPrefix(s, "lambda:") {
+			t.Errorf("the resume reached %q before refusing a profile it could not re-create (calls: %v)", s, run.seq)
+		}
+	}
+	if len(run.tables) != 0 {
+		t.Errorf("spawn was marked active in %d regions by a resume that then refused", len(run.tables))
+	}
+}
+
+// The profile is checked again after the mark, which may have waited for a
+// teardown that reaped it: a profile there before the wait and gone after it
+// is found gone (here, and not re-creatable, so the resume stops before the
+// orchestrator is invoked). That failure is the kind that keeps the pulse.
+func TestDetachedResumeChecksTheProfileAgainAfterTheMark(t *testing.T) {
+	const profile = resumeTestProfile
+	var gone atomic.Bool
+	run := resumeDetached(t, failedResumeRecord(), leaseResume{
+		iamRecord:   &SweepIAMRole{Profile: profile, Verbatim: true, Flags: "--instance-profile " + profile},
+		onLease:     func(string) { gone.Store(true) },
+		profileGone: gone.Load,
+	})
+	if run.err == nil || !strings.Contains(run.err.Error(), "instance profile "+profile+" no longer exists") {
+		t.Fatalf("resume error %v, want the gone profile's refusal after the wait", run.err)
+	}
+	if run.invokedAt() >= 0 {
+		t.Errorf("the orchestrator was invoked with a profile deleted during the lease wait: %v", run.seq)
+	}
+	first, last := slices.Index(run.seq, "iam:GetInstanceProfile "+profile), -1
+	for i, s := range run.seq {
+		if s == "iam:GetInstanceProfile "+profile {
+			last = i
+		}
+	}
+	lease := slices.IndexFunc(run.seq, func(s string) bool { return strings.HasPrefix(s, "lease ") })
+	if first < 0 || lease < 0 || first > lease || last < lease {
+		t.Errorf("want the profile checked before the mark and again after it: %v", run.seq)
 	}
 }
