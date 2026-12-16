@@ -601,22 +601,27 @@ func resumeSweepDetached(ctx context.Context, sweepID string) error {
 		return err
 	}
 
-	// The orchestrator relaunches through SpawnSweepCrossAccountRole: the same
-	// check a detached launch makes, before anything is re-created or
-	// re-invoked (#1535).
-	if err := requireDetachedSweepRole(ctx, state.AWSAccountID); err != nil {
-		return err
-	}
-
 	// Leave no trace (spawn#1675): mark spawn active in the compute account,
 	// in every region the orchestrator may launch in and globally, before
-	// anything is re-created or it is re-invoked, as launchSweepDetached does
-	// after the same role check. A sweep resumed here may be FAILED or
-	// CANCELLED, which the reaper's account-idle sweep counts as finished, so
-	// without the mark nothing would make the relaunches wait for a teardown
-	// of those regions, or a teardown wait for them.
+	// anything is re-created or it is re-invoked. A sweep resumed here may be
+	// FAILED or CANCELLED, which the reaper's account-idle sweep counts as
+	// finished, so without the mark nothing would make the relaunches wait
+	// for a teardown of those regions, or a teardown wait for them.
+	//
+	// Before the role check, not after: a mark waits (up to lifecycle's 10
+	// minutes) for a teardown that holds the lease, and whatever was checked
+	// before that wait may be gone after it. Checked after it, a role that is
+	// gone is re-created, or the resume stops before the orchestrator is
+	// invoked to launch through a role it cannot assume.
 	if markCfg, scopes := detachedResumeLeaseScopes(ctx, state, params, computeClient); len(scopes) > 0 {
 		lifecyclemark.Mark(ctx, markCfg, scopes...)
+	}
+
+	// The orchestrator relaunches through SpawnSweepCrossAccountRole: the same
+	// check a detached launch makes, before anything is re-created or
+	// re-invoked (#1535). It re-creates the role if it is missing.
+	if err := requireResumedSweepRole(ctx, state.AWSAccountID, sweepID); err != nil {
+		return err
 	}
 
 	// The CLI IAM flags' profile may have been deleted as idle since the sweep

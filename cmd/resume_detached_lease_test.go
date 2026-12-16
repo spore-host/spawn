@@ -37,6 +37,9 @@ type resumeAWS struct {
 	mu     sync.Mutex
 	record map[string]any // the sweep record, as DynamoDB's wire JSON
 	seq    *[]string
+	// atInvoke, when set, is recorded in the sequence as the orchestrator is
+	// invoked: what held then.
+	atInvoke func() string
 }
 
 func (f *resumeAWS) add(s string) {
@@ -61,6 +64,9 @@ func (f *resumeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
 		_ = json.NewEncoder(w).Encode(map[string]any{"Item": f.record})
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/invocations"):
+		if f.atInvoke != nil {
+			f.add("at invoke: " + f.atInvoke())
+		}
 		f.add("lambda:Invoke " + r.URL.Path)
 		w.WriteHeader(http.StatusAccepted)
 	default:
@@ -116,6 +122,24 @@ type leaseRun struct {
 // a fake, made faulty by leaseErr when it is set.
 func resumeDetachedWithLease(t *testing.T, rec *sweep.SweepRecord, pf *ParamFileFormat, leaseErr error) leaseRun {
 	t.Helper()
+	return resumeDetached(t, rec, leaseResume{pf: pf, leaseErr: leaseErr})
+}
+
+// leaseResume is what resumeDetached runs a resume with.
+type leaseResume struct {
+	pf       *ParamFileFormat // the uploaded params; nil: unreadable
+	leaseErr error            // every lease table's fault, when set
+	role     *roleIAMFake     // SpawnSweepCrossAccountRole's IAM; nil: the role exists
+	// onLease runs as a mark reaches the lease table in region, as a
+	// teardown that held the lease would finish then.
+	onLease func(region string)
+}
+
+// resumeDetached is resumeDetachedWithLease with the role and the lease's
+// timing in the test's hands.
+func resumeDetached(t *testing.T, rec *sweep.SweepRecord, o leaseResume) leaseRun {
+	t.Helper()
+	pf, leaseErr := o.pf, o.leaseErr
 	dir := isolateAWSEnv(t)
 	withLogDir(t, false)
 	t.Setenv("HOME", dir)
@@ -146,12 +170,27 @@ func resumeDetachedWithLease(t *testing.T, rec *sweep.SweepRecord, pf *ParamFile
 	} else {
 		stubDetachedParams(t, pf, nil)
 	}
-	stubSweepRoleIAM(t, &roleIAMFake{})
+	role := o.role
+	if role == nil {
+		role = &roleIAMFake{}
+	}
+	stubSweepRoleIAM(t, role)
+	f.atInvoke = func() string {
+		role.mu.Lock()
+		defer role.mu.Unlock()
+		if role.created || role.err == nil {
+			return "role present"
+		}
+		return "role missing"
+	}
 
 	run.tables = map[string]*lifecycletest.Fake{}
 	var debug, userOut, stdLog bytes.Buffer
 	restore := lifecyclemark.Override(func(_ awssdk.Config, region string) (lifecycle.API, error) {
 		f.add("lease " + region)
+		if o.onLease != nil {
+			o.onLease(region)
+		}
 		fk, ok := run.tables[region]
 		if !ok {
 			fk = lifecycletest.New()
@@ -335,5 +374,68 @@ func TestDetachedResumeRegions(t *testing.T) {
 				t.Errorf("detachedResumeRegions = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// A mark waits for a teardown that holds the lease, up to lifecycle's 10
+// minutes, and what was true before the wait may not be after it. The resume
+// checks SpawnSweepCrossAccountRole after its mark, not before (spawn#1675
+// review): here a teardown deletes the role while the resume's mark waits,
+// and the role is re-created before the orchestrator is invoked to launch
+// through it. Checked before the mark, the role passed, and the orchestrator
+// was invoked with no role to assume, every relaunch failing while the user
+// read "Sweep resumed in detached mode!".
+func TestDetachedResumeChecksTheRoleAfterTheLeaseWait(t *testing.T) {
+	role := &roleIAMFake{}
+	var deleted bool
+	run := resumeDetached(t, failedResumeRecord(), leaseResume{role: role, onLease: func(region string) {
+		// us-west-2 is a region only the resume's own mark of the sweep's
+		// regions reaches; the role's provisioning marks global alone.
+		if region == "us-west-2" && !deleted {
+			deleted = true
+			_, _ = role.DeleteRole(context.Background(), nil)
+		}
+	}})
+	if !deleted {
+		t.Fatalf("the resume never marked us-west-2: %v", run.seq)
+	}
+	if run.err != nil {
+		t.Fatalf("resume: %v", run.err)
+	}
+	inv := run.invokedAt()
+	if inv < 1 {
+		t.Fatalf("the orchestrator was not re-invoked: %v", run.seq)
+	}
+	if run.seq[inv-1] != "at invoke: role present" {
+		t.Errorf("the orchestrator was invoked with %s, deleted during the lease wait (calls: %v, IAM: %v)",
+			sweepCrossAccountRoleName, run.seq, role.allOps())
+	}
+	if !slices.Contains(role.allOps(), "CreateRole") {
+		t.Errorf("the deleted role was not re-created: IAM %v", role.allOps())
+	}
+}
+
+// When the role is gone after the wait and cannot be re-created, the resume
+// stops before the orchestrator is invoked, and says what to run.
+func TestDetachedResumeStopsWhenTheRoleIsGoneAfterTheLeaseWait(t *testing.T) {
+	role := &roleIAMFake{createErr: errCreateRoleDenied}
+	run := resumeDetached(t, failedResumeRecord(), leaseResume{role: role, onLease: func(region string) {
+		if region == "us-west-2" {
+			_, _ = role.DeleteRole(context.Background(), nil)
+		}
+	}})
+	if run.invokedAt() >= 0 {
+		t.Fatalf("the orchestrator was invoked with no %s: %v", sweepCrossAccountRoleName, run.seq)
+	}
+	if !isRoleRefusal(run.err) {
+		t.Fatalf("resume error %v, want the role refusal", run.err)
+	}
+	for _, want := range []string{"spawn sweep setup", "spawn resume --sweep-id sweep-resume-lease --detach", "not re-invoked"} {
+		if !strings.Contains(run.err.Error(), want) {
+			t.Errorf("refusal %q does not say %q", run.err, want)
+		}
+	}
+	if strings.Contains(run.err.Error(), "--no-detach") {
+		t.Errorf("refusal %q tells a detached resume to use --no-detach, which has no checkpoint to resume from", run.err)
 	}
 }

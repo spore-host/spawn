@@ -33,9 +33,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resume marks, in the compute account, the sweep's region, each region it
   had members or queued members in, each egress proxy's region, every
   region its uploaded params name when they can be read, and global. It
-  marks after the `SpawnSweepCrossAccountRole` check and before the
-  instance profile is re-created and the orchestrator invoked, as the
-  launch does.
+  marks before it checks `SpawnSweepCrossAccountRole`, re-creates the
+  instance profile and invokes the orchestrator. The mark can wait for a
+  teardown, so the role is checked after that wait: a role that's gone by
+  then is re-created before the orchestrator is invoked.
   - **What you'll notice:** usually nothing. If a teardown holds the lease
     in one of those regions, the resume waits for it, up to 10 minutes,
     and says so on stderr after 30 seconds, as a launch does.
@@ -44,6 +45,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     does.
   - With credentials for another account than the sweep's, the resume
     marks nothing, logs why, and goes on as before.
+  - If the role is missing and spawn can't create it, the resume now says
+    to run `spawn sweep setup` with credentials that may create the role,
+    then `spawn resume --sweep-id <id> --detach`. It no longer points at
+    `--no-detach`, which a detached sweep can't resume with.
   - No IAM changes: the resume needs the lease actions the
     `spore-host/spawn-user-lifecycle` policy already grants, and
     `spawn sweep resume` could already call them.

@@ -112,9 +112,27 @@ func loadSweepRoleAccount(ctx context.Context) (sdkaws.Config, string, error) {
 // detachedSweepRefusal is the error a detached sweep stops with when the role
 // cannot be had, before anything is created.
 func detachedSweepRefusal(accountID, why string) error {
-	return fmt.Errorf("a detached sweep needs %s in account %s, the role the sweep orchestrator launches every "+
-		"member through: %s. Nothing was created. Run the sweep with --no-detach to launch the members from "+
-		"this CLI instead", sweepCrossAccountRoleName, accountID, why)
+	return &sweepRoleRefusal{accountID: accountID, why: why}
+}
+
+// sweepRoleRefusal is detachedSweepRefusal's error. Its text is the launch's;
+// resumeText is a resume's, whose remedy is not --no-detach (a detached sweep
+// has no local checkpoint to resume from).
+type sweepRoleRefusal struct{ accountID, why string }
+
+func (r *sweepRoleRefusal) needs() string {
+	return fmt.Sprintf("a detached sweep needs %s in account %s, the role the sweep orchestrator launches every "+
+		"member through: %s", sweepCrossAccountRoleName, r.accountID, r.why)
+}
+
+func (r *sweepRoleRefusal) Error() string {
+	return r.needs() + ". Nothing was created. Run the sweep with --no-detach to launch the members from this CLI instead"
+}
+
+// resumeText is the refusal for resuming sweepID.
+func (r *sweepRoleRefusal) resumeText(sweepID string) string {
+	return fmt.Sprintf("%s. The orchestrator was not re-invoked, and nothing was re-created. Run `spawn sweep setup` "+
+		"with credentials that may create the role, then `spawn resume --sweep-id %s --detach`", r.needs(), sweepID)
 }
 
 // ensureSweepRole checks the account boundary and then ensures the role in
@@ -201,6 +219,17 @@ func requireDetachedSweepRole(ctx context.Context, recordAccount string) error {
 		return nil
 	}
 	return ensureSweepRole(ctx, cfg, accountID, false, os.Stderr)
+}
+
+// requireResumedSweepRole is requireDetachedSweepRole for resuming the
+// detached sweep sweepID, whose refusal names the commands that resume it.
+func requireResumedSweepRole(ctx context.Context, recordAccount, sweepID string) error {
+	err := requireDetachedSweepRole(ctx, recordAccount)
+	var r *sweepRoleRefusal
+	if errors.As(err, &r) {
+		return errors.New(r.resumeText(sweepID))
+	}
+	return err
 }
 
 // ── sweep setup / teardown ─────────────────────────────────────────────────
