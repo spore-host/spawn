@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refusal or warning the caller can take: `NoSubnetChoice`, `PublicIPOnly`,
   and `Also`, the caller's own. The messages, `BPACheck.Unknown` included,
   then name only those. The zero value names every one, as before.
-  `BPACheck.Remedies` carries them, and `BPAExclusion` gains
+  `LaunchConfig.SubnetChosen` marks a `SubnetID` that the caller didn't
+  name. `BPACheck.Remedies` carries the remedies, and `BPAExclusion` gains
   `SubnetVPCUnread` and `SubnetGone`, for an excluded subnet whose VPC
   couldn't be read, or that no longer exists.
 
@@ -156,9 +157,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   changing. That covers BPA settings being updated (`update-in-progress`),
   an exclusion being created, updated, deleted or disabled, one whose last
   change failed, and, where exclusions aren't allowed, one that isn't
-  `disable-complete` yet. It also covers a multi-EFA launch's subnet, which
-  spawn picks: an exclusion on another subnet you could launch into still
-  makes it a warning.
+  `disable-complete` yet. It also covers a subnet spawn picks for you
+  (`--efa --az`, `--vpc --az` without `--subnet-id`, and a multi-EFA
+  sweep member): an exclusion on another subnet you could launch into
+  still makes it a warning.
 
   Also:
   - If spawn can't read the VPC of a subnet that has an exclusion, the

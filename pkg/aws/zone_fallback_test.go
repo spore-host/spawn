@@ -540,6 +540,7 @@ func TestEveryPlacementLikeLaunchConfigFieldIsClassifiedForZoneFallback(t *testi
 		"RootVolumeSizeGiB":          "a size",
 		"DNSEndpoint":                "a DNS API URL",
 		"SpotInterruptionWebhookURL": "a URL",
+		"SubnetChosen":               "who chose SubnetID, which binds; read only by the BPA check (#1702)",
 	}
 	binding := map[string]bool{"AvailabilityZone": true, "SubnetID": true, "ReservationID": true, "CapacityBlock": true,
 		"PlacementGroup": true, "FSxLustreID": true, "NoPublicIP": true, "EFAEnabled": true, "EFAInterfaces": true}

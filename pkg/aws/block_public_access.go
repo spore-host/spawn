@@ -1154,7 +1154,8 @@ func (c *Client) CheckLaunchBlockPublicAccess(ctx context.Context, cfg LaunchCon
 	// resolveEFASubnet), not into a default subnet EC2 picks: judge that
 	// subnet (#1691 review). The choice is deterministic (most free IPs,
 	// ties to the lowest ID), so it is the one the launch makes.
-	chosen := false
+	// A subnet spawn chose, here or in the CLI's resolvers (useSubnetChoice).
+	chosen := cfg.SubnetChosen
 	if multiEFAWithoutSubnet(cfg) {
 		choice, err := c.SubnetInAZ(ctx, cfg.Region, cfg.AvailabilityZone, cfg.VPCID)
 		if err == nil {

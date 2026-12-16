@@ -1068,11 +1068,13 @@ func resolveVPCSubnet(ctx context.Context, api subnetInAZAPI, config *aws.Launch
 }
 
 // useSubnetChoice launches config into SubnetInAZ's choice and prints it, in
-// the one line every resolved subnet gets (#1389, #1410).
+// the one line every resolved subnet gets (#1389, #1410). It is marked
+// spawn's choice (SubnetChosen), so the VPC Block Public Access check does
+// not take it for one the caller named (#1702 review).
 func useSubnetChoice(config *aws.LaunchConfig, choice aws.SubnetChoice, out io.Writer) {
 	fmt.Fprintf(out, "using subnet %s (%s, %d free IPs) in %s\n",
 		choice.SubnetID, choice.AvailabilityZone, choice.FreeIPs, choice.VPCID)
-	config.SubnetID = choice.SubnetID
+	config.SubnetID, config.SubnetChosen = choice.SubnetID, true
 }
 
 // A launch with more than one EFA interface needs one subnet (#1410): the
@@ -1136,7 +1138,7 @@ func resolveSweepEFASubnets(ctx context.Context, api subnetInAZAPI, cfgs []*aws.
 		}
 		k := cfg.Region + "|" + cfg.AvailabilityZone + "|" + cfg.VPCID
 		if choice, ok := cache[k]; ok {
-			cfg.SubnetID = choice.SubnetID
+			cfg.SubnetID, cfg.SubnetChosen = choice.SubnetID, true
 			continue
 		}
 		choice, err := api.SubnetInAZ(ctx, cfg.Region, cfg.AvailabilityZone, cfg.VPCID)

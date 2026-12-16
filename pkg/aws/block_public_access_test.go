@@ -1859,3 +1859,17 @@ func TestAccountIDCachedKeepsOnlySTSAnswers(t *testing.T) {
 		t.Errorf("%d STS calls for two reads STS answered, want 1", n)
 	}
 }
+
+// #1702 review: a subnet the CLI's resolvers chose (useSubnetChoice sets
+// SubnetChosen) is spawn's choice too, though SubnetID is set before the
+// check: an exclusion on another default subnet leaves it a warning.
+func TestASubnetTheCLIChoseCountsOtherSubnetsExclusions(t *testing.T) {
+	f := bpaFake(BPAModeBlockIngress)
+	f.subnets = append(f.subnets, fakeSubnet{id: "subnet-d2", vpc: "vpc-def", az: "us-west-2b", free: 100})
+	f.bpaExclusionsXML = bpaExclusionXML("exclusion-d2", "arn:aws:ec2:us-west-2:123456789012:subnet/subnet-d2", BPAExclusionAllowBidirectional, "create-complete")
+	cfg := LaunchConfig{Region: pnRegion, SubnetID: "subnet-d1", SubnetChosen: true}
+	check, err := newFakeEC2Client(t, f).PreflightBlockPublicAccess(context.Background(), &cfg, io.Discard)
+	if err != nil || !check.Likely || !check.Target.chosen {
+		t.Errorf("a subnet the CLI chose, another excluded: %+v, %v; want a warning", check, err)
+	}
+}

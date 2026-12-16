@@ -405,9 +405,14 @@ func TestSweepResolvesMultiCardEFASubnetOncePerRegionAndAZ(t *testing.T) {
 		if w := "subnet-" + cfg.Region + "-" + cfg.AvailabilityZone; cfg.SubnetID != w {
 			t.Errorf("member %d: SubnetID %q, want %q", i, cfg.SubnetID, w)
 		}
+		// #1702 review: spawn's choice, a shared lookup's too, so the BPA
+		// check does not take it for one the row named.
+		if !cfg.SubnetChosen {
+			t.Errorf("member %d: SubnetChosen false for spawn's choice", i)
+		}
 	}
-	if cfgs[5].SubnetID != "" || cfgs[6].SubnetID != "subnet-0mine" {
-		t.Errorf("single-interface member got %q, explicit-subnet member got %q", cfgs[5].SubnetID, cfgs[6].SubnetID)
+	if cfgs[5].SubnetID != "" || cfgs[6].SubnetID != "subnet-0mine" || cfgs[6].SubnetChosen {
+		t.Errorf("single-interface member got %q, explicit-subnet member got %q (chosen %v)", cfgs[5].SubnetID, cfgs[6].SubnetID, cfgs[6].SubnetChosen)
 	}
 	if n := strings.Count(out.String(), "using subnet "); n != 3 {
 		t.Errorf("printed %d choices, want 3: %q", n, out.String())

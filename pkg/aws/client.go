@@ -272,6 +272,12 @@ type LaunchConfig struct {
 	// subnet, or launch without a public IP, says so here, so it is not told
 	// to use a flag it does not have.
 	BlockPublicAccessRemedies BPARemedies
+	// SubnetChosen: spawn chose SubnetID (SubnetInAZ's pick, for `--vpc
+	// --az` or a multi-EFA launch with no --subnet-id), not the caller. The
+	// VPC Block Public Access check then counts an exclusion on another
+	// subnet, one the caller could launch into instead, so it warns rather
+	// than refuses (#1702 review).
+	SubnetChosen bool
 	// BootstrapEgress is how a NoPublicIP launch reaches the few hosts outside
 	// AWS its bootstrap fetches from when the subnet has no NAT route (#1515):
 	// "" or [BootstrapEgressNone], not at all, so such a launch is refused; or

@@ -400,6 +400,7 @@ field LaunchConfig.SpawnVersion string
 field LaunchConfig.Spot bool
 field LaunchConfig.SpotInterruptionWebhookURL string
 field LaunchConfig.SpotMaxPrice string
+field LaunchConfig.SubnetChosen bool
 field LaunchConfig.SubnetID string
 field LaunchConfig.SweepID string
 field LaunchConfig.SweepIndex int
