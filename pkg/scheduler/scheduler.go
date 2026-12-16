@@ -75,7 +75,7 @@ func NewClientWithTableName(cfg aws.Config, lambdaARN, roleARN, accountID, table
 var ErrScheduleNotFound = errors.New("schedule not found")
 
 // target is the EventBridge target of schedule id. CreateSchedule and
-// UpdateScheduleStatus both send it: UpdateSchedule replaces the whole
+// updateScheduleInput both send it: UpdateSchedule replaces the whole
 // schedule, so a field one of them left out was dropped by the other.
 func (c *Client) target(id string) *schedulertypes.Target {
 	return &schedulertypes.Target{
@@ -243,13 +243,68 @@ func (c *Client) ListSchedulesByUser(ctx context.Context, userID string) ([]Sche
 	return schedules, nil
 }
 
-// UpdateScheduleStatus updates the status of a schedule
+// UpdateScheduleStatus updates the status of a schedule: ResumeSchedule for
+// ScheduleStatusActive, else its record takes status and its EventBridge
+// schedule is disabled.
 //
 // Resuming (ScheduleStatusActive) is allowed only from paused or active: a
 // cancelled or completed schedule's EventBridge schedule and params may be
 // gone, and re-activating its record would make it look like it could launch
 // again (FiringAt) when it cannot.
 func (c *Client) UpdateScheduleStatus(ctx context.Context, scheduleID string, status ScheduleStatus) error {
+	if status == ScheduleStatusActive {
+		return c.ResumeSchedule(ctx, scheduleID)
+	}
+	return c.disableSchedule(ctx, scheduleID, status)
+}
+
+// PauseSchedule is `spawn schedule pause`: the record goes to paused and the
+// EventBridge schedule is disabled, so it fires no more until ResumeSchedule.
+func (c *Client) PauseSchedule(ctx context.Context, scheduleID string) error {
+	return c.disableSchedule(ctx, scheduleID, ScheduleStatusPaused)
+}
+
+// ResumeSchedule is `spawn schedule resume`: a paused schedule's record goes
+// back to active and its EventBridge schedule is enabled, so it fires again
+// and scheduler-handler launches its sweeps. It is a separate write from the
+// pause's, setting ENABLED in its own request, so the lease gate in
+// internal/iamcoverage (TestEveryOrchestratorHandoffMarksTheLease) can tell a
+// write that makes a schedule fire from one that stops it.
+func (c *Client) ResumeSchedule(ctx context.Context, scheduleID string) error {
+	if err := c.setScheduleStatus(ctx, scheduleID, ScheduleStatusActive); err != nil {
+		return err
+	}
+	in, err := c.updateScheduleInput(ctx, scheduleID)
+	if err != nil {
+		return err
+	}
+	in.State = schedulertypes.ScheduleStateEnabled
+	if _, err := c.schedulerClient.UpdateSchedule(ctx, in); err != nil {
+		return fmt.Errorf("update eventbridge schedule state: %w", err)
+	}
+	return nil
+}
+
+// disableSchedule records status (paused, cancelled or completed) and
+// disables the EventBridge schedule.
+func (c *Client) disableSchedule(ctx context.Context, scheduleID string, status ScheduleStatus) error {
+	if err := c.setScheduleStatus(ctx, scheduleID, status); err != nil {
+		return err
+	}
+	in, err := c.updateScheduleInput(ctx, scheduleID)
+	if err != nil {
+		return err
+	}
+	in.State = schedulertypes.ScheduleStateDisabled
+	if _, err := c.schedulerClient.UpdateSchedule(ctx, in); err != nil {
+		return fmt.Errorf("update eventbridge schedule state: %w", err)
+	}
+	return nil
+}
+
+// setScheduleStatus writes status to the schedule's record. Resuming
+// (ScheduleStatusActive) is allowed only from paused or active.
+func (c *Client) setScheduleStatus(ctx context.Context, scheduleID string, status ScheduleStatus) error {
 	in := &dynamodb.UpdateItemInput{
 		TableName: aws.String(c.tableName),
 		Key: map[string]dynamodbtypes.AttributeValue{
@@ -281,23 +336,19 @@ func (c *Client) UpdateScheduleStatus(ctx context.Context, scheduleID string, st
 		}
 		return fmt.Errorf("update schedule status: %w", err)
 	}
+	return nil
+}
 
-	// Determine new EventBridge schedule state.
-	var ebState schedulertypes.ScheduleState
-	switch status {
-	case ScheduleStatusActive:
-		ebState = schedulertypes.ScheduleStateEnabled
-	case ScheduleStatusPaused, ScheduleStatusCancelled, ScheduleStatusCompleted:
-		ebState = schedulertypes.ScheduleStateDisabled
-	}
-
-	// Load DynamoDB record to reconstruct required EventBridge fields.
+// updateScheduleInput is the UpdateSchedule request for the schedule,
+// rebuilt from its record, with no State: UpdateSchedule replaces the whole
+// schedule, so it needs every field CreateSchedule set, and its caller says
+// whether it is enabled.
+func (c *Client) updateScheduleInput(ctx context.Context, scheduleID string) (*scheduler.UpdateScheduleInput, error) {
 	record, err := c.GetSchedule(ctx, scheduleID)
 	if err != nil {
-		return fmt.Errorf("load schedule for eventbridge update: %w", err)
+		return nil, fmt.Errorf("load schedule for eventbridge update: %w", err)
 	}
-
-	updateInput := &scheduler.UpdateScheduleInput{
+	in := &scheduler.UpdateScheduleInput{
 		Name:               aws.String(scheduleID),
 		Description:        aws.String(ScheduleDescriptionPrefix + record.ScheduleName),
 		ScheduleExpression: aws.String(record.ScheduleExpression),
@@ -306,19 +357,12 @@ func (c *Client) UpdateScheduleStatus(ctx context.Context, scheduleID string, st
 		},
 		Target:                c.target(scheduleID),
 		ActionAfterCompletion: scheduleActionAfterCompletion,
-		State:                 ebState,
 	}
 	if record.Timezone != "" {
-		updateInput.ScheduleExpressionTimezone = aws.String(record.Timezone)
+		in.ScheduleExpressionTimezone = aws.String(record.Timezone)
 	}
-	setEndDate(&updateInput.EndDate, record)
-
-	_, err = c.schedulerClient.UpdateSchedule(ctx, updateInput)
-	if err != nil {
-		return fmt.Errorf("update eventbridge schedule state: %w", err)
-	}
-
-	return nil
+	setEndDate(&in.EndDate, record)
+	return in, nil
 }
 
 // DeleteSchedule is `spawn schedule cancel`: the named deleter of everything

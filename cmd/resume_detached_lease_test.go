@@ -1,0 +1,339 @@
+package cmd
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	awssdk "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
+	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/smithy-go"
+	"github.com/spore-host/libs/lifecycle"
+	"github.com/spore-host/libs/lifecycle/lifecycletest"
+
+	"github.com/spore-host/spawn/pkg/egressproxy/sweepproxy"
+	"github.com/spore-host/spawn/pkg/lifecyclemark"
+	"github.com/spore-host/spawn/pkg/sweep"
+)
+
+// resumeAWS answers the AWS calls a detached resume makes beyond what the
+// tests stub: the caller's identity (account 123456789012), the sweep's
+// orchestration record (DynamoDB GetItem) and the orchestrator invocation
+// (Lambda Invoke). It records each, in order, in the sequence it shares with
+// the lifecycle lease, so a test can see which came first.
+type resumeAWS struct {
+	mu     sync.Mutex
+	record map[string]any // the sweep record, as DynamoDB's wire JSON
+	seq    *[]string
+}
+
+func (f *resumeAWS) add(s string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	*f.seq = append(*f.seq, s)
+}
+
+func (f *resumeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	action := r.Header.Get("X-Amz-Target")
+	if action == "" {
+		form, _ := url.ParseQuery(string(body))
+		action = form.Get("Action")
+	}
+	switch {
+	case action == "GetCallerIdentity":
+		w.Header().Set("Content-Type", "text/xml")
+		_, _ = io.WriteString(w, `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:user/test</Arn><UserId>AIDATEST</UserId><Account>123456789012</Account></GetCallerIdentityResult><ResponseMetadata><RequestId>t</RequestId></ResponseMetadata></GetCallerIdentityResponse>`)
+	case action == "DynamoDB_20120810.GetItem":
+		f.add("dynamodb:GetItem")
+		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
+		_ = json.NewEncoder(w).Encode(map[string]any{"Item": f.record})
+	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/invocations"):
+		f.add("lambda:Invoke " + r.URL.Path)
+		w.WriteHeader(http.StatusAccepted)
+	default:
+		f.add("unexpected " + action + " " + r.Method + " " + r.URL.Path)
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"__type":"AccessDeniedException","message":"not in this fake"}`)
+	}
+}
+
+// ddbWire is av as DynamoDB's JSON wire format.
+func ddbWire(t *testing.T, av ddbtypes.AttributeValue) any {
+	t.Helper()
+	switch v := av.(type) {
+	case *ddbtypes.AttributeValueMemberS:
+		return map[string]any{"S": v.Value}
+	case *ddbtypes.AttributeValueMemberN:
+		return map[string]any{"N": v.Value}
+	case *ddbtypes.AttributeValueMemberBOOL:
+		return map[string]any{"BOOL": v.Value}
+	case *ddbtypes.AttributeValueMemberNULL:
+		return map[string]any{"NULL": true}
+	case *ddbtypes.AttributeValueMemberL:
+		l := []any{}
+		for _, e := range v.Value {
+			l = append(l, ddbWire(t, e))
+		}
+		return map[string]any{"L": l}
+	case *ddbtypes.AttributeValueMemberM:
+		m := map[string]any{}
+		for k, e := range v.Value {
+			m[k] = ddbWire(t, e)
+		}
+		return map[string]any{"M": m}
+	}
+	t.Fatalf("ddbWire: unhandled attribute value %T", av)
+	return nil
+}
+
+// leaseRun is one detached resume against resumeAWS and a lifecycle lease of
+// lifecycletest fakes: what it returned, the order of its lease and AWS
+// calls, the fakes by table region, and what it logged and printed.
+type leaseRun struct {
+	err     error
+	seq     []string
+	tables  map[string]*lifecycletest.Fake
+	debug   string // lifecyclemark's diagnostic log
+	log     string // the standard log, spawn's diagnostic log
+	userOut string // lifecyclemark's user-visible output
+}
+
+// resumeDetachedWithLease runs resumeSweepDetached for rec, whose uploaded
+// params are pf (nil: unreadable), with every table of the lease answered by
+// a fake, made faulty by leaseErr when it is set.
+func resumeDetachedWithLease(t *testing.T, rec *sweep.SweepRecord, pf *ParamFileFormat, leaseErr error) leaseRun {
+	t.Helper()
+	dir := isolateAWSEnv(t)
+	withLogDir(t, false)
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIDTEST")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_MAX_ATTEMPTS", "1")
+	t.Setenv("SPAWN_INFRA_PROFILE", "")
+	t.Setenv("SPAWN_COMPUTE_PROFILE", "")
+	_ = os.Unsetenv("SPAWN_COMPUTE_PROFILE")
+
+	item, err := attributevalue.MarshalMap(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var run leaseRun
+	f := &resumeAWS{record: map[string]any{}, seq: &run.seq}
+	for k, v := range item {
+		f.record[k] = ddbWire(t, v)
+	}
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	t.Setenv("AWS_ENDPOINT_URL", srv.URL)
+
+	if pf == nil {
+		stubDetachedParams(t, nil, &smithy.GenericAPIError{Code: "AccessDenied", Message: "no s3:GetObject"})
+	} else {
+		stubDetachedParams(t, pf, nil)
+	}
+	stubSweepRoleIAM(t, &roleIAMFake{})
+
+	run.tables = map[string]*lifecycletest.Fake{}
+	var debug, userOut, stdLog bytes.Buffer
+	restore := lifecyclemark.Override(func(_ awssdk.Config, region string) (lifecycle.API, error) {
+		f.add("lease " + region)
+		fk, ok := run.tables[region]
+		if !ok {
+			fk = lifecycletest.New()
+			if leaseErr != nil {
+				fk.Err = func(string, any) error { return leaseErr }
+			}
+			run.tables[region] = fk
+		}
+		return fk, nil
+	}, &userOut, func(format string, args ...any) { fmt.Fprintf(&debug, format+"\n", args...) })
+	t.Cleanup(restore)
+	prevLog := log.Writer()
+	log.SetOutput(&stdLog)
+	t.Cleanup(func() { log.SetOutput(prevLog) })
+
+	_ = captureStderr(t, func() { run.err = resumeSweepDetached(context.Background(), rec.SweepID) })
+	run.debug, run.log, run.userOut = debug.String(), stdLog.String(), userOut.String()
+	return run
+}
+
+// marked reports whether the lease records spawn ACTIVE in scope.
+func (r leaseRun) marked(scope string) bool {
+	region := scope
+	if scope == lifecyclemark.ScopeGlobal {
+		region = lifecyclemark.ControlRegion
+	}
+	f := r.tables[region]
+	if f == nil {
+		return false
+	}
+	it := f.Item(lifecycle.TableName, lifecycle.ItemKey(lifecyclemark.Tool, scope))
+	s, ok := it["state"].(*ddbtypes.AttributeValueMemberS)
+	return ok && s.Value == string(lifecycle.StateActive)
+}
+
+// invokedAt is the index in the sequence of the orchestrator invocation, -1
+// if there was none.
+func (r leaseRun) invokedAt() int {
+	return slices.IndexFunc(r.seq, func(s string) bool { return strings.HasPrefix(s, "lambda:Invoke ") })
+}
+
+// failedResumeRecord is a multi-region detached sweep the orchestrator gave
+// up on: FAILED, which the reaper's account-idle sweep counts as finished
+// (lambda/ttl-reaper sweepFinished), with members left in two regions, a
+// member already launched in a third and an egress proxy in a fourth.
+func failedResumeRecord() *sweep.SweepRecord {
+	return &sweep.SweepRecord{
+		SweepID: "sweep-resume-lease", SweepName: "lease", Status: "FAILED",
+		AWSAccountID: "123456789012", Region: "us-east-1", TotalParams: 4, NextToLaunch: 1,
+		MultiRegion: true,
+		RegionStatus: map[string]*sweep.RegionProgress{
+			"us-east-1": {NextToLaunch: []int{1}},
+			"us-west-2": {NextToLaunch: []int{2, 3}},
+		},
+		Instances:     []sweep.SweepInstance{{Index: 0, Region: "eu-west-1", InstanceID: "i-0123456789abcdef0", State: "terminated"}},
+		EgressProxies: []sweepproxy.Target{{Region: "ap-south-1", VPCID: "vpc-0123456789abcdef0"}},
+	}
+}
+
+// A detached resume marks spawn active in the compute account's lifecycle
+// lease, in every region the orchestrator may relaunch in and globally,
+// before it re-invokes the orchestrator (spawn#1675), as a detached launch
+// does before its first invocation. The sweep here is FAILED, which the
+// reaper's account-idle sweep counts as finished: without the mark, a
+// teardown holding a region's lease would not be waited for, and would not
+// wait, while the orchestrator relaunches into that region.
+func TestDetachedResumeMarksTheLeaseBeforeTheOrchestrator(t *testing.T) {
+	pf := &ParamFileFormat{
+		Defaults: map[string]interface{}{"region": "us-east-1"},
+		Params: []map[string]interface{}{
+			{"trial": "a"}, {"trial": "b"}, {"trial": "c", "region": "us-west-2"}, {"trial": "d", "region": "ca-central-1"},
+		},
+	}
+	run := resumeDetachedWithLease(t, failedResumeRecord(), pf, nil)
+	if run.err != nil {
+		t.Fatalf("resume: %v", run.err)
+	}
+	inv := run.invokedAt()
+	if inv < 0 {
+		t.Fatalf("the orchestrator was not re-invoked: %v", run.seq)
+	}
+	want := []string{"us-east-1", "us-west-2", "eu-west-1", "ap-south-1", "ca-central-1", lifecyclemark.ScopeGlobal}
+	for _, scope := range want {
+		if !run.marked(scope) {
+			t.Errorf("%s is not marked ACTIVE in the lease; the orchestrator may relaunch there (calls: %v)", scope, run.seq)
+		}
+	}
+	for i, s := range run.seq {
+		if strings.HasPrefix(s, "lease ") && i > inv {
+			t.Errorf("the lease was marked (%s) after the orchestrator was re-invoked: %v", s, run.seq)
+		}
+	}
+	if len(run.tables) != len(want)-1 {
+		t.Errorf("lease tables touched in %d regions %v, want the %d the sweep can launch in", len(run.tables), run.seq, len(want)-1)
+	}
+	if run.userOut != "" || run.debug != "" {
+		t.Errorf("a successful mark said something: user %q, log %q", run.userOut, run.debug)
+	}
+}
+
+// Params the caller may not read (no policy spore.host provisions grants
+// s3:GetObject on them) do not stop the mark: the record's regions are
+// marked without them.
+func TestDetachedResumeMarksTheRecordsRegionsWithoutTheParams(t *testing.T) {
+	run := resumeDetachedWithLease(t, failedResumeRecord(), nil, nil)
+	if run.err != nil {
+		t.Fatalf("resume: %v", run.err)
+	}
+	if run.invokedAt() < 0 {
+		t.Fatalf("the orchestrator was not re-invoked: %v", run.seq)
+	}
+	for _, scope := range []string{"us-east-1", "us-west-2", "eu-west-1", "ap-south-1", lifecyclemark.ScopeGlobal} {
+		if !run.marked(scope) {
+			t.Errorf("%s is not marked ACTIVE in the lease (calls: %v)", scope, run.seq)
+		}
+	}
+}
+
+// A refused mark is the normal case for a user whose IAM lacks the lease
+// actions: the resume goes on, the user sees nothing from the lease, and
+// spawn's diagnostic log has the one line pkg/lifecyclemark writes for it.
+func TestDetachedResumeGoesOnWhenTheMarkIsRefused(t *testing.T) {
+	denied := &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "not authorized to perform dynamodb:DescribeTable"}
+	run := resumeDetachedWithLease(t, failedResumeRecord(), nil, denied)
+	if run.err != nil {
+		t.Fatalf("a refused mark failed the resume: %v", run.err)
+	}
+	if run.invokedAt() < 0 {
+		t.Fatalf("a refused mark stopped the orchestrator's re-invocation: %v", run.seq)
+	}
+	if run.userOut != "" {
+		t.Errorf("a refused mark printed to the user: %q", run.userOut)
+	}
+	if !strings.Contains(run.debug, "could not mark spawn active") {
+		t.Errorf("no diagnostic line for the refused mark: %q", run.debug)
+	}
+}
+
+// Credentials for another account than the one the members launch in cannot
+// mark that account's lease: nothing is marked (a mark there would only
+// start a lease table in an account the sweep does not use), the diagnostic
+// log says so, and the resume goes on, as requireDetachedSweepRole lets it.
+func TestDetachedResumeMarksNothingWithAnotherAccountsCredentials(t *testing.T) {
+	rec := failedResumeRecord()
+	rec.AWSAccountID = "210987654321"
+	run := resumeDetachedWithLease(t, rec, nil, nil)
+	if run.err != nil {
+		t.Fatalf("resume: %v", run.err)
+	}
+	if run.invokedAt() < 0 {
+		t.Fatalf("the orchestrator was not re-invoked: %v", run.seq)
+	}
+	if len(run.tables) != 0 {
+		t.Errorf("the lease of the credentials' account was marked, in %v; the members launch in %s", run.seq, rec.AWSAccountID)
+	}
+	if !strings.Contains(run.log, "not marking spawn active for resumed sweep") || !strings.Contains(run.log, rec.AWSAccountID) {
+		t.Errorf("the diagnostic log does not say the lease was not marked, or for which account: %q", run.log)
+	}
+}
+
+// detachedResumeRegions is every region the orchestrator may launch in: the
+// record's, each queue's, each recorded member's, each egress proxy's and
+// each the params name, sorted and once each.
+func TestDetachedResumeRegions(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rec  *sweep.SweepRecord
+		pf   *ParamFileFormat
+		want []string
+	}{
+		{"single region, no params", &sweep.SweepRecord{Region: "us-east-2"}, nil, []string{"us-east-2"}},
+		{"multi-region", failedResumeRecord(), nil, []string{"ap-south-1", "eu-west-1", "us-east-1", "us-west-2"}},
+		{"params add their rows' and defaults' regions", &sweep.SweepRecord{Region: "us-east-2"},
+			&ParamFileFormat{Defaults: map[string]interface{}{"region": "eu-north-1"},
+				Params: []map[string]interface{}{{"region": "us-east-2"}, {"region": "sa-east-1"}, {}}},
+			[]string{"eu-north-1", "sa-east-1", "us-east-2"}},
+		{"nothing known", &sweep.SweepRecord{}, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := detachedResumeRegions(tc.rec, tc.pf); !slices.Equal(got, tc.want) {
+				t.Errorf("detachedResumeRegions = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

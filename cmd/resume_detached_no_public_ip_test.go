@@ -166,7 +166,7 @@ func TestDetachedResumeRechecksEveryPinnedSubnet(t *testing.T) {
 	stubDetachedParams(t, pf, nil)
 	var c countedRecheck
 	c.install(t, nil)
-	if err := detachedResumeRecheck(context.Background(), awssdk.Config{}, &sweep.SweepRecord{TotalParams: 5}, false, c.newClient, io.Discard); err != nil ||
+	if _, err := detachedResumeRecheck(context.Background(), awssdk.Config{}, &sweep.SweepRecord{TotalParams: 5}, false, c.newClient, io.Discard); err != nil ||
 		len(c.checked) != 3 {
 		t.Errorf("detachedResumeRecheck on readable params: err %v, %d checks; want the 3 pinned subnets checked", err, len(c.checked))
 	}
@@ -203,7 +203,7 @@ func TestDetachedResumeProceedsWhenParamsUnreadable(t *testing.T) {
 			c.install(t, nil)
 			var out bytes.Buffer
 			for _, allow := range []bool{false, true} {
-				err := detachedResumeRecheck(context.Background(), awssdk.Config{}, &sweep.SweepRecord{TotalParams: 5, S3ParamsKey: key}, allow, c.newClient, &out)
+				_, err := detachedResumeRecheck(context.Background(), awssdk.Config{}, &sweep.SweepRecord{TotalParams: 5, S3ParamsKey: key}, allow, c.newClient, &out)
 				if err != nil {
 					t.Errorf("allow=%t: err = %v; want the resume to proceed", allow, err)
 				}

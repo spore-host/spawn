@@ -58,8 +58,12 @@ var downloadDetachedParams = func(ctx context.Context, infra awssdk.Config, rec 
 // lambda/sweep-orchestrator/spored.go (#1313), run on each poll of both the
 // single- and multi-region paths. A missing object (NoSuchKey) is the
 // orchestrator's to report: it re-reads the params on every invocation.
+//
+// It returns the params it read, nil when they could not be read, so the
+// resume marks the regions they name in the lifecycle lease without reading
+// them twice (spawn#1675).
 func detachedResumeRecheck(ctx context.Context, infra awssdk.Config, rec *sweep.SweepRecord, allow bool,
-	newClient func(context.Context) (*aws.Client, error), out io.Writer) error {
+	newClient func(context.Context) (*aws.Client, error), out io.Writer) (*ParamFileFormat, error) {
 	pf, err := downloadDetachedParams(ctx, infra, rec)
 	if err != nil {
 		why := "could not be read"
@@ -78,14 +82,17 @@ func detachedResumeRecheck(ctx context.Context, infra awssdk.Config, rec *sweep.
 			"its new members' spored cannot report in, and the orchestrator terminates them after its spored budget (5-10 min).\n",
 			orUnknown(rec.S3ParamsKey), why, err)
 		warnDetachedRegionBlockPublicAccess(ctx, rec, newClient, out)
-		return nil
+		return nil, nil
 	}
 	if err := recheckDetachedNoPublicIP(ctx, rec, pf, allow, newClient, out); err != nil {
-		return err
+		return nil, err
 	}
 	// The launch's --allow-block-public-access, recorded, or resume's own
 	// (#1691).
-	return recheckDetachedBlockPublicAccess(ctx, rec, pf, allowBlockPublicAccess, newClient, out)
+	if err := recheckDetachedBlockPublicAccess(ctx, rec, pf, allowBlockPublicAccess, newClient, out); err != nil {
+		return nil, err
+	}
+	return pf, nil
 }
 
 // readRegionBlockPublicAccess reads a region's VPC Block Public Access
