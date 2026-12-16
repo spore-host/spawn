@@ -129,6 +129,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The retire message and the VPC Block Public Access refusal now say what
     the shutdown does in each case.
 
+### Security
+
+- **Built with Go 1.27.5 and `golang.org/x/net` v0.64.0** (#1713), for the Go
+  advisories published 2026-12-08: GO-2026-7037 (media type parsing
+  allocations in `net/http`, `net/http/httputil`, `mime/multipart`),
+  GO-2026-7038 (`encoding/json` memory use from unused decode errors),
+  GO-2026-7039 (`mime/multipart` Content-Disposition pinning), GO-2026-7049
+  (`net/http` pooling an HTTPS proxy's HTTP/2 connection under the target's
+  authority), GO-2026-7051 (IDNA CPU use in `net/http` and `x/net/idna`) and
+  GO-2026-7052 (`httputil.ReverseProxy` CPU use on many trailers, in the
+  standard library and `x/net/http2`). Release binaries, CI and the Lambda
+  deploys move from Go 1.27.4 to 1.27.5. x/net moves from v0.62.0 in the root
+  module and the four Lambda modules that require it (`dashboard-api`,
+  `dns-updater`, `sweep-orchestrator`, `ttl-reaper`), with `x/crypto` v0.60.0,
+  `x/sys` v0.50.0, `x/term` v0.48.0 and `x/text` v0.44.0, the versions x/net
+  v0.64.0 requires. The other nested modules are re-tidied. `go.mod` still
+  declares `go 1.26.0`. **v0.171.0's binaries predate the fix**: they were
+  built with Go 1.27.4 and x/net v0.62.0.
+
 ## [0.171.0] - 2026-12-05
 
 ### Added

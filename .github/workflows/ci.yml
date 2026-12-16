@@ -42,7 +42,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
 
       # Formatting gate. Runs first because it's the cheapest check and the
       # fastest to act on. CI had no formatting check at all, and `make check`
@@ -383,7 +383,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
 
       # Verified the same way as staticcheck and gitleaks (#885): pinned version
       # AND pinned hash, the hash held here rather than read from the release's
@@ -452,7 +452,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
 
       # The IAM coverage gate (internal/iamcoverage, #254) and pkg/reaperiam
       # type-check the lambda modules from source, offline (GOPROXY=off, under
@@ -487,7 +487,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
 
       - name: Build spawn binary
         run: go build -o bin/spawn .
