@@ -11,6 +11,7 @@ import (
 	"github.com/spore-host/libs/lifecycle"
 	"github.com/spore-host/libs/tags"
 
+	"github.com/spore-host/spawn/pkg/leasejudge"
 	"github.com/spore-host/spawn/pkg/lifecyclemark"
 	"github.com/spore-host/spawn/pkg/reaperconfig"
 )
@@ -31,10 +32,12 @@ func NewLeaseReader(cfg awssdk.Config) (LeaseReader, error) {
 	})
 }
 
-// LeaseReader is the one lifecycle read the teardown idle check makes. A
-// *lifecycle.Client satisfies it.
+// LeaseReader is the one lifecycle read the teardown idle check makes, and
+// the timed rules it judges the item by (pkg/leasejudge), which read and
+// write nothing. A *lifecycle.Client satisfies it.
 type LeaseReader interface {
 	Get(ctx context.Context, tool tags.Tool, scope string) (lifecycle.Item, bool, error)
+	leasejudge.Reader
 }
 
 // AccountIdleness is what the lifecycle verdict says about whether spawn is
@@ -46,9 +49,10 @@ type LeaseReader interface {
 // proxies, FSx, pool queues, calque) and records ACTIVE or IDLE, with the
 // time it first saw the scope idle, in the account's spore-host-lifecycle
 // table. A launch marks the scope active there itself (pkg/lifecyclemark).
-// This only reads it. It replaces judging idleness by the absence of action
-// words in the reaper's logs, which said "the reaper had nothing to reap",
-// not "nothing spawn manages is in use".
+// This only reads it, and judges it as the sweep does (pkg/leasejudge,
+// spawn#1705). It replaces judging idleness by the absence of action words in
+// the reaper's logs, which said "the reaper had nothing to reap", not
+// "nothing spawn manages is in use".
 type AccountIdleness struct {
 	// Determined is false when a scope's verdict could not be read or does
 	// not exist; nothing may then be removed.
@@ -68,6 +72,14 @@ type AccountIdleness struct {
 // (Epoch 0), has no verdict: the lease is unavailable there (this account's
 // users cannot write the table, or the reaper's sweep is off) and idleness is
 // undetermined, never assumed.
+//
+// A scope is active while the lease's timed rules say it is in use (a live
+// lease, a hold, a creator's MarkActive or mark within the hour, an older
+// spawn's ACTIVE: leasejudge.WhyInUse), and while the reaper's last
+// verdict is ACTIVE: a verdict a reaper that stopped running no longer
+// refreshes must not age into idleness. Otherwise it has been idle since
+// leasejudge.IdleSince: the last activity the item records, or the idleSince
+// the reaper stored, whichever is later.
 func LeaseIdleness(ctx context.Context, lr LeaseReader, regions []string, now time.Time) AccountIdleness {
 	if lr == nil {
 		return AccountIdleness{Why: "no lifecycle client"}
@@ -84,18 +96,23 @@ func LeaseIdleness(ctx context.Context, lr LeaseReader, regions []string, now ti
 			return AccountIdleness{Why: fmt.Sprintf("no lifecycle verdict for %s in %s (lease unavailable: no spawn launch has marked it, "+
 				"or the reaper's account-idle sweep is off)", scope, lifecycle.TableName)}
 		}
-		switch it.State {
-		case lifecycle.StateActive:
+		active := ""
+		switch why := leasejudge.WhyInUse(lr, it); {
+		case why != "":
+			active = scope + " is in use (" + why + ")"
+		case it.State == lifecycle.StateActive:
+			active = scope + " is active"
+		case it.State != lifecycle.StateIdle && it.State != lifecycle.StateTeardown:
+			return AccountIdleness{Why: fmt.Sprintf("the lifecycle verdict for %s is %q", scope, it.State)}
+		}
+		if active != "" {
 			if out.Active == "" {
-				out.Active = scope + " is active"
+				out.Active = active
 			}
 			out.IdleFor, first = 0, false
 			continue
-		case lifecycle.StateIdle, lifecycle.StateTeardown:
-		default:
-			return AccountIdleness{Why: fmt.Sprintf("the lifecycle verdict for %s is %q", scope, it.State)}
 		}
-		d := it.IdleFor(now)
+		d := leasejudge.IdleFor(lr, it, now)
 		if first || d < out.IdleFor {
 			out.IdleFor = d
 		}

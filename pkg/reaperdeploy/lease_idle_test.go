@@ -10,11 +10,14 @@ import (
 	"github.com/spore-host/libs/lifecycle"
 	"github.com/spore-host/libs/lifecycle/lifecycletest"
 	"github.com/spore-host/libs/tags"
+
+	"github.com/spore-host/spawn/pkg/leasejudge/leasejudgetest"
 )
 
 // leaseWorld is an account's lifecycle table, with a clock.
 type leaseWorld struct {
 	now time.Time
+	f   *lifecycletest.Fake
 	c   *lifecycle.Client
 }
 
@@ -22,6 +25,7 @@ func newLeaseWorld(t *testing.T) *leaseWorld {
 	t.Helper()
 	w := &leaseWorld{now: time.Now().Truncate(time.Second)}
 	f := lifecycletest.New()
+	w.f = f
 	c, err := lifecycle.New(lifecycle.Options{
 		DynamoDB:      func(string) (lifecycle.API, error) { return f, nil },
 		ControlRegion: "us-east-1", Now: func() time.Time { return w.now },
@@ -98,6 +102,63 @@ func TestLeaseIdlenessReadsTheVerdict(t *testing.T) {
 		}
 		if v := LeaseIdleness(context.Background(), c, regions, time.Now()); v.Determined {
 			t.Fatalf("%+v: want undetermined", v)
+		}
+	})
+}
+
+// spawn#1705: the verdict is judged as the reaper's sweep judges it, by the
+// timed rules (pkg/leasejudge): what keeps a scope in use counts whatever
+// state the reaper last recorded, and an older spawn's mark, which records no
+// time, is idle only from the observation after it.
+func TestLeaseIdlenessJudgesByTheTimedRules(t *testing.T) {
+	regions := []string{"us-east-1"}
+	ctx := context.Background()
+	// settled is both scopes marked and observed idle two days ago.
+	settled := func(t *testing.T) *leaseWorld {
+		w := newLeaseWorld(t)
+		for _, sc := range []string{"us-east-1", lifecycle.ScopeGlobal} {
+			w.mark(t, sc)
+			w.observe(t, sc, false)
+		}
+		w.now = w.now.Add(48 * time.Hour)
+		return w
+	}
+	t.Run("a creator's pulse within the hour is in use, though the reaper recorded IDLE", func(t *testing.T) {
+		w := settled(t)
+		w.mark(t, "us-east-1")
+		w.observe(t, "us-east-1", false)
+		if it, _, _ := w.c.Get(ctx, tags.ToolSpawn, "us-east-1"); it.State != lifecycle.StateIdle {
+			t.Fatalf("the reaper recorded %s, want IDLE", it.State)
+		}
+		w.now = w.now.Add(10 * time.Minute)
+		v := LeaseIdleness(ctx, w.c, regions, w.now)
+		if !v.Determined || !strings.Contains(v.Active, "us-east-1 is in use (a creator marked it active at") {
+			t.Fatalf("%+v: want us-east-1 in use by the pulse", v)
+		}
+	})
+	t.Run("a hold is in use", func(t *testing.T) {
+		w := settled(t)
+		if err := w.c.AddHold(ctx, tags.ToolSpawn, lifecycle.ScopeGlobal, tags.ToolCalque); err != nil {
+			t.Fatal(err)
+		}
+		w.observe(t, lifecycle.ScopeGlobal, false)
+		if v := LeaseIdleness(ctx, w.c, regions, w.now.Add(72*time.Hour)); !strings.Contains(v.Active, "held by [calque]") {
+			t.Fatalf("%+v: want the global scope in use by calque's hold", v)
+		}
+	})
+	t.Run("an older spawn's mark is idle only from the observation after it", func(t *testing.T) {
+		w := settled(t)
+		if err := leasejudgetest.MarkActive(ctx, w.f, tags.ToolSpawn, "us-east-1", w.now); err != nil {
+			t.Fatal(err)
+		}
+		if v := LeaseIdleness(ctx, w.c, regions, w.now); !strings.Contains(v.Active, "older spawn") {
+			t.Fatalf("%+v: want in use by the older spawn's mark until the reaper observes", v)
+		}
+		w.now = w.now.Add(10 * time.Minute)
+		w.observe(t, "us-east-1", false)
+		w.now = w.now.Add(time.Hour)
+		if v := LeaseIdleness(ctx, w.c, regions, w.now); !v.Determined || v.Active != "" || v.IdleFor != time.Hour {
+			t.Fatalf("%+v: want idle for 1h, from the observation, not two days from the stamps before the mark", v)
 		}
 	})
 }

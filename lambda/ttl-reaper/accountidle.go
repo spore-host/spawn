@@ -24,6 +24,7 @@ import (
 	spawnaws "github.com/spore-host/spawn/pkg/aws"
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
 	"github.com/spore-host/spawn/pkg/instancerole"
+	"github.com/spore-host/spawn/pkg/leasejudge"
 	"github.com/spore-host/spawn/pkg/poolqueue"
 	"github.com/spore-host/spawn/pkg/reaperconfig"
 	"github.com/spore-host/spawn/pkg/scheduler"
@@ -82,9 +83,37 @@ import (
 // all (the member role predates this grant, or DynamoDB failed) is skipped
 // the same way.
 //
+// Each run records what the signals say with lifecycle Observe, as the one
+// component that sees every activity signal of spawn: ACTIVE while one is
+// live, IDLE (with idleSince) when none is. That record is also what ends an
+// older spawn's ACTIVE, which records no time (libs v0.55.0), and what takes
+// over a closing sentinel a closer that died left in the table (libs#88).
+// Whether the scope is idle, and since when, is then judged from the item as
+// observed, by the readers' timed rules (pkg/leasejudge: lifecycle InUse and
+// IdleSince, spawn#1705), the rules lagotto and spawn-ts judge by. A live
+// lease, a hold, or a creator's MarkActive or mark younger than an hour keeps
+// the scope in use whatever the signals say (counted active), and idleness is
+// measured from the last activity the item records, or from its stored
+// idleSince when that is later: an older spawn's mark records no time but
+// removes idleSince. A scope due is claimed with lifecycle ClaimIfUnchanged on
+// exactly the item judged (lifecycle.ExpectOf) and the grace, so a creator
+// that marked since the judgment, a hold, another claim or a stored idleSince
+// younger than the grace refuses it.
+//
 // Each report releases the lease, which (lifecycle.Lease.Release) returns the
-// scope to ACTIVE and restarts its grace: an account that stays idle is
-// reported once per grace period, not on every run.
+// scope to ACTIVE and stamps its last activity, restarting its grace: an
+// account that stays idle is reported once per grace period, not on every
+// run.
+//
+// Report mode writes only the lease, and only these: the Observe of every
+// judged scope and, for a scope due, the claim, a heartbeat (Lease.Step,
+// which footprint.Execute makes before each resource, in report mode too)
+// and the release. Observe also
+// removes a closing sentinel a dead closer left (a conditional DeleteItem of
+// that one key, from libs v0.57.0; before, the scope's Observe failed until
+// someone else removed it). The sweep never idles an item as judged
+// (lifecycle SetIdleIfUnchanged: its own idle Observe is that write),
+// finishes a lease, or closes a table.
 //
 // # Held plans (spawn#1684)
 //
@@ -662,20 +691,31 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 			continue
 		}
 		sum.AccountIdleScopes++
-		_, idleFor, err := acct.lease.Observe(ctx, fs.Tool, scope, active)
-		j.idleFor = idleFor
-		switch {
-		case err != nil:
+		// The signals' verdict, recorded; then the item as it now stands is
+		// judged by the timed rules (see The lease).
+		observed, _, err := acct.lease.Observe(ctx, fs.Tool, scope, active)
+		if err != nil {
 			log.Printf("account-idle: account=%s region=%s: lease unavailable, observe failed (%s): %v; skipped", acct.accountID, scope, classifyScanError(err), err)
 			sum.AccountIdleLeaseUnavailable++
 			j.state = scopeUnavailable
+			judged = append(judged, j)
+			continue
+		}
+		j.item = observed
+		inUse := leasejudge.WhyInUse(acct.lease, observed)
+		j.idleFor = leasejudge.IdleFor(acct.lease, observed, now)
+		switch {
 		case active:
 			sum.AccountIdleActive++
 			log.Printf("account-idle: account=%s region=%s: active: %s", acct.accountID, scope, strings.Join(j.reasons, "; "))
 			j.state = scopeActive
-		case idleFor < grace:
+		case inUse != "":
+			sum.AccountIdleActive++
+			log.Printf("account-idle: account=%s region=%s: active: in use by the lease: %s", acct.accountID, scope, inUse)
+			j.state = scopeActive
+		case j.idleFor < grace:
 			sum.AccountIdleWaiting++
-			log.Printf("account-idle: account=%s region=%s: idle for %s of the %s grace", acct.accountID, scope, idleFor.Round(time.Minute), grace)
+			log.Printf("account-idle: account=%s region=%s: idle for %s of the %s grace", acct.accountID, scope, j.idleFor.Round(time.Minute), grace)
 			j.state = scopeWaiting
 		default:
 			j.state = scopeDue
@@ -724,7 +764,11 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 			}
 			continue
 		}
-		lease, err := acct.lease.Claim(ctx, fs.Tool, scope, grace)
+		// Exactly as judged: anything that changed the item since (a creator
+		// marked, a hold, another claim) refuses the claim. The grace is
+		// passed too, so the stored idleSince, which every MarkActive of
+		// any version removes, must also be past it.
+		lease, err := acct.lease.ClaimIfUnchanged(ctx, fs.Tool, scope, grace, lifecycle.ExpectOf(j.item, true))
 		if err != nil {
 			log.Printf("account-idle: account=%s region=%s: not claimed: %v", acct.accountID, scope, err)
 			continue

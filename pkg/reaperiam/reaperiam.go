@@ -468,8 +468,12 @@ const (
 // the lease table: GetItem, UpdateItem and the item actions of the
 // TransactWriteItems that Observe sends (DynamoDB authorizes a transaction
 // per item action, so ConditionCheckItem, PutItem, UpdateItem and DeleteItem
-// are all listed), and creating that table, tagged, if it went missing
-// between the sweep's read of it and its write. The sweep never creates the
+// are all listed), Observe's DeleteItem of a closing sentinel a dead closer
+// left (libs v0.57.0), and creating that table, tagged, if it went missing
+// between the sweep's read of it and its write. The claim is
+// ClaimIfUnchanged (GetItem, UpdateItem; spawn#1705); the sweep calls no
+// CloseTableIfEmpty, so it needs neither DeleteTable nor that call's GetItem
+// of the sentinel. The sweep never creates the
 // table for an account no spawn creator has marked; and it never calls
 // Lease.Finish, the one call that deletes the lease item.
 //

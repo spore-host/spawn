@@ -597,3 +597,93 @@ func TestUserActionsAreTheMarkAndTheVerdictRead(t *testing.T) {
 		}
 	}
 }
+
+// A mark that a teardown holding the lease made give up is its own line
+// (spawn#1705, after spawn-ts#145): it names the teardown and its heartbeat,
+// and says the create goes on unfenced, which is not what a refusal means.
+// So is a mark the table's deletion made give up. Each kind of failure is
+// logged once per table region, so a later failure of another kind is never
+// silent.
+func TestMarkReportsEachKindOfFailureOncePerRegion(t *testing.T) {
+	ctx := context.Background()
+	f := lifecycletest.New()
+	reaper, err := lifecycle.New(lifecycle.Options{DynamoDB: func(string) (lifecycle.API, error) { return f, nil },
+		Owner: "spawn-ttl-reaper", Now: func() time.Time { return testNow }, Sleep: func(context.Context, time.Duration) error { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A teardown holds spawn's us-east-1 lease.
+	if err := reaper.MarkActive(ctx, Tool, "us-east-1"); err != nil {
+		t.Fatal(err)
+	}
+	it, _, err := reaper.Observe(ctx, Tool, "us-east-1", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reaper.ClaimIfUnchanged(ctx, Tool, "us-east-1", 0, lifecycle.ExpectOf(it, true)); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	debug := install(t, func(aws.Config, string) (lifecycle.API, error) { return f, nil }, &buf)
+	Mark(ctx, cfgFor("AKIA1"), "us-east-1")
+	Mark(ctx, cfgFor("AKIA1"), "us-east-1") // the same kind, the same table: no second line
+	log := debug.String()
+	for _, want := range []string{
+		"lifecyclemark: a teardown is running in us-east-1 right now: it holds spawn's lifecycle lease (spawn-ttl-reaper, heartbeat 2026-11-16T12:00:00Z), " +
+			"and this mark gave up after waiting 10m0s.",
+		"The create goes on without the lease, so nothing fences it from that teardown",
+		"(DynamoDB table " + lifecycle.TableName + " in us-east-1)",
+	} {
+		if !strings.Contains(log, want) {
+			t.Errorf("the teardown line does not say %q:\n%s", want, log)
+		}
+	}
+	if n := strings.Count(log, "a teardown is running"); n != 1 {
+		t.Errorf("%d teardown lines for two marks of one table, want 1:\n%s", n, log)
+	}
+	if strings.Contains(log, "could not mark spawn active") || strings.Contains(log, UserPolicy) {
+		t.Errorf("a teardown holding the lease was reported as a refusal:\n%s", log)
+	}
+
+	// Another kind in the same table is logged too.
+	f.Err = func(string, any) error {
+		return &smithy.GenericAPIError{Code: "ThrottlingException", Message: "slow down"}
+	}
+	Mark(ctx, cfgFor("AKIA1"), "us-east-1")
+	if n := strings.Count(debug.String(), "could not mark spawn active in us-east-1: "); n != 1 {
+		t.Errorf("a throttle after the teardown: %d lines, want 1:\n%s", n, debug.String())
+	}
+	f.Err = nil
+
+	// The table being deleted, in another region, is its own line.
+	closing := lifecycletest.New()
+	if err := lifecycleClient(t, closing).MarkActive(ctx, Tool, "eu-west-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := closing.PutRaw(lifecycle.TableName, map[string]types.AttributeValue{
+		"pk": &types.AttributeValueMemberS{Value: lifecycle.SentinelKey}, "token": &types.AttributeValueMemberS{Value: "closer"},
+		"since": &types.AttributeValueMemberS{Value: testNow.Format("2006-01-02T15:04:05.000Z")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	restore := Override(func(_ aws.Config, region string) (lifecycle.API, error) {
+		if region == "eu-west-1" {
+			return closing, nil
+		}
+		return f, nil
+	}, nil, nil)
+	defer restore()
+	std.mu.Lock()
+	std.now = func() time.Time { return testNow }
+	std.sleep = func(context.Context, time.Duration) error { return nil }
+	std.debugf = func(format string, args ...any) { fmt.Fprintf(debug, format+"\n", args...) }
+	std.mu.Unlock()
+	Mark(ctx, cfgFor("AKIA1"), "eu-west-1")
+	if !strings.Contains(debug.String(), "lifecyclemark: a teardown is deleting the lifecycle table for eu-west-1 right now") {
+		t.Errorf("no line for the table being deleted:\n%s", debug.String())
+	}
+	if buf.Len() == 0 || strings.Contains(buf.String(), "lifecyclemark:") {
+		t.Errorf("the user saw %q: want only the long-wait notice, never the diagnostic line", buf.String())
+	}
+}
