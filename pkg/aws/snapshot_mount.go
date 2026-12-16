@@ -90,16 +90,31 @@ func (c *Client) AttachSnapshotToSelfWithOptions(ctx context.Context, snapshotID
 		appendMissingTags(tags, c.sporeTags(idDoc.Region)), opts)
 }
 
-// snapshotMountWait bounds each wait on the volume.
-const snapshotMountWait = 5 * time.Minute
+// The waits on a snapshot mount's volume. Vars so a test need not wait.
+var (
+	// snapshotMountWait bounds each wait of the mount itself.
+	snapshotMountWait = 5 * time.Minute
+	// snapshotPollDelays are every wait's min and max poll delays.
+	snapshotPollDelays = [2]time.Duration{2 * time.Second, 15 * time.Second}
+	// snapshotSettleWait bounds the wait, after a step failed, for the
+	// volume to stop creating or attaching, so it can be deleted or set to
+	// die with the instance.
+	snapshotSettleWait = 2 * time.Minute
+)
 
-// snapshotAttachDelays are the attach wait's min and max poll delays; a var
-// so a test need not wait.
-var snapshotAttachDelays = [2]time.Duration{2 * time.Second, 15 * time.Second}
+// snapshotCleanupCall bounds each call that cleans up after a failure.
+const snapshotCleanupCall = 30 * time.Second
 
 // attachSnapshot creates the volume from snapshotID in az, tagged tags,
 // attaches it to instanceID and, unless opts.Keep, sets it
 // DeleteOnTermination.
+//
+// Whatever step fails after the volume exists, the volume does not outlive
+// the instance unless opts.Keep (spawn#1686): one attached (or attaching) here
+// is set DeleteOnTermination, and one that is not is deleted, once it has
+// stopped creating. That cleanup runs on a context of its own, so a cancelled
+// or timed-out ctx (a Ctrl-C) still cleans up; what it cannot clean up, the
+// error names, with the command that does.
 func attachSnapshot(ctx context.Context, ec2Client *ec2.Client, snapshotID, instanceID, az string,
 	tags []ec2types.Tag, opts SnapshotMountOptions) (*MountSnapshotResult, error) {
 	// Create the volume from the snapshot, in this instance's AZ.
@@ -112,40 +127,35 @@ func attachSnapshot(ctx context.Context, ec2Client *ec2.Client, snapshotID, inst
 	if err != nil {
 		return nil, fmt.Errorf("create volume from %s: %w", snapshotID, err)
 	}
-	volumeID := aws.ToString(cv.VolumeId)
-
-	// Until it is attached the volume is nobody's: one this command made but
-	// could not attach is deleted again, not left to bill.
-	unattached := func(err error) error {
-		if opts.Keep {
-			return fmt.Errorf("%w (volume %s is kept, as --keep asked: delete it with `aws ec2 delete-volume --volume-id %s` if you don't need it)",
-				err, volumeID, volumeID)
-		}
-		if _, derr := ec2Client.DeleteVolume(ctx, &ec2.DeleteVolumeInput{VolumeId: aws.String(volumeID)}); derr != nil {
-			return fmt.Errorf("%w; volume %s is left behind and deleting it failed (%v): delete it with `aws ec2 delete-volume --volume-id %s`, "+
-				"or run `spawn cleanup`", err, volumeID, derr, volumeID)
-		}
-		return fmt.Errorf("%w (volume %s was deleted again)", err, volumeID)
-	}
+	v := &mountVolume{c: ec2Client, id: aws.ToString(cv.VolumeId), instance: instanceID, keep: opts.Keep}
 
 	// Wait until the volume is available before attaching.
-	availWaiter := ec2.NewVolumeAvailableWaiter(ec2Client)
-	if err := availWaiter.Wait(ctx, &ec2.DescribeVolumesInput{VolumeIds: []string{volumeID}}, snapshotMountWait); err != nil {
-		return nil, unattached(fmt.Errorf("volume %s never became available: %w", volumeID, err))
+	availWaiter := ec2.NewVolumeAvailableWaiter(ec2Client, func(o *ec2.VolumeAvailableWaiterOptions) {
+		o.MinDelay, o.MaxDelay = snapshotPollDelays[0], snapshotPollDelays[1]
+	})
+	if err := availWaiter.Wait(ctx, v.input(), snapshotMountWait); err != nil {
+		return nil, v.giveUp(ctx, fmt.Errorf("volume %s never became available: %w", v.id, err))
 	}
 
 	// Pick a free device name not already in use on this instance.
 	device, err := freeDeviceName(ctx, ec2Client, instanceID)
 	if err != nil {
-		return nil, unattached(err)
+		return nil, v.giveUp(ctx, err)
 	}
+	v.device = device
 
 	if _, err := ec2Client.AttachVolume(ctx, &ec2.AttachVolumeInput{
-		VolumeId:   aws.String(volumeID),
+		VolumeId:   aws.String(v.id),
 		InstanceId: aws.String(instanceID),
 		Device:     aws.String(device),
 	}); err != nil {
-		return nil, unattached(fmt.Errorf("attach volume %s to %s: %w", volumeID, instanceID, err))
+		// The attach may have started although the call failed: a retry
+		// that met its first attempt's attachment (VolumeInUse), or a
+		// response lost to a client timeout. Then the volume is attaching
+		// here after all, and the mount goes on with it.
+		if a := v.attachmentHere(ctx); a == nil {
+			return nil, v.giveUp(ctx, fmt.Errorf("attach volume %s to %s: %w", v.id, instanceID, err))
+		}
 	}
 
 	// Wait until the attachment is complete, not only until the volume is
@@ -153,39 +163,240 @@ func attachSnapshot(ctx context.Context, ec2Client *ec2.Client, snapshotID, inst
 	// is set on the instance's mapping of the device, which an attach still
 	// in progress may not have yet.
 	attachedWaiter := ec2.NewVolumeInUseWaiter(ec2Client, func(o *ec2.VolumeInUseWaiterOptions) {
-		o.MinDelay, o.MaxDelay = snapshotAttachDelays[0], snapshotAttachDelays[1]
+		o.MinDelay, o.MaxDelay = snapshotPollDelays[0], snapshotPollDelays[1]
 		o.Retryable = volumeAttachedTo(instanceID)
 	})
-	if err := attachedWaiter.Wait(ctx, &ec2.DescribeVolumesInput{VolumeIds: []string{volumeID}}, snapshotMountWait); err != nil {
-		return nil, fmt.Errorf("volume %s never attached to %s: %w (it may still be attaching; if it is not, detach and delete it, "+
-			"or run `spawn cleanup`)", volumeID, instanceID, err)
+	if err := attachedWaiter.Wait(ctx, v.input(), snapshotMountWait); err != nil {
+		werr := fmt.Errorf("volume %s never attached to %s: %w", v.id, instanceID, err)
+		// The wait may have run out as the attach finished: a volume
+		// attached here by then is the mount's, unless the mount was
+		// cancelled.
+		if ctx.Err() != nil {
+			return nil, v.giveUp(ctx, werr)
+		}
+		if a := v.settledHere(ctx); a == nil || a.State != ec2types.VolumeAttachmentStateAttached {
+			return nil, v.giveUp(ctx, werr)
+		}
 	}
 
-	res := &MountSnapshotResult{VolumeID: volumeID, DeviceName: device, InstanceID: instanceID, Kept: opts.Keep}
+	res := &MountSnapshotResult{VolumeID: v.id, DeviceName: v.device, InstanceID: instanceID, Kept: opts.Keep}
 	if opts.Keep {
 		return res, nil
 	}
-	if _, err := ec2Client.ModifyInstanceAttribute(ctx, &ec2.ModifyInstanceAttributeInput{
-		InstanceId: aws.String(instanceID),
-		BlockDeviceMappings: []ec2types.InstanceBlockDeviceMappingSpecification{{
-			DeviceName: aws.String(device),
-			Ebs: &ec2types.EbsInstanceBlockDeviceSpecification{
-				DeleteOnTermination: aws.Bool(true),
-				VolumeId:            aws.String(volumeID),
-			},
-		}},
-	}); err != nil {
-		res.DeleteOnTerminationErr = fmt.Errorf("set DeleteOnTermination on %s (%s) of %s: %w", volumeID, device, instanceID, err)
+	if err := v.setDeleteOnTermination(ctx); err != nil {
+		res.DeleteOnTerminationErr = err
 		return res, nil
 	}
 	res.DeleteOnTermination = true
 	return res, nil
 }
 
+// mountVolume is the volume a snapshot mount made, and what it knows of it.
+type mountVolume struct {
+	c        *ec2.Client
+	id       string
+	instance string
+	device   string // the device it was attached as ("" before the attach)
+	keep     bool
+}
+
+func (v *mountVolume) input() *ec2.DescribeVolumesInput {
+	return &ec2.DescribeVolumesInput{VolumeIds: []string{v.id}}
+}
+
+// cleanupContext is a context for cleaning up after a failure: not cancelled
+// with ctx, which may be what failed, and bounded by d.
+func cleanupContext(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), d)
+}
+
+// describe is the volume now; a volume EC2 no longer knows is deleted.
+func (v *mountVolume) describe(ctx context.Context) (ec2types.Volume, error) {
+	out, err := v.c.DescribeVolumes(ctx, v.input())
+	if err != nil {
+		if isVolumeNotFound(err) {
+			return ec2types.Volume{VolumeId: aws.String(v.id), State: ec2types.VolumeStateDeleted}, nil
+		}
+		return ec2types.Volume{}, err
+	}
+	if len(out.Volumes) == 0 {
+		return ec2types.Volume{VolumeId: aws.String(v.id), State: ec2types.VolumeStateDeleted}, nil
+	}
+	return out.Volumes[0], nil
+}
+
+// attachment is vol's attachment to the mount's instance, attaching or
+// attached; nil if it has none.
+func (v *mountVolume) attachment(vol ec2types.Volume) *ec2types.VolumeAttachment {
+	for i, a := range vol.Attachments {
+		if aws.ToString(a.InstanceId) != v.instance {
+			continue
+		}
+		if a.State == ec2types.VolumeAttachmentStateAttaching || a.State == ec2types.VolumeAttachmentStateAttached {
+			if d := aws.ToString(a.Device); d != "" {
+				v.device = d
+			}
+			return &vol.Attachments[i]
+		}
+	}
+	return nil
+}
+
+// attachmentHere is the volume's attachment to the instance, as one describe
+// on a cleanup context says; nil if it has none, or the describe failed.
+func (v *mountVolume) attachmentHere(ctx context.Context) *ec2types.VolumeAttachment {
+	cctx, cancel := cleanupContext(ctx, snapshotCleanupCall)
+	defer cancel()
+	vol, err := v.describe(cctx)
+	if err != nil {
+		return nil
+	}
+	return v.attachment(vol)
+}
+
+// settledHere is the volume's attachment to the instance once the volume has
+// settled (settle); nil if it has none.
+func (v *mountVolume) settledHere(ctx context.Context) *ec2types.VolumeAttachment {
+	sctx, cancel := cleanupContext(ctx, snapshotSettleWait)
+	defer cancel()
+	vol, err := v.settle(sctx)
+	if err != nil {
+		return nil
+	}
+	return v.attachment(vol)
+}
+
+// settle polls the volume until it has stopped creating, and its attachment
+// to the instance has stopped attaching or detaching, or ctx is done. It
+// returns the volume as last seen, and why it could not settle.
+func (v *mountVolume) settle(ctx context.Context) (ec2types.Volume, error) {
+	delay := snapshotPollDelays[0]
+	var last ec2types.Volume
+	for {
+		vol, err := v.describe(ctx)
+		if err != nil {
+			return last, err
+		}
+		if last = vol; v.settled(vol) {
+			return vol, nil
+		}
+		t := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return vol, fmt.Errorf("volume %s is still %s: %w", v.id, v.stateOf(vol), ctx.Err())
+		case <-t.C:
+		}
+		if delay *= 2; delay > snapshotPollDelays[1] {
+			delay = snapshotPollDelays[1]
+		}
+	}
+}
+
+func (v *mountVolume) settled(vol ec2types.Volume) bool {
+	if vol.State == ec2types.VolumeStateCreating {
+		return false
+	}
+	for _, a := range vol.Attachments {
+		if aws.ToString(a.InstanceId) == v.instance &&
+			(a.State == ec2types.VolumeAttachmentStateAttaching || a.State == ec2types.VolumeAttachmentStateDetaching) {
+			return false
+		}
+	}
+	return true
+}
+
+// stateOf is vol's state for a message, its attachment's when it has one.
+func (v *mountVolume) stateOf(vol ec2types.Volume) string {
+	for _, a := range vol.Attachments {
+		if aws.ToString(a.InstanceId) == v.instance {
+			return fmt.Sprintf("%s (%s to %s)", vol.State, a.State, v.instance)
+		}
+	}
+	if vol.State == "" {
+		return "in an unknown state"
+	}
+	return string(vol.State)
+}
+
+// setDeleteOnTermination sets the volume, attached to the instance as
+// v.device, to be deleted when the instance terminates. On a cleanup
+// context: it is what keeps the volume from outliving the instance, so it is
+// not skipped because the mount was cancelled.
+func (v *mountVolume) setDeleteOnTermination(ctx context.Context) error {
+	cctx, cancel := cleanupContext(ctx, snapshotCleanupCall)
+	defer cancel()
+	if _, err := v.c.ModifyInstanceAttribute(cctx, &ec2.ModifyInstanceAttributeInput{
+		InstanceId: aws.String(v.instance),
+		BlockDeviceMappings: []ec2types.InstanceBlockDeviceMappingSpecification{{
+			DeviceName: aws.String(v.device),
+			Ebs: &ec2types.EbsInstanceBlockDeviceSpecification{
+				DeleteOnTermination: aws.Bool(true),
+				VolumeId:            aws.String(v.id),
+			},
+		}},
+	}); err != nil {
+		return fmt.Errorf("set DeleteOnTermination on %s (%s) of %s: %w", v.id, v.device, v.instance, err)
+	}
+	return nil
+}
+
+// giveUp is err, once the volume has been dealt with after the mount failed
+// (spawn#1686), and saying how: once it has settled, a volume attached here
+// is set to be deleted with the instance, and any other is deleted, unless
+// kept. What cannot be done is said plainly, with the command that does it.
+func (v *mountVolume) giveUp(ctx context.Context, err error) error {
+	sctx, cancel := cleanupContext(ctx, snapshotSettleWait)
+	defer cancel()
+	vol, serr := v.settle(sctx)
+	if serr != nil {
+		// What it is now, on a context of its own: the settle's may be spent.
+		cctx, ccancel := cleanupContext(ctx, snapshotCleanupCall)
+		if now, err := v.describe(cctx); err == nil {
+			vol = now
+		}
+		ccancel()
+	}
+	if vol.State == ec2types.VolumeStateDeleted || vol.State == ec2types.VolumeStateDeleting {
+		return fmt.Errorf("%w (volume %s is gone)", err, v.id)
+	}
+	if a := v.attachment(vol); a != nil {
+		if v.keep {
+			return fmt.Errorf("%w (volume %s is attached to %s as %s and kept, as --keep asked)", err, v.id, v.instance, v.device)
+		}
+		if merr := v.setDeleteOnTermination(ctx); merr != nil {
+			return fmt.Errorf("%w; volume %s is %s as %s, and setting it to be deleted with the instance failed (%v): "+
+				"run `aws ec2 modify-instance-attribute --instance-id %s --block-device-mappings "+
+				"'[{\"DeviceName\":\"%s\",\"Ebs\":{\"DeleteOnTermination\":true}}]'`, or detach and delete it",
+				err, v.id, v.stateOf(vol), v.device, merr, v.instance, v.device)
+		}
+		return fmt.Errorf("%w (volume %s is attached to %s as %s, and set to be deleted when the instance terminates)",
+			err, v.id, v.instance, v.device)
+	}
+	if v.keep {
+		return fmt.Errorf("%w (volume %s is kept, as --keep asked: delete it with `aws ec2 delete-volume --volume-id %s` if you don't need it)",
+			err, v.id, v.id)
+	}
+	dctx, dcancel := cleanupContext(ctx, snapshotCleanupCall)
+	defer dcancel()
+	if _, derr := v.c.DeleteVolume(dctx, &ec2.DeleteVolumeInput{VolumeId: aws.String(v.id)}); derr != nil {
+		why := derr.Error()
+		if serr != nil {
+			why = serr.Error() + "; " + why
+		}
+		return fmt.Errorf("%w; volume %s is left behind, %s, and spawn could not delete it (%s): delete it with "+
+			"`aws ec2 delete-volume --volume-id %s` once it is available, or run `spawn cleanup`",
+			err, v.id, v.stateOf(vol), why, v.id)
+	}
+	return fmt.Errorf("%w (volume %s was deleted again)", err, v.id)
+}
+
 // volumeAttachedTo is a VolumeInUse waiter's Retryable that waits for the
 // volume's attachment to instanceID to be attached. A volume that is gone or
-// failed ends the wait with an error.
+// failed ends the wait with an error, as does one whose attachment, once
+// seen, is gone again (the attach failed).
 func volumeAttachedTo(instanceID string) func(context.Context, *ec2.DescribeVolumesInput, *ec2.DescribeVolumesOutput, error) (bool, error) {
+	seen := false
 	return func(_ context.Context, _ *ec2.DescribeVolumesInput, out *ec2.DescribeVolumesOutput, err error) (bool, error) {
 		if err != nil {
 			return false, err
@@ -198,10 +409,20 @@ func volumeAttachedTo(instanceID string) func(context.Context, *ec2.DescribeVolu
 			case ec2types.VolumeStateDeleting, ec2types.VolumeStateDeleted, ec2types.VolumeStateError:
 				return false, fmt.Errorf("volume %s is %s", aws.ToString(v.VolumeId), v.State)
 			}
+			here := false
 			for _, a := range v.Attachments {
-				if aws.ToString(a.InstanceId) == instanceID && a.State == ec2types.VolumeAttachmentStateAttached {
+				if aws.ToString(a.InstanceId) != instanceID {
+					continue
+				}
+				here = true
+				if a.State == ec2types.VolumeAttachmentStateAttached {
 					return false, nil
 				}
+			}
+			if here {
+				seen = true
+			} else if seen && v.State == ec2types.VolumeStateAvailable {
+				return false, fmt.Errorf("volume %s is available again: the attach to %s failed", aws.ToString(v.VolumeId), instanceID)
 			}
 		}
 		return true, nil

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,54 +29,65 @@ import (
 // runs deletes it. These run the real EC2 client, answered in-process.
 
 // snapshotMountEC2 answers a snapshot mount's EC2 calls, as one instance
-// with only a root volume would, and records them.
+// with only a root volume would, and records them. It keeps the volume's
+// state as EC2 would: DeleteVolume refuses a volume still creating or in use.
 type snapshotMountEC2 struct {
+	mu        sync.Mutex
 	ops       []string
 	create    *ec2.CreateVolumeInput
 	modify    *ec2.ModifyInstanceAttributeInput
-	deleted   []string
+	deleted   []string // volumes deleted
+	deletes   int      // DeleteVolume calls
 	attachErr error
 	modifyErr error
 	deleteErr error
-	attached  bool
-	// attaching is how many post-attach describes report the attachment
-	// still attaching; modifiedAttached, whether one had reported it
-	// attached when DeleteOnTermination was set.
-	attaching        int
+
+	// The volume's life. creatingFor: how long it creates (<0: forever).
+	// attaching: describes, once the attach starts, that still find it
+	// attaching (<0: forever). attachStarts: the attach starts although
+	// AttachVolume answers attachErr. attachFails: the attach fails once it
+	// starts, the volume available again. onDescribe runs on each
+	// DescribeVolumes, before it is answered.
+	creatingFor  time.Duration
+	attaching    int
+	attachStarts bool
+	attachFails  bool
+	onDescribe   func()
+
+	createdAt   time.Time
+	state       ec2types.VolumeState
+	attachState ec2types.VolumeAttachmentState // "" while not attached
+	// reportedAttached: a describe reported the attachment attached;
+	// modifiedAttached: one had when DeleteOnTermination was set.
 	reportedAttached bool
 	modifiedAttached bool
 }
 
 func (f *snapshotMountEC2) answer(service, op string, in any) (any, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.ops = append(f.ops, op)
 	switch in := in.(type) {
 	case *ec2.CreateVolumeInput:
-		f.create = in
+		f.create, f.createdAt, f.state = in, time.Now(), ec2types.VolumeStateCreating
 		return &ec2.CreateVolumeOutput{VolumeId: aws.String("vol-0snap")}, nil
 	case *ec2.DescribeVolumesInput:
-		v := ec2types.Volume{VolumeId: aws.String("vol-0snap"), State: ec2types.VolumeStateAvailable}
-		if f.attached {
-			state := ec2types.VolumeAttachmentStateAttached
-			if f.attaching > 0 {
-				f.attaching--
-				state = ec2types.VolumeAttachmentStateAttaching
-			} else {
-				f.reportedAttached = true
-			}
-			v.State = ec2types.VolumeStateInUse
-			v.Attachments = []ec2types.VolumeAttachment{{InstanceId: aws.String("i-0self"), Device: aws.String("/dev/sdf"), State: state}}
+		if f.onDescribe != nil {
+			f.onDescribe()
 		}
-		return &ec2.DescribeVolumesOutput{Volumes: []ec2types.Volume{v}}, nil
+		return f.describe()
 	case *ec2.DescribeInstancesInput:
 		return &ec2.DescribeInstancesOutput{Reservations: []ec2types.Reservation{{Instances: []ec2types.Instance{{
 			InstanceId:          aws.String("i-0self"),
 			BlockDeviceMappings: []ec2types.InstanceBlockDeviceMapping{{DeviceName: aws.String("/dev/xvda")}},
 		}}}}}, nil
 	case *ec2.AttachVolumeInput:
+		if f.attachErr == nil || f.attachStarts {
+			f.state, f.attachState = ec2types.VolumeStateInUse, ec2types.VolumeAttachmentStateAttaching
+		}
 		if f.attachErr != nil {
 			return nil, f.attachErr
 		}
-		f.attached = true
 		return &ec2.AttachVolumeOutput{}, nil
 	case *ec2.ModifyInstanceAttributeInput:
 		f.modify = in
@@ -85,18 +97,69 @@ func (f *snapshotMountEC2) answer(service, op string, in any) (any, error) {
 		}
 		return &ec2.ModifyInstanceAttributeOutput{}, nil
 	case *ec2.DeleteVolumeInput:
-		f.deleted = append(f.deleted, aws.ToString(in.VolumeId))
+		f.deletes++
 		if f.deleteErr != nil {
 			return nil, f.deleteErr
 		}
+		f.settleCreate()
+		if f.state != ec2types.VolumeStateAvailable && f.state != ec2types.VolumeStateError {
+			return nil, sdkanswer.Err("IncorrectState")
+		}
+		f.state = ec2types.VolumeStateDeleted
+		f.deleted = append(f.deleted, aws.ToString(in.VolumeId))
 		return &ec2.DeleteVolumeOutput{}, nil
 	}
 	return nil, errors.New("snapshotMountEC2: unexpected " + service + " " + op)
 }
 
+// settleCreate ends the volume's creation once creatingFor has passed.
+func (f *snapshotMountEC2) settleCreate() {
+	if f.state == ec2types.VolumeStateCreating && f.creatingFor >= 0 && time.Since(f.createdAt) >= f.creatingFor {
+		f.state = ec2types.VolumeStateAvailable
+	}
+}
+
+func (f *snapshotMountEC2) describe() (any, error) {
+	f.settleCreate()
+	if f.state == ec2types.VolumeStateDeleted {
+		return nil, sdkanswer.Err("InvalidVolume.NotFound")
+	}
+	v := ec2types.Volume{VolumeId: aws.String("vol-0snap"), State: f.state}
+	if f.attachState != "" {
+		v.Attachments = []ec2types.VolumeAttachment{{InstanceId: aws.String("i-0self"), Device: aws.String("/dev/sdf"), State: f.attachState}}
+		switch {
+		case f.attachState != ec2types.VolumeAttachmentStateAttaching:
+		case f.attachFails:
+			// Reported attaching once, then the attach fails.
+			f.state, f.attachState = ec2types.VolumeStateAvailable, ""
+		case f.attaching == 0:
+			f.attachState = ec2types.VolumeAttachmentStateAttached
+		case f.attaching > 0:
+			f.attaching--
+		}
+		if v.Attachments[0].State == ec2types.VolumeAttachmentStateAttached {
+			f.reportedAttached = true
+		}
+	}
+	return &ec2.DescribeVolumesOutput{Volumes: []ec2types.Volume{v}}, nil
+}
+
+// mountRun is how mountSnapshotWith runs a mount: its context (nil:
+// Background), and its waits (zero: short ones).
+type mountRun struct {
+	ctx        context.Context
+	mountWait  time.Duration
+	settleWait time.Duration
+}
+
 // mountSnapshot runs a snapshot mount on instance i-0self in us-west-2a
 // against f, with the tagtest Detector on the client.
 func mountSnapshot(t *testing.T, f *snapshotMountEC2, opts SnapshotMountOptions) (*MountSnapshotResult, error) {
+	t.Helper()
+	return mountSnapshotWith(t, f, opts, mountRun{})
+}
+
+func mountSnapshotWith(t *testing.T, f *snapshotMountEC2, opts SnapshotMountOptions, run mountRun) (*MountSnapshotResult, error) {
 	t.Helper()
 	restore := instanceIdentity
 	instanceIdentity = func(context.Context, aws.Config) (*imds.GetInstanceIdentityDocumentOutput, error) {
@@ -104,13 +167,26 @@ func mountSnapshot(t *testing.T, f *snapshotMountEC2, opts SnapshotMountOptions)
 		out.InstanceID, out.Region, out.AvailabilityZone = "i-0self", "us-west-2", "us-west-2a"
 		return out, nil
 	}
-	delays := snapshotAttachDelays
-	snapshotAttachDelays = [2]time.Duration{time.Millisecond, time.Millisecond}
-	t.Cleanup(func() { instanceIdentity, snapshotAttachDelays = restore, delays })
+	delays, mountWait, settleWait := snapshotPollDelays, snapshotMountWait, snapshotSettleWait
+	t.Cleanup(func() {
+		instanceIdentity, snapshotPollDelays, snapshotMountWait, snapshotSettleWait = restore, delays, mountWait, settleWait
+	})
+	snapshotPollDelays = [2]time.Duration{time.Millisecond, time.Millisecond}
+	snapshotMountWait, snapshotSettleWait = 2*time.Second, 2*time.Second
+	if run.mountWait > 0 {
+		snapshotMountWait = run.mountWait
+	}
+	if run.settleWait > 0 {
+		snapshotSettleWait = run.settleWait
+	}
+	ctx := run.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cfg := sdkanswer.Config("us-west-2", f.answer)
 	d := tagtest.New(t, libtags.ToolSpawn)
 	d.Install(&cfg)
-	res, err := NewClientFromConfig(cfg).AttachSnapshotToSelfWithOptions(context.Background(), "snap-0abc", opts)
+	res, err := NewClientFromConfig(cfg).AttachSnapshotToSelfWithOptions(ctx, "snap-0abc", opts)
 	mustHaveCreate(t, d, "EC2", "CreateVolume")
 	return res, err
 }
@@ -244,7 +320,6 @@ func TestVolumeAttachedTo(t *testing.T) {
 		}
 		return &ec2.DescribeVolumesOutput{Volumes: []ec2types.Volume{v}}
 	}
-	retry := volumeAttachedTo("i-self")
 	for _, c := range []struct {
 		name      string
 		out       *ec2.DescribeVolumesOutput
@@ -259,10 +334,18 @@ func TestVolumeAttachedTo(t *testing.T) {
 		{"error", vol(ec2types.VolumeStateError, "", ""), false, true},
 		{"no volume yet", &ec2.DescribeVolumesOutput{}, true, false},
 	} {
+		retry := volumeAttachedTo("i-self")
 		got, err := retry(context.Background(), nil, c.out, nil)
 		if got != c.wantRetry || (err != nil) != c.wantErr {
 			t.Errorf("%s: retry %v err %v, want retry %v err %v", c.name, got, err, c.wantRetry, c.wantErr)
 		}
+	}
+	// Seen attaching, then available with no attachment: the attach failed,
+	// and the wait ends there rather than running out.
+	retry := volumeAttachedTo("i-self")
+	_, _ = retry(context.Background(), nil, vol(ec2types.VolumeStateInUse, "i-self", ec2types.VolumeAttachmentStateAttaching), nil)
+	if got, err := retry(context.Background(), nil, vol(ec2types.VolumeStateAvailable, "", ""), nil); got || err == nil {
+		t.Errorf("attaching, then available: retry %v err %v, want the wait ended with the failed attach", got, err)
 	}
 }
 
@@ -350,4 +433,108 @@ func TestTheAccountFootprintPlansALeftoverSnapshotMountVolume(t *testing.T) {
 	}
 	wantRes(t, by, fs.TypeVolume+" vol-0aaaaaaaaaaaaaaa1", footprint.OwnershipTagged, footprint.ClassLitter, true)
 	wantRes(t, by, fs.TypeVolume+" vol-0bbbbbbbbbbbbbbb2", footprint.OwnershipTagged, footprint.ClassPermanent, false)
+}
+
+// The review findings on spawn#1725, each a way a volume the mount made could
+// outlive the instance without --keep.
+
+// 1. A cancelled mount (Ctrl-C, a caller's deadline) still deletes the volume
+// it made: the cleanup runs on a context of its own, not the cancelled one.
+func TestSnapshotMountCancelledStillDeletesItsVolume(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := &snapshotMountEC2{creatingFor: 30 * time.Millisecond}
+	f.onDescribe = cancel // cancelled while the volume is still creating
+	_, err := mountSnapshotWith(t, f, SnapshotMountOptions{}, mountRun{ctx: ctx})
+	if err == nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled mount returned %v, want the cancellation", err)
+	}
+	if len(f.deleted) != 1 {
+		t.Errorf("the cancelled mount left its volume (deletes tried %d, calls %v): %v", f.deletes, f.ops, err)
+	}
+	if !strings.Contains(err.Error(), "vol-0snap was deleted again") {
+		t.Errorf("error %q does not say the volume was deleted", err)
+	}
+}
+
+// 2. The attach fails after it started (the volume is available again): the
+// wait for it fails, and the volume is deleted.
+func TestSnapshotMountDeletesAVolumeWhoseAttachFailed(t *testing.T) {
+	f := &snapshotMountEC2{attachFails: true}
+	_, err := mountSnapshot(t, f, SnapshotMountOptions{})
+	if err == nil {
+		t.Fatal("a failed attach succeeded")
+	}
+	if len(f.deleted) != 1 {
+		t.Errorf("the volume whose attach failed was left (calls %v): %v", f.ops, err)
+	}
+	if f.modify != nil {
+		t.Errorf("DeleteOnTermination was set on a volume that is not attached: %+v", f.modify)
+	}
+}
+
+// 2b. The wait for the attach runs out with the volume still attaching here:
+// it is set to die with the instance, not left to outlive it.
+func TestSnapshotMountStillAttachingIsSetToDieWithTheInstance(t *testing.T) {
+	f := &snapshotMountEC2{attaching: -1}
+	_, err := mountSnapshotWith(t, f, SnapshotMountOptions{}, mountRun{mountWait: 40 * time.Millisecond, settleWait: 40 * time.Millisecond})
+	if err == nil {
+		t.Fatal("an attach that never finished succeeded")
+	}
+	if f.modify == nil || !aws.ToBool(f.modify.BlockDeviceMappings[0].Ebs.DeleteOnTermination) {
+		t.Errorf("the still-attaching volume was not set DeleteOnTermination (calls %v): %v", f.ops, err)
+	}
+	if f.deletes != 0 {
+		t.Errorf("tried to delete an attaching volume %d time(s)", f.deletes)
+	}
+	if !strings.Contains(err.Error(), "set to be deleted when the instance terminates") {
+		t.Errorf("error %q does not say what became of the volume", err)
+	}
+}
+
+// 3. AttachVolume fails although the attach started (a retry that met the
+// first attempt's attachment, a lost response): the volume is attaching
+// here, so the mount goes on with it, and it dies with the instance. Deleting
+// it instead fails (it is in use) and leaves it attached for good.
+func TestSnapshotMountGoesOnWhenAFailedAttachStarted(t *testing.T) {
+	f := &snapshotMountEC2{attachErr: sdkanswer.Err("VolumeInUse"), attachStarts: true, attaching: 1}
+	res, err := mountSnapshot(t, f, SnapshotMountOptions{})
+	if err != nil {
+		t.Fatalf("the mount gave up on an attach that started: %v (calls %v)", err, f.ops)
+	}
+	if !res.DeleteOnTermination || res.DeviceName != "/dev/sdf" {
+		t.Errorf("result %+v: want the attached volume, set DeleteOnTermination", res)
+	}
+	if f.deletes != 0 {
+		t.Errorf("tried to delete the attached volume %d time(s)", f.deletes)
+	}
+}
+
+// 4. The wait for the volume to be available runs out while it is still
+// creating, which DeleteVolume refuses: the cleanup waits for it to finish,
+// then deletes it.
+func TestSnapshotMountWaitsOutACreatingVolumeToDeleteIt(t *testing.T) {
+	f := &snapshotMountEC2{creatingFor: 120 * time.Millisecond}
+	_, err := mountSnapshotWith(t, f, SnapshotMountOptions{}, mountRun{mountWait: 30 * time.Millisecond})
+	if err == nil {
+		t.Fatal("a volume that never became available in time was mounted")
+	}
+	if len(f.deleted) != 1 {
+		t.Errorf("the volume still creating at the timeout was left (deletes tried %d): %v", f.deletes, err)
+	}
+}
+
+// 4b. One that never stops creating cannot be deleted: the error says which
+// volume is left, in what state, and the command that removes it.
+func TestSnapshotMountNamesAVolumeItCannotDelete(t *testing.T) {
+	f := &snapshotMountEC2{creatingFor: -1}
+	_, err := mountSnapshotWith(t, f, SnapshotMountOptions{}, mountRun{mountWait: 20 * time.Millisecond, settleWait: 20 * time.Millisecond})
+	if err == nil {
+		t.Fatal("a volume that never became available was mounted")
+	}
+	for _, want := range []string{"volume vol-0snap is left behind, creating", "aws ec2 delete-volume --volume-id vol-0snap"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not say %q", err, want)
+		}
+	}
 }

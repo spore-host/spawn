@@ -4,7 +4,8 @@
 //
 // The answer runs at the end of the Initialize step, after every other
 // Initialize middleware and before serialization, so nothing is sent: a call
-// returns what the test's Func returns. A Func that returns a nil output and
+// returns what the test's Func returns, or its context's error when the
+// context is already done. A Func that returns a nil output and
 // no error gets the operation's zero output (for the services in clientTypes).
 package sdkanswer
 
@@ -48,6 +49,12 @@ func Install(cfg *aws.Config, f Func) {
 	cfg.APIOptions = append(cfg.APIOptions, func(stack *middleware.Stack) error {
 		return stack.Initialize.Add(middleware.InitializeMiddlewareFunc(MiddlewareID,
 			func(ctx context.Context, in middleware.InitializeInput, _ middleware.InitializeHandler) (middleware.InitializeOutput, middleware.Metadata, error) {
+				// A call on a context already done fails, as it would before
+				// it reached the network, so a test sees a call a cancelled
+				// caller could not have made.
+				if err := ctx.Err(); err != nil {
+					return middleware.InitializeOutput{}, middleware.Metadata{}, err
+				}
 				service, op := awsmiddleware.GetServiceID(ctx), awsmiddleware.GetOperationName(ctx)
 				out, err := f(service, op, in.Parameters)
 				if err != nil {

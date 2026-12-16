@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
+	"syscall"
 
 	"github.com/spf13/cobra"
 	"github.com/spore-host/spawn/pkg/aws"
@@ -239,6 +241,15 @@ func runSnapshotMount(cmd *cobra.Command, args []string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// A Ctrl-C cancels the mount instead of killing the process, so the
+	// volume it made is cleaned up (spawn#1686): deleted, or set to die with
+	// the instance. A second Ctrl-C, during that cleanup, kills it as usual.
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
 	snapshotID := args[0]
 	mountPoint := args[1]
 

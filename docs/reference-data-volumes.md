@@ -192,7 +192,13 @@ attaches it, and mounts it read-only (`--rw` for read-write).
   works, but spawn warns that the volume will outlive the instance. The warning
   gives the `aws ec2 modify-instance-attribute` command that fixes it. Once the
   instance is gone, `spawn cleanup` removes the leftover volume.
-- If the volume can't be attached, spawn deletes it again (unless `--keep`).
+- If the mount fails, or you press Ctrl-C, spawn cleans up the volume it made
+  (unless `--keep`):
+  - one already attached is set to be deleted with the instance;
+  - any other is deleted.
+
+  If it can't, the error names the volume and gives the command that removes
+  it.
 
 ## From Nextflow (nf-spawn)
 

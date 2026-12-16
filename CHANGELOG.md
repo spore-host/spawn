@@ -76,9 +76,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     credentials lack it, the mount still works, but spawn warns that the
     volume will outlive the instance and prints the
     `aws ec2 modify-instance-attribute` command that fixes it.
-  - **A failed attach:** a volume the mount created but couldn't attach is
-    now deleted again (`ec2:DeleteVolume`). If that delete fails too, the
-    error names the volume.
+  - **When the mount fails or is cancelled:** the volume it created
+    doesn't outlive the instance. This covers Ctrl-C, a wait that runs out
+    and an attach that fails.
+    - If the volume is attached or attaching to the instance, it's set to be
+      deleted with the instance.
+    - Otherwise it's deleted (`ec2:DeleteVolume`), after spawn waits for it
+      to finish creating if it hasn't yet.
+    - If spawn can't do either, the error names the volume, says what state
+      it's in, and gives the command that removes it.
+    - `--keep` keeps the volume in every one of these cases.
+  - **An attach that reports an error but started anyway** (a retried
+    request, or a lost response) is now used: the mount goes on with that
+    volume, instead of trying to delete a volume that's in use.
 
 ### Added
 
