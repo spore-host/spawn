@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"log"
 	"strings"
 	"sync"
@@ -193,7 +192,7 @@ func (d *recordingDeleter) Describe(_ context.Context, r footprint.Resource) (fo
 	d.describedARNs = append(d.describedARNs, r.ARN)
 	if why, ok := d.inUse[r.ARN]; ok {
 		// As pkg/teardown's Describe refuses one (spawn#1720).
-		return footprint.Resource{}, fmt.Errorf("kept %s: %w: %s", r.Name, teardown.ErrInUse, why)
+		return footprint.Resource{}, teardown.InUse(why)
 	}
 	return footprint.Resource{Tags: r.Tags}, nil
 }
@@ -673,9 +672,10 @@ func TestAccountIdleConstantsAgree(t *testing.T) {
 	}
 }
 
-// spawn#1720: what the plan's re-check finds in use is logged kept, with
-// why (teardown.Settle), not would-delete, nor failed with its why only in
-// an error; and what depends on it stays out of would_delete.
+// spawn#1720: what the plan's re-check finds in use is logged refused, with
+// why (teardown.InUse, a footprint.RefusalError, libs#99), not would-delete,
+// nor failed with its why only in an error; and what depends on it stays out
+// of would_delete.
 func TestAccountIdleLogsWhatTheReCheckFindsInUseAsRefused(t *testing.T) {
 	w := newIdleWorld(t)
 	sg := "arn:aws:ec2:us-east-1:" + idleAcct + ":security-group/sg-0123456789abcdef0"
@@ -688,7 +688,7 @@ func TestAccountIdleLogsWhatTheReCheckFindsInUseAsRefused(t *testing.T) {
 	}
 	logs := w.logs.String()
 	for _, want := range []string{
-		`outcome=refused type=AWS::EC2::SecurityGroup name=spawn-mpi-x arn=` + sg + ` reason="in use at the re-check: `,
+		`outcome=refused type=AWS::EC2::SecurityGroup name=spawn-mpi-x arn=` + sg + ` reason="at the re-check: in use: on 1 network interface(s)"`,
 		"account-idle REPORT account=" + idleAcct + " region=us-east-1 would_delete=0 kept=2",
 	} {
 		if !strings.Contains(logs, want) {
@@ -746,5 +746,58 @@ func TestAccountIdleLogsAReCheckThatCannotReadAsFailed(t *testing.T) {
 	}
 	if strings.Contains(logs, "outcome=refused") {
 		t.Errorf("a failed read is logged refused:\n%s", logs)
+	}
+}
+
+// calquefootprint judges calque's rows with footprint.Deletable, which since
+// libs v0.59.0 refuses what is in use (libs#99) and what a CloudFormation
+// stack's tags name (libs#100), and calque releases no stack: the reaper's
+// calque report reads deletable=false for both, and would_delete counts
+// neither.
+func TestAccountIdleCalqueReportRefusesStackTaggedAndActiveRows(t *testing.T) {
+	long := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	queue := func(model string, kv ...string) calquefootprint.Queue {
+		name := calquefootprint.PoolQueueName(model)
+		tg := libtags.For(calquefootprint.Tool, "pool:"+model, long, "")
+		tg["calque:managed"] = "true"
+		for i := 0; i+1 < len(kv); i += 2 {
+			tg[kv[i]] = kv[i+1]
+		}
+		return calquefootprint.Queue{Region: "us-east-1", Name: name, ARN: "arn:aws:sqs:us-east-1:" + idleAcct + ":" + name, Tags: tg, Created: long}
+	}
+	idle, stacked := queue("org/idle"), queue("org/stacked", footprint.StackNameTag, "calque-pools",
+		footprint.StackIDTag, "arn:aws:cloudformation:us-east-1:"+idleAcct+":stack/calque-pools/1")
+	snap := func(qs ...calquefootprint.Queue) *calquefootprint.Snapshot {
+		return &calquefootprint.Snapshot{Account: idleAcct, Regions: []string{"us-east-1"}, AllRegions: true, Incomplete: map[string]bool{}, Queues: qs}
+	}
+
+	// Active: no report reaches it (calque's activity holds the account),
+	// but the row itself is refused.
+	busy := queue("org/busy")
+	busy.Visible = 3
+	for _, r := range calquefootprint.Classify(snap(busy), long.AddDate(0, 1, 0), 0).Report.Resources {
+		if r.ARN == busy.ARN && (r.Class != footprint.ClassActive || r.Deletable) {
+			t.Errorf("calque's active queue: class %s deletable %v (%s); want active, not deletable", r.Class, r.Deletable, r.Reason)
+		}
+	}
+
+	w := newIdleWorld(t)
+	w.calque = calquefootprint.Classify(snap(idle, stacked), w.clock.Now(), 0)
+	w.markActive("us-east-1", lifecycle.ScopeGlobal)
+	w.run()
+	w.clock.add(leasejudge.MarkBound + 25*time.Hour)
+	if sum := w.run(); sum.AccountIdleReported != 2 {
+		t.Fatalf("%+v: want both scopes reported", sum)
+	}
+	logs := w.logs.String()
+	for _, want := range []string{
+		"deletable=true class=litter type=" + calquefootprint.TypeQueue + " name=" + idle.Name + " arn=" + idle.ARN,
+		"deletable=false class=litter type=" + calquefootprint.TypeQueue + " name=" + stacked.Name + " arn=" + stacked.ARN +
+			` reason="` + footprint.StackReason("calque-pools"),
+		"account-idle REPORT tool=calque account=" + idleAcct + " would_delete=1 kept=1",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("logs lack %q:\n%s", want, logs)
+		}
 	}
 }

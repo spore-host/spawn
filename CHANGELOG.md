@@ -7,6 +7,89 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`spawn teardown` reports what is in use as `refused`, and its delete
+  guard keeps what a CloudFormation stack owns** (libs#99, libs#100, #1657).
+  spawn now builds against libs v0.60.0, whose shared guard (from v0.59.0)
+  does both. What an idle teardown deletes is unchanged: nothing in use, and
+  everything else it can remove, the leftovers of a deleted or failed stack
+  included. What changes is how `spawn teardown`, `spawn footprint -o json`
+  and the TTL reaper's account-idle report read:
+
+  - A resource the plan classes in use (a running instance, a security group
+    on a network interface, an instance profile on a live instance, a pool
+    with workers, a policy attached to something teardown does not remove
+    first) is `refused`, not `kept`. `kept` now means left for good: not
+    spawn's, spore.host's own service, permanent, user data, or a stack's.
+    `refused` means left for now. Its reason is the footprint's, for example
+    `in use (active: instance is running)`, and in `spawn footprint -o json`
+    an active row's reason starts `in use` rather than `class active is
+    never deleted by teardown`.
+  - What the re-check finds in use reads `at the re-check: in use: <why>`
+    (it read `in use at the re-check: <why>`), and what only the delete
+    finds in use reads `at the delete: in use: <why>`. These are still not
+    failures, and `spawn teardown` still exits 0 for them.
+  - A resource whose `aws:cloudformation:stack-name` or `stack-id` tag names
+    a stack is not deletable ("owned by CloudFormation stack <name>; delete
+    or update the stack") unless spawn's footprint read that stack and found
+    it gone, failed (`ROLLBACK_COMPLETE`, `DELETE_FAILED`, ...), or unable to
+    delete the resource. Those leftovers are still teardown's to remove:
+    their rows in `spawn footprint -o json` carry a new `stack_released`
+    field, the stack's ID, and stay deletable. A stack whose listing failed
+    releases nothing. A plan made by an older spawn has no `stack_released`,
+    so its stack leftovers are kept; run `spawn footprint -o json` again.
+  - Nothing is released from a gone or failed stack while a live spore.host
+    stack that the footprint listed still holds it, whichever stack its tags
+    name: a resource one stack retained and another then imported stays with
+    the live stack, as permanent. A `stack-id` tag naming a stack in another
+    account is not read as "no longer exists": the footprint lists only its
+    own account's stacks, so that resource is kept out of every plan.
+  - What a stack that is mid-operation (`*_IN_PROGRESS`) has failed to delete
+    so far is kept with the stack as permanent. It used to be offered as
+    litter, but a stack being updated or deleted still holds it.
+  - With `--verbose`, the CLI's last-mile check reports the self-hosted
+    reaper's residue as `refused` when it is in use. It used to report a
+    warning.
+  - The TTL reaper's report of calque's footprint (`account-idle REPORT
+    tool=calque ...`) changes too. calque's footprint judges its rows with
+    the same shared guard, and calque releases no stack, so a calque row
+    that is in use or tagged with a CloudFormation stack now reads
+    `deletable=false`, and `tool=calque ... would_delete=N` drops by those
+    rows. (An in-use calque row seldom reaches the report: calque's activity
+    keeps the account active.)
+  - In the reaper's report, `kept=M` and `account_idle_kept` count every row
+    that is not would-delete: kept, refused, skipped and failed alike, until
+    #1657 splits them before reap. `account_idle_refused` counts accounts
+    the reaper refuses to tear down (the infra account), not refused rows.
+
+  To deploy, update the reaper's Lambda code: the operated reaper's SAM
+  stack, and `spawn reaper deploy` for a self-hosted one. Its account-idle
+  report lines change. There are no IAM changes.
+
+### Fixed
+
+- **`spawn teardown` no longer fails on an empty bucket still in its grace**
+  (#1742). A spawn staging or results bucket that is empty, but not yet for
+  the 7-day grace (`spawn:empty-since`), was a failed step, so the first idle
+  teardown of an account with one exited non-zero and the reaper's report
+  showed a failure. It is now `refused`, left for now, with the same reason;
+  the teardown exits 0, and a teardown after the grace deletes it. A bucket
+  sweep that fails is still a failure.
+- **The TTL reaper's account-idle sweep waits, briefly, for a lease table it
+  has just made** (libs#103, libs v0.60.0). When a scope's lifecycle table
+  was deleted between the reaper's read of the lease and its `Observe`,
+  `Observe` re-created the table and could then fail on its first writes,
+  which DynamoDB refuses for a few seconds after it reports a new table
+  ACTIVE. The scope was then skipped as "lease unavailable". `Observe` now
+  waits for the table to accept the write. The reaper bounds that wait, and
+  the wait for a new table to become ACTIVE, at 2 minutes rather than
+  lifecycle's 10-minute default: the sweep runs inside one 15-minute
+  invocation, before the next account's TTL reaps, and a long wait would
+  delay them. A table still not ready after 2 minutes leaves the scope
+  skipped for that run, which tears nothing down. The same redeploy of the
+  reaper's Lambda code applies.
+
 ## [0.176.0] - 2026-12-17
 
 ### Changed

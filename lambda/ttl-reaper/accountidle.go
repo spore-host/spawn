@@ -29,7 +29,6 @@ import (
 	"github.com/spore-host/spawn/pkg/reaperconfig"
 	"github.com/spore-host/spawn/pkg/scheduler"
 	"github.com/spore-host/spawn/pkg/tagprefix"
-	"github.com/spore-host/spawn/pkg/teardown"
 )
 
 // The account-idle sweep (spawn#1654, part of the leave-no-trace epic
@@ -223,10 +222,28 @@ func parseAccountIdleGrace(v string) time.Duration {
 	return d
 }
 
+// leaseWaitTimeout bounds how long one lifecycle call of the sweep waits for
+// a lease table (lifecycle Options.WaitTimeout, whose default is 10 min). Of
+// the calls the sweep makes, only Observe waits so: it re-creates a table
+// deleted since the Get before it, waits for it to become ACTIVE and, from
+// libs v0.60.0 (libs#103), for it to accept the write. The sweep runs inside
+// the reaper's one invocation (Timeout 900 s in template.yaml, every 10 min),
+// last for each account but before the next account's TTL reaps, so a
+// 10-minute wait would cost the accounts after it their reaping. A new table
+// turns ACTIVE, and accepts writes, in seconds. Past the bound, Observe fails
+// and the scope is skipped this run (lease unavailable), which tears nothing
+// down.
+const leaseWaitTimeout = 2 * time.Minute
+
 // newLeaseClient is the lifecycle client for an account's lease tables, over
 // cfg (the member role's credentials).
 func newLeaseClient(cfg aws.Config) (*lifecycle.Client, error) {
-	return lifecycle.New(lifecycle.Options{
+	return lifecycle.New(leaseOptions(cfg))
+}
+
+// leaseOptions are newLeaseClient's options.
+func leaseOptions(cfg aws.Config) lifecycle.Options {
+	return lifecycle.Options{
 		DynamoDB: func(region string) (lifecycle.API, error) {
 			c := cfg.Copy()
 			c.Region = region
@@ -234,7 +251,8 @@ func newLeaseClient(cfg aws.Config) (*lifecycle.Client, error) {
 		},
 		ControlRegion: leaseControlRegion,
 		Owner:         leaseOwner,
-	})
+		WaitTimeout:   leaseWaitTimeout,
+	}
 }
 
 // infraTablesAPI is the one DynamoDB call the infra-account signals make, on
@@ -653,6 +671,7 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 	// (#750, #1660): first, before any read.
 	if err := GuardTeardown(acct.accountID); err != nil {
 		log.Printf("account-idle: account=%s: refused: %v", acct.label, err)
+		// An account, not a row: see Summary.AccountIdleRefused.
 		sum.AccountIdleRefused++
 		return
 	}
@@ -971,10 +990,9 @@ func (r *reaper) reportScope(ctx context.Context, acct account, scope string, fp
 		log.Printf("account-idle: account=%s region=%s: plan: %v", acct.accountID, scope, err)
 		return false
 	}
-	// Report mode, always: reap is spawn#1657.
+	// Report mode, always: reap is spawn#1657. What is in use is refused,
+	// with why (as planned, or at the re-check: teardown.InUse), not failed.
 	res, err := footprint.Execute(ctx, plan, footprint.ModeReport, fp.deleter, lease)
-	// What the re-check kept as in use, labelled kept or refused, with why.
-	teardown.Settle(res)
 	if res == nil {
 		log.Printf("account-idle: account=%s region=%s: execute: %v", acct.accountID, scope, err)
 		return false
@@ -987,6 +1005,13 @@ func (r *reaper) reportScope(ctx context.Context, acct account, scope string, fp
 		log.Printf("account-idle REPORT account=%s region=%s%s outcome=%s type=%s name=%s arn=%s reason=%q",
 			acct.accountID, scope, label, a.Outcome, a.Type, a.Name, a.ARN, why)
 	}
+	// kept= is every row that is not would-delete: kept (left for good),
+	// refused (in use, or in a bucket's grace: left for now), skipped (what
+	// a refused or failed row depends on) and failed alike, and so is
+	// Summary.AccountIdleKept. Report mode deletes nothing, so the sum is
+	// enough today. TODO(#1657): split failed (and refused) from kept before
+	// reap is enabled, so that a failure is counted and alarmed on, not
+	// read as left for good.
 	would := res.Count(footprint.OutcomeWouldDelete)
 	kept := len(res.Actions) - would
 	log.Printf("account-idle REPORT account=%s region=%s%s would_delete=%d kept=%d", acct.accountID, scope, label, would, kept)

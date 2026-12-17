@@ -38,9 +38,12 @@
 //     dependency on its global role would not reach the role's plan; the
 //     class does. Not what a failed stack made, nor what its stack could
 //     not delete, nor what a deleted stack left: those are litter, with
-//     Facts.Litter's reason, so teardown can remove them. And what a stack
-//     in a region the footprint does not scan made (Facts.OutOfScope):
-//     that footprint cannot judge it, so no plan from it deletes it;
+//     Facts.Litter's reason, and released from their stack
+//     (Resource.StackReleased), so teardown can remove them, unless another
+//     listed stack, live, holds them. And what a stack in a region the
+//     footprint does not scan, or in another account, made
+//     (Facts.OutOfScope): that footprint cannot judge it, so no plan from it
+//     deletes it;
 //   - user-data: what holds the user's data or is the user's (a results
 //     bucket that is not provably empty, any other bucket, AMIs, snapshots,
 //     a workstation key pair, an Elastic IP spawn did not allocate);
@@ -56,14 +59,22 @@
 // # Deletable
 //
 // Deletable: footprint.Deletable with Patterns (tagged, managed-by=spawn, not
-// service, not permanent, not user data, and a name Patterns registers for its
-// type), and not active (spawn#1720). footprint.Deletable lets an active
-// resource through, for the idle backstop, which plans only once nothing is
-// active; spawn never deletes one, on any path, and footprint.Execute then
-// keeps everything it depends on. So the deletable classes are litter and
-// residue. Patterns lists only the types pkg/teardown has a deleter for (a
-// test holds the two equal), so a type spawn only reports can never be
-// planned for deletion.
+// service, not permanent, not user data, owned by no CloudFormation stack
+// that still holds it, not active, and a name Patterns registers for its
+// type). Since libs v0.59.0 footprint.Deletable itself refuses an active
+// resource ("in use", libs#99), and footprint.Execute, which re-applies it,
+// refuses one without reading it and skips everything it depends on
+// (spawn#1720). So the deletable classes are litter and residue. Patterns
+// lists only the types pkg/teardown has a deleter for (a test holds the two
+// equal), so a type spawn only reports can never be planned for deletion.
+//
+// The stack rule (libs#100) reads only the aws:cloudformation tags. Facts.Stack
+// is spawn's own, and covers what they miss: the types CloudFormation does
+// not tag (an IAM role), found in a stack's resources. What a stack that is
+// gone, or failed, left is released from the tag rule by the footprint
+// (Resource.StackReleased, set by pkg/aws only where it read that stack, in
+// the footprint's account, and no live stack it listed holds the resource),
+// so that teardown can remove it.
 package footprintspawn
 
 import (
@@ -221,7 +232,8 @@ type Facts struct {
 	// orphan, a failed stack's leftover).
 	Litter string
 	// OutOfScope: why this footprint cannot judge it (a resource made by a
-	// stack in a region it does not scan), so no plan of it deletes it.
+	// stack in a region it does not scan, or in another account), so no
+	// plan of it deletes it.
 	OutOfScope string
 }
 
@@ -256,22 +268,12 @@ func Classify(r footprint.Resource, f Facts) (footprint.Class, string) {
 	return footprint.ClassLitter, f.Litter
 }
 
-// ActiveKept is Deletable's reason for an active resource.
-const ActiveKept = "class active is never deleted by teardown: what is in use is kept, and so is everything it depends on"
-
-// Deletable is spawn's delete guard: footprint.Deletable with Patterns, and
-// one rule more, that an active resource is never deleted (ActiveKept). It
-// reports the first rule that refuses r, as footprint.Deletable does.
-//
-// footprint.Execute re-applies footprint.Deletable alone, so the rule is
-// enforced again where a plan is carried out: pkg/teardown's re-check refuses
-// what the plan classes active, and what it finds in use, before any delete.
+// Deletable is spawn's delete guard: footprint.Deletable with Patterns. It
+// reports the first rule that refuses r. footprint.Execute re-applies the
+// same guard where a plan is carried out, to the plan and again to what
+// pkg/teardown's re-check reads from the account.
 func Deletable(r footprint.Resource) (bool, string) {
-	ok, why := footprint.Deletable(r, Tool, Patterns)
-	if ok && r.Class == footprint.ClassActive {
-		return false, ActiveKept
-	}
-	return ok, why
+	return footprint.Deletable(r, Tool, Patterns)
 }
 
 // Finish fills r's Ownership, Class, Deletable and Reason from its name, tags

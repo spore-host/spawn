@@ -14,9 +14,12 @@ name or the old spawn:managed tag matched (ownership legacy-name), and anything
 another tool owns (calque, lagotto), is never deleted. Anything in use (a live
 instance, an instance profile on one, a security group on a network interface,
 a pool with workers, a policy attached to anything teardown does not remove
-first) is kept, and so is everything it depends on. So is a resource whose
-re-check cannot read what may be using it, but its row reads failed and
-teardown exits non-zero. Dependents go first: an
+first) is refused, and what it depends on is skipped: both are left for now,
+for a later teardown once nothing uses them, and neither is a failure. Kept
+means left for good: not spawn's, spore.host's own service, permanent, user
+data, or a CloudFormation stack's. A resource whose re-check cannot read what
+may be using it is left too, but its row reads failed and teardown exits
+non-zero. Dependents go first: an
 instance before its security group and profile, a profile before its role, a
 role before its policies.
 

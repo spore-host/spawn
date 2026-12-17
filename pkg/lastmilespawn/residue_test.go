@@ -274,6 +274,46 @@ func TestResidueCheckerGroup(t *testing.T) {
 	}
 }
 
+// libs#99: the residue in use is refused, with why, through
+// footprint.Execute as libs/lastmile runs it (report mode, no lease): not
+// failed, which lastmile reports as a warning, and with no error. A read the
+// re-check cannot make still fails.
+func TestResidueInUseIsRefusedNotFailed(t *testing.T) {
+	ctx := context.Background()
+	west := groupRes("us-west-2")
+	plan, err := footprint.NewPlan(fs.Tool, Patterns(), []footprint.Resource{roleRes(), west})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(c *ResidueChecker) map[string]footprint.Action {
+		res, _ := footprint.Execute(ctx, plan, footprint.ModeReport, ReportOnlyDeleter{Residue: c}, nil)
+		o := map[string]footprint.Action{}
+		for _, a := range res.Actions {
+			o[a.ARN] = a
+		}
+		return o
+	}
+	busy := map[string]*schedFake{"us-west-2": {exists: true, tags: managed(), jobs: []string{reaperdeploy.JobLogGroup}}}
+	o := run(checker(&iamFake{roles: map[string]map[string]string{reaperdeploy.TeardownInvokeRoleName: managed()}}, busy))
+	if a := o[west.ARN]; a.Outcome != footprint.OutcomeRefused || a.Err != nil ||
+		a.Reason != "at the re-check: in use: it still holds the reaper's self-removal job "+reaperdeploy.JobLogGroup {
+		t.Errorf("a group holding a job: %s (%q, %v), want refused, in use", a.Outcome, a.Reason, a.Err)
+	}
+	if a := o[roleRes().ARN]; a.Outcome != footprint.OutcomeSkipped {
+		t.Errorf("the role behind a busy group: %s (%q), want skipped", a.Outcome, a.Reason)
+	}
+	o = run(checker(&iamFake{roles: map[string]map[string]string{reaperdeploy.TeardownInvokeRoleName: managed(), reaperdeploy.RoleName: managed()}}, nil))
+	if a := o[roleRes().ARN]; a.Outcome != footprint.OutcomeRefused || a.Err != nil ||
+		!strings.HasPrefix(a.Reason, "at the re-check: in use: ") || !strings.Contains(a.Reason, reaperdeploy.RoleName) {
+		t.Errorf("the role while the reaper's is there: %s (%q, %v), want refused, in use, naming it", a.Outcome, a.Reason, a.Err)
+	}
+	o = run(checker(&iamFake{roles: map[string]map[string]string{reaperdeploy.TeardownInvokeRoleName: managed()},
+		err: map[string]error{reaperdeploy.RoleName: errors.New("throttled")}}, nil))
+	if a := o[roleRes().ARN]; a.Outcome != footprint.OutcomeFailed || a.Err == nil {
+		t.Errorf("the role, the reaper's unreadable: %s (%q, %v), want failed", a.Outcome, a.Reason, a.Err)
+	}
+}
+
 func TestResidueCheckerOwnsOnlyTheResidue(t *testing.T) {
 	c := checker(nil, nil)
 	for _, r := range Residue(testAccount, regions) {

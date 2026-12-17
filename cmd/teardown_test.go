@@ -399,7 +399,7 @@ func TestTeardownKeepsWhatCameIntoUseSinceThePlan(t *testing.T) {
 			if err := json.NewEncoder(&js).Encode(res); err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(js.String(), `"outcome":"refused","reason":"in use at the re-check: attached to a live instance"`) {
+			if !strings.Contains(js.String(), `"outcome":"refused","reason":"at the re-check: in use: attached to a live instance"`) {
 				t.Errorf("the JSON does not say why the profile was kept:\n%s", js.String())
 			}
 		})
@@ -518,16 +518,17 @@ func TestTeardownFailsWhenARecheckCannotRead(t *testing.T) {
 }
 
 // The help's list of what is in use (cmd/teardown.go, spawn#1720), held to
-// the behaviour: each kind it names, as the footprint classes it, is kept in
-// either mode, and so is what it depends on; nothing is read for it, nothing
-// deleted. A kind added to the help without a case here fails, and so does a
-// case the help no longer names.
-func TestTeardownHelpsInUseListIsKept(t *testing.T) {
+// the behaviour: each kind it names, as the footprint classes it, is refused
+// in either mode (left for now, libs#99), and what it depends on skipped;
+// nothing is read for it, nothing deleted, and the exit is 0. A kind added to
+// the help without a case here fails, and so does a case the help no longer
+// names.
+func TestTeardownHelpsInUseListIsRefused(t *testing.T) {
 	long := strings.Join(strings.Fields(teardownCmd.Long), " ")
 	_, rest, ok := strings.Cut(long, "Anything in use (")
 	list, tail, ok2 := strings.Cut(rest, ")")
-	if !ok || !ok2 || !strings.HasPrefix(tail, " is kept, and so is everything it depends on.") {
-		t.Fatalf("the help no longer says what is in use is kept, with what it depends on:\n%s", teardownCmd.Long)
+	if !ok || !ok2 || !strings.HasPrefix(tail, " is refused, and what it depends on is skipped: both are left for now") {
+		t.Fatalf("the help no longer says what is in use is refused, and what it depends on skipped:\n%s", teardownCmd.Long)
 	}
 	type kind struct {
 		r     footprint.Resource
@@ -554,7 +555,7 @@ func TestTeardownHelpsInUseListIsKept(t *testing.T) {
 		named[item] = true
 		k, ok := kinds[item]
 		if !ok {
-			t.Errorf("the help says %q is kept, and no case here shows it", item)
+			t.Errorf("the help says %q is refused, and no case here shows it", item)
 			continue
 		}
 		for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
@@ -571,11 +572,17 @@ func TestTeardownHelpsInUseListIsKept(t *testing.T) {
 			for _, act := range res.Actions {
 				want := footprint.OutcomeSkipped
 				if act.ARN == k.r.ARN {
-					want = footprint.OutcomeKept
+					want = footprint.OutcomeRefused
+					if act.Reason != footprint.ReasonInUse+" (active: "+k.inUse+")" {
+						t.Errorf("%s, %s mode: refused for %q, want the footprint's reason", item, mode, act.Reason)
+					}
 				}
 				if act.Outcome != want {
 					t.Errorf("%s, %s mode: %s %s (%s), want %s", item, mode, act.Outcome, act.Name, act.Reason, want)
 				}
+			}
+			if err := teardownExitError(res, err); err != nil {
+				t.Errorf("%s, %s mode: exit error %v, want none", item, mode, err)
 			}
 			if len(a.calls) != 0 {
 				t.Errorf("%s, %s mode: the account was read or changed for what the plan keeps: %v", item, mode, a.calls)
@@ -584,7 +591,7 @@ func TestTeardownHelpsInUseListIsKept(t *testing.T) {
 	}
 	for item := range kinds {
 		if !named[item] {
-			t.Errorf("the help no longer names %q among what is kept", item)
+			t.Errorf("the help no longer names %q among what is in use", item)
 		}
 	}
 }

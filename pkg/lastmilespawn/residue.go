@@ -82,8 +82,10 @@ type SchedulerAPI interface {
 
 // ResidueChecker re-reads the residue from the account, as a Deleter's
 // Describe does: an error wrapping footprint.ErrNotFound when it is gone, and
-// one wrapping teardown.ErrInUse when it is in use. It reads only these few
-// resources, never a whole footprint.
+// teardown.InUse's refusal (a footprint.RefusalError wrapping
+// teardown.ErrInUse) when it is in use, which footprint.Execute records
+// refused, not failed. It reads only these few resources, never a whole
+// footprint.
 type ResidueChecker struct {
 	Account   string
 	IAM       IAMAPI
@@ -160,8 +162,8 @@ func (c *ResidueChecker) describeRole(ctx context.Context, r footprint.Resource)
 	switch {
 	case err == nil:
 		live.Class = footprint.ClassActive
-		return live, fmt.Errorf("kept %s: %w: the self-hosted reaper's role %s still exists, and the jobs that remove it run as this role "+
-			"('spawn reaper teardown' removes both)", r.Name, teardown.ErrInUse, reaperdeploy.RoleName)
+		return live, teardown.InUse(fmt.Sprintf("the self-hosted reaper's role %s still exists, and the jobs that remove it run as this role "+
+			"('spawn reaper teardown' removes both)", reaperdeploy.RoleName))
 	case errors.As(err, &nse):
 		return live, nil
 	}
@@ -200,8 +202,7 @@ func (c *ResidueChecker) describeGroup(ctx context.Context, r footprint.Resource
 		return footprint.Resource{}, fmt.Errorf("list the jobs in schedule group %s in %s: %w", reaperdeploy.TeardownScheduleGroup, r.Region, err)
 	case len(jobs.Schedules) > 0:
 		live.Class = footprint.ClassActive
-		return live, fmt.Errorf("kept %s in %s: %w: it still holds the reaper's self-removal job %s",
-			r.Name, r.Region, teardown.ErrInUse, aws.ToString(jobs.Schedules[0].Name))
+		return live, teardown.InUse("it still holds the reaper's self-removal job " + aws.ToString(jobs.Schedules[0].Name))
 	}
 	return live, nil
 }

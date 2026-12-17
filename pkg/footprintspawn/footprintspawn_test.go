@@ -128,19 +128,28 @@ func TestNeverDeletable(t *testing.T) {
 		{"a type spawn only reports",
 			footprint.Resource{ARN: "arn:aws:sns:us-east-1:" + account + ":spawn-pipeline-x", Type: TypeTopic, Name: "spawn-pipeline-x", Tags: spawnTags()},
 			Facts{}, "matches none"},
-		// Active (spawn#1720): footprint.Deletable alone lets these through.
+		// Active (spawn#1720), refused by footprint.Deletable since libs
+		// v0.59.0 (libs#99). The reason must start with ReasonInUse:
+		// footprint.Execute then reports the footprint's own reason, with
+		// why, for the step it refuses unread.
 		{"a running instance",
 			footprint.Resource{ARN: "arn:aws:ec2:us-east-1:" + account + ":instance/i-0123456789abcdef0", Type: TypeInstance, Name: "i-0123456789abcdef0", Tags: spawnTags()},
-			Facts{InUse: "instance is running"}, "class active is never deleted"},
+			Facts{InUse: "instance is running"}, footprint.ReasonInUse + " (active: instance is running)"},
 		{"a security group on a network interface",
 			footprint.Resource{ARN: "arn:aws:ec2:us-east-1:" + account + ":security-group/sg-1", Type: TypeSecurityGroup, Name: "spawn-dcv", Tags: spawnTags()},
-			Facts{InUse: "on 1 network interface(s)"}, "class active is never deleted"},
+			Facts{InUse: "on 1 network interface(s)"}, footprint.ReasonInUse + " (active: on 1 network interface(s))"},
 		{"an instance profile on a live instance",
 			footprint.Resource{ARN: "arn:aws:iam::" + account + ":instance-profile/spored-instance-profile", Type: TypeInstanceProfile, Name: "spored-instance-profile", Tags: spawnTags()},
-			Facts{InUse: "attached to a live instance", Residue: "spawn's shared spored instance profile"}, "class active is never deleted"},
+			Facts{InUse: "attached to a live instance", Residue: "spawn's shared spored instance profile"}, footprint.ReasonInUse + " (active: attached to a live instance)"},
 		{"a pool queue with workers",
 			footprint.Resource{ARN: "arn:aws:sqs:us-east-1:" + account + ":spawn-pool-x", Type: TypeQueue, Name: "spawn-pool-x", Tags: spawnTags()},
-			Facts{InUse: "the pool has live workers"}, "class active is never deleted"},
+			Facts{InUse: "the pool has live workers"}, footprint.ReasonInUse + " (active: the pool has live workers)"},
+		// Owned by a CloudFormation stack, by its tags alone (libs#100):
+		// litter by spawn's own rules, which saw no Facts.Stack.
+		{"a volume a live stack's tags name",
+			footprint.Resource{ARN: "arn:aws:ec2:us-east-1:" + account + ":volume/vol-0123456789abcdef0", Type: TypeVolume, Name: "vol-0123456789abcdef0",
+				Tags: spawnTags(footprint.StackIDTag, "arn:aws:cloudformation:us-east-1:"+account+":stack/spawn-live/1")},
+			Facts{}, footprint.StackReason("spawn-live")},
 	} {
 		r := finished(c.r, c.f)
 		if r.Deletable {
@@ -149,6 +158,40 @@ func TestNeverDeletable(t *testing.T) {
 		}
 		if !strings.Contains(r.Reason, c.why) {
 			t.Errorf("%s: refused for %q, want a reason naming %q", c.what, r.Reason, c.why)
+		}
+		if r.Class == footprint.ClassActive && !strings.HasPrefix(r.Reason, footprint.ReasonInUse) {
+			t.Errorf("%s: reason %q does not start with %q", c.what, r.Reason, footprint.ReasonInUse)
+		}
+	}
+}
+
+// What a stack that is gone or failed left (Facts.Litter, spawn#1689) still
+// carries the stack's tags, which nothing can remove. It is deletable only
+// once the footprint releases it from that stack (StackReleased: its ID, or
+// its name), and Finish keeps the release: releasing another stack does
+// not.
+func TestAReleasedStacksLeftoverIsDeletable(t *testing.T) {
+	const stack = "arn:aws:cloudformation:us-east-1:" + account + ":stack/spawn-gone/6"
+	vol := footprint.Resource{ARN: "arn:aws:ec2:us-east-1:" + account + ":volume/vol-0123456789abcdef0", Type: TypeVolume,
+		Name: "vol-0123456789abcdef0", Tags: spawnTags(footprint.StackIDTag, stack, footprint.StackNameTag, "spawn-gone")}
+	f := Facts{Litter: "its stack " + stack + " no longer exists"}
+	for _, c := range []struct {
+		released string
+		want     bool
+	}{
+		{"", false},
+		{stack, true},
+		{"spawn-gone", true},
+		{"arn:aws:cloudformation:us-east-1:" + account + ":stack/spawn-other/7", false},
+	} {
+		r := vol
+		r.StackReleased = c.released
+		r = finished(r, f)
+		if r.Deletable != c.want || r.StackReleased != c.released {
+			t.Errorf("released %q: deletable %v (%s), stack_released %q; want deletable %v", c.released, r.Deletable, r.Reason, r.StackReleased, c.want)
+		}
+		if !c.want && !strings.Contains(r.Reason, footprint.StackReason("spawn-gone")) {
+			t.Errorf("released %q: reason %q, want the stack's", c.released, r.Reason)
 		}
 	}
 }

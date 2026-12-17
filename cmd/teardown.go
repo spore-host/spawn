@@ -52,9 +52,12 @@ name or the old spawn:managed tag matched (ownership legacy-name), and anything
 another tool owns (calque, lagotto), is never deleted. Anything in use (a live
 instance, an instance profile on one, a security group on a network interface,
 a pool with workers, a policy attached to anything teardown does not remove
-first) is kept, and so is everything it depends on. So is a resource whose
-re-check cannot read what may be using it, but its row reads failed and
-teardown exits non-zero. Dependents go first: an
+first) is refused, and what it depends on is skipped: both are left for now,
+for a later teardown once nothing uses them, and neither is a failure. Kept
+means left for good: not spawn's, spore.host's own service, permanent, user
+data, or a CloudFormation stack's. A resource whose re-check cannot read what
+may be using it is left too, but its row reads failed and teardown exits
+non-zero. Dependents go first: an
 instance before its security group and profile, a profile before its role, a
 role before its policies.
 
@@ -230,7 +233,7 @@ type leaseFunc func(ctx context.Context) (*lifecycle.Lease, error)
 
 // executeTeardown checks rep against the account it is carried out in, and
 // runs it: footprint.NewPlan with spawn's patterns, then footprint.Execute,
-// whose steps kept because they are in use teardown.Settle labels.
+// which records what is in use refused, with why (teardown.InUse).
 func executeTeardown(ctx context.Context, rep *footprint.Report, account string, mode footprint.Mode, deleter footprint.Deleter, lease leaseFunc) (*footprint.Result, error) {
 	switch {
 	case rep.Tool != fs.Tool:
@@ -251,9 +254,7 @@ func executeTeardown(ctx context.Context, rep *footprint.Report, account string,
 			return nil, fmt.Errorf("take the teardown lease: %w", err)
 		}
 	}
-	res, err := footprint.Execute(ctx, plan, mode, deleter, l)
-	teardown.Settle(res)
-	return res, err
+	return footprint.Execute(ctx, plan, mode, deleter, l)
 }
 
 // noLeaseScope is the scope of the stand-in lease.
@@ -304,15 +305,16 @@ func renderTeardown(w io.Writer, res *footprint.Result) {
 	}
 }
 
-// teardownExitError is the command's error: Execute's, without the steps
-// kept because they are in use, which are the teardown working as meant.
+// teardownExitError is the command's error: each failed or stopped step's,
+// and a lost lease. A step refused as in use (teardown.InUse, a
+// footprint.RefusalError) has none: that is the teardown working as meant.
 func teardownExitError(res *footprint.Result, err error) error {
 	if err == nil {
 		return nil
 	}
 	var real []error
 	for _, a := range res.Actions {
-		if a.Err != nil && !errors.Is(a.Err, teardown.ErrInUse) {
+		if a.Err != nil {
 			real = append(real, a.Err)
 		}
 	}
