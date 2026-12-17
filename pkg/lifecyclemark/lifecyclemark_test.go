@@ -607,15 +607,20 @@ func TestUserActionsAreTheMarkAndTheVerdictRead(t *testing.T) {
 func TestMarkReportsEachKindOfFailureOncePerRegion(t *testing.T) {
 	ctx := context.Background()
 	f := lifecycletest.New()
+	// The reaper's clock starts a mark bound before testNow, so the scope's
+	// MarkActive has aged out when it claims at testNow: a claim refuses a
+	// MarkActive younger than the bound (libs v0.58.0).
+	reaperNow := testNow.Add(-lifecycle.DefaultMarkBound)
 	reaper, err := lifecycle.New(lifecycle.Options{DynamoDB: func(string) (lifecycle.API, error) { return f, nil },
-		Owner: "spawn-ttl-reaper", Now: func() time.Time { return testNow }, Sleep: func(context.Context, time.Duration) error { return nil }})
+		Owner: "spawn-ttl-reaper", Now: func() time.Time { return reaperNow }, Sleep: func(context.Context, time.Duration) error { return nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A teardown holds spawn's us-east-1 lease.
+	// A teardown holds spawn's us-east-1 lease, claimed at testNow.
 	if err := reaper.MarkActive(ctx, Tool, "us-east-1"); err != nil {
 		t.Fatal(err)
 	}
+	reaperNow = testNow
 	it, _, err := reaper.Observe(ctx, Tool, "us-east-1", false)
 	if err != nil {
 		t.Fatal(err)
