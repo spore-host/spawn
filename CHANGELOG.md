@@ -114,24 +114,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   teardown can claim it. Resuming makes the schedule fire again, and each
   firing launches a sweep, each param row in its own region. Nothing waited
   for a teardown already running in those regions.
-  - **Resume:** before the schedule is re-enabled, spawn marks every region
-    its params name (each row's `region`, the `defaults:` region, and the
-    schedule's `--region` for rows with neither) and global. The marks are
-    made in the account the schedule's sweeps launch in.
   - **Create:** it marked only `--region` and global. A row that names
-    another region launched there unfenced. Now it marks the same set as
-    resume, before it creates anything.
+    another region launched there unfenced. Now it marks every region the
+    params name (each row's `region`, the `defaults:` region, and
+    `--region` for rows with neither) and global, before it creates
+    anything. It also stores those regions on the schedule's record.
+  - **Resume:** before the schedule is re-enabled, spawn marks the regions
+    stored on the record, and global. It reads nothing else to find them.
+    The marks are made in the account the schedule's sweeps launch in.
   - **Order on resume:** the checks that only read come first. A schedule
-    that's gone, cancelled or completed is refused, and so is one whose
-    params can't be read, since spawn then can't tell which regions to
-    mark. Nothing is written, not even the lease. Then the mark. Then the
-    schedule goes back to active and is re-enabled.
-  - **New permission:** to read the params, `spawn schedule resume` now
-    needs `s3:GetObject` on the schedule's params object
-    (`spawn-schedules-<region>/schedules/...`), with the same credentials
-    you created the schedule with. Without it, the resume is refused with
-    a message that names the object and the permission. No spore.host
-    policy grants it yet.
+    that's gone, cancelled or completed is refused, and nothing is
+    written, not even the lease. Then the mark. Then the schedule goes
+    back to active and is re-enabled.
+  - **New permission, for older schedules only:** schedules created
+    before this release have no regions on their record. Resuming one
+    reads the regions from its params, which needs `s3:GetObject` on its
+    params object (`spawn-schedules-<region>/schedules/...`), with the
+    same credentials you created it with. No spore.host policy grants that permission. If
+    the read fails, the resume is refused and nothing changes. The message
+    says why and offers two fixes: re-create the schedule with
+    `spawn schedule cancel` and then `spawn schedule create`, which stores
+    its regions, or get that permission on the object it names. Schedules
+    created with this release or later need no new permission.
   - **What you'll notice:** usually nothing. If a teardown is running in
     one of those regions, the command waits for it, up to 10 minutes, and
     says so on stderr after 30 seconds. If the teardown is still running

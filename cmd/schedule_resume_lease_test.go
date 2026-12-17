@@ -21,6 +21,7 @@ import (
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/smithy-go"
 	"github.com/spore-host/libs/lifecycle"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/spore-host/spawn/pkg/lifecyclemark"
 	"github.com/spore-host/spawn/pkg/scheduler"
+	"github.com/spore-host/spawn/pkg/testutil"
 )
 
 // scheduleAWS answers what `spawn schedule resume` calls: the caller's
@@ -153,6 +155,15 @@ func resumeScheduleWith(t *testing.T, rec *scheduler.ScheduleRecord, params sche
 // lifecycletest fakes. The run it returns is finished by finishScheduleRun.
 func scheduleLeaseEnv(t *testing.T, f *scheduleAWS) *scheduleLeaseRun {
 	t.Helper()
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	return scheduleLeaseEnvAt(t, srv.URL, f.add)
+}
+
+// scheduleLeaseEnvAt is scheduleLeaseEnv with the AWS SDK pointed at
+// endpoint, and each lease client recorded with add.
+func scheduleLeaseEnvAt(t *testing.T, endpoint string, add func(string)) *scheduleLeaseRun {
+	t.Helper()
 	dir := isolateAWSEnv(t)
 	withLogDir(t, false)
 	t.Setenv("HOME", dir)
@@ -165,13 +176,11 @@ func scheduleLeaseEnv(t *testing.T, f *scheduleAWS) *scheduleLeaseRun {
 	t.Setenv("SPAWN_COMPUTE_PROFILE", "")
 	_ = os.Unsetenv("SPAWN_COMPUTE_PROFILE")
 
-	srv := httptest.NewServer(f)
-	t.Cleanup(srv.Close)
-	t.Setenv("AWS_ENDPOINT_URL", srv.URL)
+	t.Setenv("AWS_ENDPOINT_URL", endpoint)
 
 	run := &scheduleLeaseRun{tables: map[string]*lifecycletest.Fake{}}
 	restore := lifecyclemark.Override(func(_ awssdk.Config, region string) (lifecycle.API, error) {
-		f.add("lease " + region)
+		add("lease " + region)
 		fk, ok := run.tables[region]
 		if !ok {
 			fk = lifecycletest.New()
@@ -240,16 +249,47 @@ func pausedSchedule() *scheduler.ScheduleRecord {
 // schedule is ENABLED (spawn#1722). A paused schedule is not pending to the
 // reaper, so its account may be idle and a teardown running; once ENABLED
 // it fires, and the sweep orchestrator launches each row in its own region
-// (the review of #1734): eu-west-1 (the record's), ca-central-1 (the
-// defaults'), us-west-2 and ap-south-1 (two rows').
-func TestScheduleResumeMarksEveryRegionItsParamsName(t *testing.T) {
+// (the review of #1734). The regions are the ones create stored on the
+// record (LeaseRegions), so nothing else is read for them: no S3 call. They
+// differ from the params' here, so marking the params' instead is seen.
+func TestScheduleResumeMarksTheRegionsItsRecordStores(t *testing.T) {
+	rec := pausedSchedule()
+	rec.LeaseRegions = []string{"ap-south-1", "eu-west-1", "sa-east-1"}
+	run := resumeScheduleWithLease(t, rec)
+	if run.err != nil {
+		t.Fatalf("resume: %v (calls: %v)", run.err, run.seq)
+	}
+	for _, s := range run.seq {
+		if strings.HasPrefix(s, "s3:") || strings.HasPrefix(s, "unexpected ") {
+			t.Errorf("a resume whose record stores its regions called %q; it needs nothing but the record (calls: %v)", s, run.seq)
+		}
+	}
+	want := []string{"ap-south-1", "eu-west-1", "sa-east-1", lifecyclemark.ScopeGlobal}
+	for _, scope := range want {
+		if !run.marked(scope) {
+			t.Errorf("%s is not marked ACTIVE in the lease; the record says the schedule's sweeps launch there (calls: %v)", scope, run.seq)
+		}
+	}
+	assertMarkedBeforeTheResumeWrites(t, run)
+	if len(run.tables) != len(want) {
+		t.Errorf("lease tables touched in %d regions (%v), want the record's %d and the control region's",
+			len(run.tables), run.leaseCalls(), len(want)-1)
+	}
+}
+
+// A record written before create stored its regions has none, so a resume
+// reads them from the schedule's uploaded params (with the infra
+// credentials, as scheduler-handler reads them) and marks every one:
+// eu-west-1 (the record's), ca-central-1 (the defaults'), us-west-2 and
+// ap-south-1 (two rows'), and global.
+func TestScheduleResumeOfAnOlderRecordMarksEveryRegionItsParamsName(t *testing.T) {
 	run := resumeScheduleWithLease(t, pausedSchedule())
 	if run.err != nil {
 		t.Fatalf("resume: %v (calls: %v)", run.err, run.seq)
 	}
-	enabled := slices.Index(run.seq, "scheduler:UpdateSchedule ENABLED")
-	if enabled < 0 {
-		t.Fatalf("the schedule was not ENABLED: %v", run.seq)
+	read := slices.Index(run.seq, "s3:GetObject schedules/x/params.json")
+	if read < 0 {
+		t.Fatalf("a resume of a record without its regions did not read its params: %v", run.seq)
 	}
 	want := []string{"ap-south-1", "ca-central-1", "eu-west-1", "us-west-2", lifecyclemark.ScopeGlobal}
 	for _, scope := range want {
@@ -257,38 +297,61 @@ func TestScheduleResumeMarksEveryRegionItsParamsName(t *testing.T) {
 			t.Errorf("%s is not marked ACTIVE in the lease; the schedule's sweeps launch there (calls: %v)", scope, run.seq)
 		}
 	}
-	firstWrite := slices.Index(run.seq, "dynamodb:UpdateItem")
 	for i, s := range run.seq {
-		if strings.HasPrefix(s, "lease ") && (i > enabled || firstWrite >= 0 && i > firstWrite) {
-			t.Errorf("the lease was marked (%s) after the resume's first write: %v", s, run.seq)
+		if strings.HasPrefix(s, "lease ") && i < read {
+			t.Errorf("the lease was marked (%s) before the params were read: %v", s, run.seq)
 		}
 	}
+	assertMarkedBeforeTheResumeWrites(t, run)
 	if len(run.tables) != len(want) {
 		t.Errorf("lease tables touched in %d regions (%v), want the %d the sweeps launch in and the control region's",
 			len(run.tables), run.leaseCalls(), len(want)-1)
 	}
 }
 
-// Params that cannot be read refuse the resume before anything is written
-// (the review of #1734): without them the regions the schedule launches in
-// are not known, and marking fewer would leave the others unfenced. A
-// refused read names the permission.
-func TestScheduleResumeRefusesWhenItsParamsCannotBeRead(t *testing.T) {
-	for name, tc := range map[string]struct {
-		err  error
-		want string
-	}{
-		"access denied": {&smithy.GenericAPIError{Code: "AccessDenied", Message: "Access Denied"}, "need s3:GetObject"},
-		"no such key":   {&smithy.GenericAPIError{Code: "NoSuchKey", Message: "The specified key does not exist."}, "could not be read"},
-		"undecodable":   {errors.New("decode params: yaml: line 1: did not find expected key"), "could not be read"},
+// assertMarkedBeforeTheResumeWrites fails t unless run ENABLED the schedule,
+// and made every lease call before the record's write and the ENABLE.
+func assertMarkedBeforeTheResumeWrites(t *testing.T, run scheduleLeaseRun) {
+	t.Helper()
+	enabled := slices.Index(run.seq, "scheduler:UpdateSchedule ENABLED")
+	if enabled < 0 {
+		t.Fatalf("the schedule was not ENABLED: %v", run.seq)
+	}
+	firstWrite := slices.Index(run.seq, "dynamodb:UpdateItem")
+	for i, s := range run.seq {
+		if strings.HasPrefix(s, "lease ") && (i > enabled || firstWrite >= 0 && i > firstWrite) {
+			t.Errorf("the lease was marked (%s) after the resume's first write: %v", s, run.seq)
+		}
+	}
+}
+
+// A record from before create stored its regions, whose params cannot be
+// read, refuses the resume before anything is written (the review of
+// #1734): its regions are not known, and marking fewer would leave the
+// others unfenced. The refusal says the schedule predates the stored
+// regions, how to re-create it with them, and, for whoever can grant it,
+// the object and the permission the read needs.
+func TestScheduleResumeOfAnOlderRecordRefusesWhenItsParamsCannotBeRead(t *testing.T) {
+	for name, err := range map[string]error{
+		"access denied": &smithy.GenericAPIError{Code: "AccessDenied", Message: "Access Denied"},
+		"no such key":   &smithy.GenericAPIError{Code: "NoSuchKey", Message: "The specified key does not exist."},
+		"undecodable":   errors.New("decode params: yaml: line 1: did not find expected key"),
 	} {
 		t.Run(name, func(t *testing.T) {
-			run := resumeScheduleWith(t, pausedSchedule(), scheduleParams{err: tc.err})
-			if run.err == nil || !strings.Contains(run.err.Error(), tc.want) || !strings.Contains(run.err.Error(), "Nothing was changed") {
-				t.Fatalf("resume: %v, want a refusal saying %q and that nothing changed (calls: %v)", run.err, tc.want, run.seq)
+			run := resumeScheduleWith(t, pausedSchedule(), scheduleParams{err: err})
+			if run.err == nil {
+				t.Fatalf("the resume went on (calls: %v)", run.seq)
 			}
-			if !strings.Contains(run.err.Error(), "s3://spawn-schedules-eu-west-1/schedules/x/params.json") {
-				t.Errorf("the refusal %q does not name the params' object", run.err)
+			for _, want := range []string{
+				"Nothing was changed",
+				"created before spawn stored a schedule's regions on its record",
+				"`spawn schedule cancel sched-20261216-lease` then `spawn schedule create`",
+				"s3:GetObject on s3://spawn-schedules-eu-west-1/schedules/x/params.json",
+				err.Error(),
+			} {
+				if !strings.Contains(run.err.Error(), want) {
+					t.Errorf("the refusal does not say %q:\n%v", want, run.err)
+				}
 			}
 			for _, s := range run.seq {
 				if strings.HasPrefix(s, "lease ") || s == "dynamodb:UpdateItem" || strings.HasPrefix(s, "scheduler:") {
@@ -343,13 +406,78 @@ params:
 	}
 }
 
+// `spawn schedule create` stores the regions it marked on the schedule's
+// record (LeaseRegions), so `spawn schedule resume` marks them again from
+// the record alone, with no S3 call (the review of #1734). The create here
+// runs to its end, against Substrate, and the record is read back.
+func TestScheduleCreateStoresTheRegionsItMarks(t *testing.T) {
+	env := testutil.SubstrateServer(t)
+	ctx := context.Background()
+	if _, err := env.DynamoClient().CreateTable(ctx, &dynamodb.CreateTableInput{
+		TableName:            awssdk.String(scheduler.TableName),
+		BillingMode:          ddbtypes.BillingModePayPerRequest,
+		AttributeDefinitions: []ddbtypes.AttributeDefinition{{AttributeName: awssdk.String("schedule_id"), AttributeType: ddbtypes.ScalarAttributeTypeS}},
+		KeySchema:            []ddbtypes.KeySchemaElement{{AttributeName: awssdk.String("schedule_id"), KeyType: ddbtypes.KeyTypeHash}},
+	}); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	run := scheduleLeaseEnvAt(t, env.URL, func(string) {})
+	file := filepath.Join(t.TempDir(), "params.yaml")
+	// An AMI in the defaults, so seeding resolves none.
+	if err := os.WriteFile(file, []byte(`defaults:
+  region: ca-central-1
+  instance_type: t3.micro
+  ami: ami-0123456789abcdef0
+params:
+  - trial: a
+  - trial: b
+    region: us-west-2
+  - trial: c
+    region: ap-south-1
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prevAt, prevCron, prevRegion, prevName := scheduleAt, scheduleCron, scheduleRegion, scheduleName
+	scheduleAt, scheduleCron, scheduleRegion, scheduleName = "2027-01-01T00:00:00Z", "", "eu-west-1", "lease"
+	t.Cleanup(func() {
+		scheduleAt, scheduleCron, scheduleRegion, scheduleName = prevAt, prevCron, prevRegion, prevName
+	})
+	scheduleCreateCmd.SetContext(ctx)
+	var err error
+	out := captureStderr(t, func() { err = runScheduleCreate(scheduleCreateCmd, []string{file}) })
+	if err != nil {
+		t.Fatalf("create: %v\n%s", err, out)
+	}
+	scan, err := env.DynamoClient().Scan(ctx, &dynamodb.ScanInput{TableName: awssdk.String(scheduler.TableName)})
+	if err != nil || len(scan.Items) != 1 {
+		t.Fatalf("scan %s: %d records, %v; want the one the create wrote", scheduler.TableName, len(scan.Items), err)
+	}
+	var rec scheduler.ScheduleRecord
+	if err := attributevalue.UnmarshalMap(scan.Items[0], &rec); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"ap-south-1", "ca-central-1", "eu-west-1", "us-west-2"}
+	if !slices.Equal(rec.LeaseRegions, want) {
+		t.Errorf("the record stores lease regions %v, want %v, the regions the create marked", rec.LeaseRegions, want)
+	}
+	for _, scope := range append(want, lifecyclemark.ScopeGlobal) {
+		if !run.marked(scope) {
+			t.Errorf("%s is not marked ACTIVE in the lease", scope)
+		}
+	}
+}
+
 // The scopes a schedule marks: every region sweepRegions finds in its
-// params, then global.
+// params (what create stores on the record), then global.
 func TestScheduleLeaseScopes(t *testing.T) {
-	got := scheduleLeaseScopes(multiRegionParams(), "eu-west-1")
+	regions := sweepRegions(multiRegionParams(), "eu-west-1")
+	got := scheduleLeaseScopes(regions)
 	want := []string{"ap-south-1", "ca-central-1", "eu-west-1", "us-west-2", lifecyclemark.ScopeGlobal}
 	if !slices.Equal(got, want) {
 		t.Errorf("scheduleLeaseScopes = %v, want %v", got, want)
+	}
+	if !slices.Equal(regions, want[:len(want)-1]) {
+		t.Errorf("scheduleLeaseScopes changed the regions it was given: %v", regions)
 	}
 }
 

@@ -3,7 +3,6 @@ package cmd
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -12,8 +11,6 @@ import (
 	"time"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/smithy-go"
-	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/spf13/cobra"
 	"github.com/spore-host/spawn/pkg/aws"
 	spawnconfig "github.com/spore-host/spawn/pkg/config"
@@ -249,8 +246,10 @@ func runScheduleCreate(cmd *cobra.Command, args []string) error {
 	// claim the account between now and the first firing (spawn#1654). The
 	// reaper also counts a pending schedule as activity. The regions are the
 	// params' (sweepRegions, spawn#1722 review): the sweep orchestrator
-	// launches each row in its own region, not only in --region.
-	if err := lifecyclemark.Mark(ctx, computeCfg, scheduleLeaseScopes(&ParamFileFormat{Defaults: params.defaults, Params: params.params}, scheduleRegion)...); err != nil {
+	// launches each row in its own region, not only in --region. The record
+	// stores them (LeaseRegions), so a resume marks them again from it.
+	leaseRegions := sweepRegions(&ParamFileFormat{Defaults: params.defaults, Params: params.params}, scheduleRegion)
+	if err := lifecyclemark.Mark(ctx, computeCfg, scheduleLeaseScopes(leaseRegions)...); err != nil {
 		return err
 	}
 
@@ -337,6 +336,7 @@ func runScheduleCreate(cmd *cobra.Command, args []string) error {
 		LaunchDelay:        params.getLaunchDelay(),
 		Region:             scheduleRegion,
 		AWSAccountID:       computeAccountID,
+		LeaseRegions:       leaseRegions,
 		Status:             string(scheduler.ScheduleStatusActive),
 		ExecutionCount:     0,
 		MaxExecutions:      scheduleMaxExec,
@@ -570,15 +570,16 @@ func runScheduleResume(cmd *cobra.Command, args []string) error {
 	// idle teardown can be running there. Resuming makes it fire again, and
 	// each firing launches a sweep in the record's account, each member in
 	// its row's region. So spawn is marked active in every region the
-	// schedule's params name, and globally, before the schedule is ENABLED:
+	// schedule's params name (stored on its record by create), and globally,
+	// before the schedule is ENABLED:
 	// a teardown holding a region's lease is waited for, and one that has
 	// not begun sees spawn in use.
 	//
 	// First the refusals that only read, so a resume they refuse writes
 	// nothing, not even the lease (a mark has no undo): a schedule that is
-	// gone, one that is cancelled or completed, and one whose params cannot
-	// be read (its regions would not be known). ResumeSchedule's conditional
-	// write still decides the status.
+	// gone, one that is cancelled or completed, and one from before create
+	// stored its regions whose params cannot be read (its regions would not
+	// be known). ResumeSchedule's conditional write still decides the status.
 	rec, err := schedulerClient.GetSchedule(ctx, scheduleID)
 	if err != nil {
 		return fmt.Errorf("failed to read schedule: %w", err)
@@ -614,29 +615,34 @@ func refuseScheduleResume(rec *scheduler.ScheduleRecord) error {
 		"a cancelled or completed one cannot run again — create a new schedule)", rec.ScheduleID, rec.Status)
 }
 
-// scheduleLeaseScopes is what a schedule whose params are pf, and whose
-// record's region is region, marks in the lifecycle lease: every region its
-// sweeps launch a member in (sweepRegions: each row's region, the defaults'
-// region, and region for a row with neither; an egress proxy goes in its
-// member's region), then global. `spawn schedule create` and `spawn
-// schedule resume` both mark these (spawn#1722 review).
-func scheduleLeaseScopes(pf *ParamFileFormat, region string) []string {
-	return append(sweepRegions(pf, region), lifecyclemark.ScopeGlobal)
+// scheduleLeaseScopes is what a schedule whose sweeps launch in regions
+// marks in the lifecycle lease: each of those regions, then global. Its
+// regions are sweepRegions of its params: each row's region, the defaults'
+// region, and the record's region for a row with neither (an egress proxy
+// goes in its member's region). `spawn schedule create` marks these and
+// stores the regions on the record (LeaseRegions); `spawn schedule resume`
+// marks them again from it (spawn#1722 review).
+func scheduleLeaseScopes(regions []string) []string {
+	return append(append([]string(nil), regions...), lifecyclemark.ScopeGlobal)
 }
 
 // scheduleResumeLeaseScopes is what resuming the schedule rec marks in the
-// lifecycle lease (spawn#1722), and the config to mark it with:
-// scheduleLeaseScopes of its uploaded params, as `spawn schedule create`
-// marked. The mark is made with the compute credentials, in rec's region,
-// and only when they are for the record's account (leaseAccountIs, the rule
-// spawn#1675 set for a detached resume). Otherwise nothing is marked, and
-// spawn's diagnostic log says why.
+// lifecycle lease (spawn#1722), and the config to mark it with: the regions
+// `spawn schedule create` marked, then global. The mark is made with the
+// compute credentials, in rec's region, and only when they are for the
+// record's account (leaseAccountIs, the rule spawn#1675 set for a detached
+// resume). Otherwise nothing is marked, and spawn's diagnostic log says why.
 //
-// The params are read with the infra credentials the schedule was created
-// with (downloadScheduleParams). A read that fails is an error, which
-// refuses the resume before anything is written: without the params the
-// regions the schedule launches in are not known, and marking fewer would
-// leave the others unfenced.
+// The regions are the record's own (LeaseRegions), so no other call is made
+// for them. A record written before create stored them has none, and its
+// regions are read from its uploaded params, with the infra credentials the
+// schedule was created with (downloadScheduleParams). That read needs
+// s3:GetObject on the params, which no spore.host policy grants, so it can
+// fail. A failed read refuses the resume before anything is written: the
+// regions the schedule launches in are not known, marking fewer would leave
+// the others unfenced, and marking more (every region, say) would create a
+// lease table in each. The refusal says how to re-create the schedule so its
+// record carries them.
 //
 // A record without an account (written before #1026) is marked nowhere, and
 // its params are not read: scheduler-handler starts no sweep from one, so
@@ -656,21 +662,21 @@ func scheduleResumeLeaseScopes(ctx context.Context, sc *scheduler.Client, rec *s
 			"and %s. They launch there unmarked, not fenced from an idle teardown.", rec.ScheduleID, rec.AWSAccountID, why)
 		return awssdk.Config{}, nil, nil
 	}
+	if len(rec.LeaseRegions) > 0 {
+		return client.Config(), scheduleLeaseScopes(rec.LeaseRegions), nil
+	}
 	pf, err := downloadScheduleParams(ctx, sc, rec)
 	if err != nil {
 		where := fmt.Sprintf("s3://%s/%s", rec.ParamsBucketName(scheduler.ParamsBucketTemplate), rec.S3ParamsKey)
-		why := ""
-		var apiErr smithy.APIError
-		var respErr *smithyhttp.ResponseError
-		if errors.As(err, &apiErr) && (apiErr.ErrorCode() == "AccessDenied" || apiErr.ErrorCode() == "Forbidden") ||
-			errors.As(err, &respErr) && respErr.HTTPStatusCode() == 403 {
-			why = " (your infra credentials need s3:GetObject on it)"
-		}
-		return awssdk.Config{}, nil, fmt.Errorf("schedule %s was not resumed: its params at %s could not be read%s, "+
-			"so the regions it launches in are not known, and spawn marks each of them in the lifecycle lease before "+
-			"the schedule fires again. Nothing was changed: %w", rec.ScheduleID, where, why, err)
+		return awssdk.Config{}, nil, fmt.Errorf("schedule %s was not resumed. Nothing was changed. "+
+			"It was created before spawn stored a schedule's regions on its record, so they have to be read from "+
+			"its params at %s, and that failed: %w. spawn marks each region a schedule launches in, in the lifecycle "+
+			"lease, before the schedule fires again, so it does not resume one whose regions it does not know. "+
+			"To resume it, either re-create it with `spawn schedule cancel %s` then `spawn schedule create` with "+
+			"the same params, which stores its regions; or, if your infra credentials have s3:GetObject on %s, "+
+			"run the resume again", rec.ScheduleID, where, err, rec.ScheduleID, where)
 	}
-	return client.Config(), scheduleLeaseScopes(pf, rec.Region), nil
+	return client.Config(), scheduleLeaseScopes(sweepRegions(pf, rec.Region)), nil
 }
 
 // downloadScheduleParams reads the schedule rec's uploaded params with sc
