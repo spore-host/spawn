@@ -997,8 +997,10 @@ func (d *deleter) deleteBucket(ctx context.Context, r footprint.Resource, _ seen
 	case bucketsweep.InUse:
 		return InUse(res.Reason)
 	case bucketsweep.Stamped, bucketsweep.Waiting:
-		return fmt.Errorf("kept %s: empty, but not yet for the %s grace (%s since %s); a later teardown deletes it",
-			r.Name, bucketsweep.Grace, bucketsweep.EmptySinceTagKey, res.EmptySince.Format(time.RFC3339))
+		// Left for now, not failed (#1742): nothing is wrong, and a later
+		// teardown deletes it.
+		return footprint.Refuse(fmt.Sprintf("kept %s: empty, but not yet for the %s grace (%s since %s); a later teardown deletes it",
+			r.Name, bucketsweep.Grace, bucketsweep.EmptySinceTagKey, res.EmptySince.Format(time.RFC3339)))
 	case bucketsweep.Failed:
 		return fmt.Errorf("bucket %s: %s: %w", r.Name, res.Reason, res.Err)
 	}

@@ -39,12 +39,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     field, the stack's ID, and stay deletable. A stack whose listing failed
     releases nothing. A plan made by an older spawn has no `stack_released`,
     so its stack leftovers are kept; run `spawn footprint -o json` again.
+  - Nothing is released from a gone or failed stack while a live spore.host
+    stack that the footprint listed still holds it, whichever stack its tags
+    name: a resource one stack retained and another then imported stays with
+    the live stack, as permanent. A `stack-id` tag naming a stack in another
+    account is not read as "no longer exists": the footprint lists only its
+    own account's stacks, so that resource is kept out of every plan.
   - What a stack that is mid-operation (`*_IN_PROGRESS`) has failed to delete
     so far is kept with the stack as permanent. It used to be offered as
     litter, but a stack being updated or deleted still holds it.
   - With `--verbose`, the CLI's last-mile check reports the self-hosted
     reaper's residue as `refused` when it is in use. It used to report a
     warning.
+  - The TTL reaper's report of calque's footprint (`account-idle REPORT
+    tool=calque ...`) changes too. calque's footprint judges its rows with
+    the same shared guard, and calque releases no stack, so a calque row
+    that is in use or tagged with a CloudFormation stack now reads
+    `deletable=false`, and `tool=calque ... would_delete=N` drops by those
+    rows. (An in-use calque row seldom reaches the report: calque's activity
+    keeps the account active.)
+  - In the reaper's report, `kept=M` and `account_idle_kept` count every row
+    that is not would-delete: kept, refused, skipped and failed alike, until
+    #1657 splits them before reap. `account_idle_refused` counts accounts
+    the reaper refuses to tear down (the infra account), not refused rows.
 
   To deploy, update the reaper's Lambda code: the operated reaper's SAM
   stack, and `spawn reaper deploy` for a self-hosted one. Its account-idle
@@ -52,6 +69,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`spawn teardown` no longer fails on an empty bucket still in its grace**
+  (#1742). A spawn staging or results bucket that is empty, but not yet for
+  the 7-day grace (`spawn:empty-since`), was a failed step, so the first idle
+  teardown of an account with one exited non-zero and the reaper's report
+  showed a failure. It is now `refused`, left for now, with the same reason;
+  the teardown exits 0, and a teardown after the grace deletes it. A bucket
+  sweep that fails is still a failure.
 - **The TTL reaper's account-idle sweep waits, briefly, for a lease table it
   has just made** (libs#103, libs v0.60.0). When a scope's lifecycle table
   was deleted between the reaper's read of the lease and its `Observe`,

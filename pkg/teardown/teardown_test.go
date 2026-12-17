@@ -16,6 +16,8 @@ import (
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/spore-host/libs/footprint"
 	"github.com/spore-host/libs/lifecycle"
@@ -23,10 +25,12 @@ import (
 	libtags "github.com/spore-host/libs/tags"
 
 	"github.com/spore-host/spawn/internal/sdkanswer"
+	"github.com/spore-host/spawn/pkg/bucketsweep"
 	"github.com/spore-host/spawn/pkg/egressproxy/deploy"
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
 	"github.com/spore-host/spawn/pkg/instancerole"
 	"github.com/spore-host/spawn/pkg/poolqueue"
+	"github.com/spore-host/spawn/pkg/taskproto"
 )
 
 const acct = "123456789012"
@@ -446,8 +450,8 @@ func TestReapDeletesInDependencyOrder(t *testing.T) {
 	}
 }
 
-// Something in use is kept, and so is everything it depends on. To
-// footprint.Execute the re-check's refusal (InUse, a footprint.RefusalError)
+// Something in use is refused, left for now, and so is everything it
+// depends on (skipped). To footprint.Execute the re-check's refusal (InUse, a footprint.RefusalError)
 // is a refused step with no error, not a failed one, in report mode as in
 // reap mode (spawn#1720: report mode said would-delete; libs#99: it was a
 // failed step until Settle relabelled it), and what the step depends on is
@@ -1206,5 +1210,100 @@ func TestInUseIsARefusal(t *testing.T) {
 			}
 			wantOutcome(t, "what it depends on", o[volARN2], footprint.OutcomeSkipped, volARN+" depends on it and was refused")
 		})
+	}
+}
+
+// stagingBucket answers S3 for one empty spawn staging bucket, over a for
+// everything else: its tags (a PutBucketTagging takes effect) and its
+// delete. putErr fails the tag write.
+type stagingBucket struct {
+	a      *account
+	name   string
+	tags   map[string]string
+	gone   bool
+	putErr error
+}
+
+func (b *stagingBucket) answer(service, op string, in any) (any, error) {
+	if service != "S3" {
+		return b.a.answer(service, op, in)
+	}
+	b.a.mu.Lock()
+	defer b.a.mu.Unlock()
+	b.a.calls = append(b.a.calls, service+"."+op)
+	if b.gone {
+		return nil, sdkanswer.Err("NoSuchBucket")
+	}
+	switch op {
+	case "GetBucketTagging":
+		var ts []s3types.Tag
+		for k, v := range b.tags {
+			ts = append(ts, s3types.Tag{Key: aws.String(k), Value: aws.String(v)})
+		}
+		return &s3.GetBucketTaggingOutput{TagSet: ts}, nil
+	case "PutBucketTagging":
+		if b.putErr != nil {
+			return nil, b.putErr
+		}
+		b.tags = map[string]string{}
+		for _, t := range in.(*s3.PutBucketTaggingInput).Tagging.TagSet {
+			b.tags[aws.ToString(t.Key)] = aws.ToString(t.Value)
+		}
+	case "DeleteBucket":
+		b.gone = true
+	}
+	return nil, nil
+}
+
+// #1742: an empty bucket not yet empty for bucketsweep.Grace is refused,
+// left for now, not failed: the teardown exits 0 (teardownExitError counts
+// only an Action's Err, and Execute's error), and a teardown past the grace
+// deletes it. A sweep that fails is still a failure.
+func TestAnEmptyBucketInItsGraceIsRefused(t *testing.T) {
+	name := taskproto.StagingBucket(acct, "us-east-1")
+	arn := "arn:aws:s3:::" + name
+	reap := func(t *testing.T, b *stagingBucket, at time.Time) (footprint.Action, error) {
+		t.Helper()
+		d := New(sdkanswer.Config("us-east-1", b.answer), Options{Account: acct, Now: func() time.Time { return at }, RoleReferences: collected(t),
+			Workers: func(context.Context) (poolqueue.InUse, error) { return b.a.workers, nil }})
+		plan, err := footprint.NewPlan(fs.Tool, fs.Patterns, []footprint.Resource{planned(arn, fs.TypeBucket, "us-east-1", name, spawnTags(), fs.Facts{})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := footprint.Execute(ctx, plan, footprint.ModeReap, d, testLease(t))
+		return outcomes(res)[arn], err
+	}
+	b := &stagingBucket{a: newAccount(), name: name, tags: spawnTags()}
+	for _, step := range []struct {
+		what string
+		at   time.Time
+		want footprint.Outcome
+	}{
+		{"first found empty (stamped)", now, footprint.OutcomeRefused},
+		{"a day into the grace (waiting)", now.Add(24 * time.Hour), footprint.OutcomeRefused},
+		{"past the grace", now.Add(bucketsweep.Grace + time.Hour), footprint.OutcomeDeleted},
+	} {
+		act, err := reap(t, b, step.at)
+		if err != nil || act.Err != nil {
+			t.Errorf("%s: execute %v, action err %v; want neither, so the teardown exits 0", step.what, err, act.Err)
+		}
+		if act.Outcome != step.want {
+			t.Errorf("%s: %s (%s), want %s", step.what, act.Outcome, act.Reason, step.want)
+		}
+		if step.want == footprint.OutcomeRefused && !strings.Contains(act.Reason, "empty, but not yet for the "+bucketsweep.Grace.String()+" grace") {
+			t.Errorf("%s: reason %q, want the grace it waits for", step.what, act.Reason)
+		}
+		if step.want == footprint.OutcomeRefused && b.gone {
+			t.Errorf("%s: deleted", step.what)
+		}
+	}
+	if !b.gone {
+		t.Error("past the grace, the bucket was not deleted")
+	}
+	// The stamp cannot be written: the sweep failed, and so did the step.
+	failing := &stagingBucket{a: newAccount(), name: name, tags: spawnTags(), putErr: sdkanswer.Err("AccessDenied")}
+	act, err := reap(t, failing, now)
+	if err == nil || act.Err == nil || act.Outcome != footprint.OutcomeFailed {
+		t.Errorf("a sweep that could not stamp the bucket: %s (%s), execute %v, err %v; want failed", act.Outcome, act.Reason, err, act.Err)
 	}
 }

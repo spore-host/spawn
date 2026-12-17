@@ -39,9 +39,11 @@
 //     class does. Not what a failed stack made, nor what its stack could
 //     not delete, nor what a deleted stack left: those are litter, with
 //     Facts.Litter's reason, and released from their stack
-//     (Resource.StackReleased), so teardown can remove them. And what a stack
-//     in a region the footprint does not scan made (Facts.OutOfScope):
-//     that footprint cannot judge it, so no plan from it deletes it;
+//     (Resource.StackReleased), so teardown can remove them, unless another
+//     listed stack, live, holds them. And what a stack in a region the
+//     footprint does not scan, or in another account, made
+//     (Facts.OutOfScope): that footprint cannot judge it, so no plan from it
+//     deletes it;
 //   - user-data: what holds the user's data or is the user's (a results
 //     bucket that is not provably empty, any other bucket, AMIs, snapshots,
 //     a workstation key pair, an Elastic IP spawn did not allocate);
@@ -70,8 +72,9 @@
 // is spawn's own, and covers what they miss: the types CloudFormation does
 // not tag (an IAM role), found in a stack's resources. What a stack that is
 // gone, or failed, left is released from the tag rule by the footprint
-// (Resource.StackReleased, set by pkg/aws only where it read that stack), so
-// that teardown can remove it.
+// (Resource.StackReleased, set by pkg/aws only where it read that stack, in
+// the footprint's account, and no live stack it listed holds the resource),
+// so that teardown can remove it.
 package footprintspawn
 
 import (
@@ -229,7 +232,8 @@ type Facts struct {
 	// orphan, a failed stack's leftover).
 	Litter string
 	// OutOfScope: why this footprint cannot judge it (a resource made by a
-	// stack in a region it does not scan), so no plan of it deletes it.
+	// stack in a region it does not scan, or in another account), so no
+	// plan of it deletes it.
 	OutOfScope string
 }
 

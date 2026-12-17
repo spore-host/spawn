@@ -669,6 +669,127 @@ func TestFootprintOutOfScopeStackBucketIsKeptWithoutAGap(t *testing.T) {
 	}
 }
 
+// #1741 review: nothing a live listed stack holds is released, whichever
+// stack its tags name or the listing returns first. A resource a gone or a
+// failed stack retained may since have been imported into another stack,
+// which its tags do not name; and a role (no tags) a failed stack lists may
+// be listed by a live one too. Each is kept with the live stack.
+func TestFootprintNothingALiveStackHoldsIsReleased(t *testing.T) {
+	const crossStack = "arn:aws:cloudformation:us-east-1:" + fpAcct + ":stack/spawn-reaper-crossaccount/2" // UPDATE_COMPLETE
+	const failedStack = "arn:aws:cloudformation:us-east-1:" + fpAcct + ":stack/spawn-old/5"
+	const goneStack = "arn:aws:cloudformation:us-east-1:" + fpAcct + ":stack/spawn-gone/6"
+	const vol = "arn:aws:ec2:us-east-1:" + fpAcct + ":volume/vol-0123456789abcdef0"
+	const sg = "arn:aws:ec2:us-east-1:" + fpAcct + ":security-group/sg-idle"
+	const role = "arn:aws:iam::" + fpAcct + ":role/spawn-instance-idle"
+	base := fpAccount(t)
+	c := NewClientFromConfig(sdkanswer.Config("us-east-1", func(service, op string, in any) (any, error) {
+		switch service + "." + op {
+		case "CloudFormation.DescribeStacks":
+			out, _ := base(service, op, in)
+			d := *out.(*cloudformation.DescribeStacksOutput)
+			// The failed stack first, so that a first match would be it.
+			d.Stacks = append([]cfntypes.Stack{{StackName: aws.String("spawn-old"), StackId: aws.String(failedStack),
+				StackStatus: cfntypes.StackStatusDeleteFailed}}, d.Stacks...)
+			return &d, nil
+		case "CloudFormation.ListStackResources":
+			switch aws.ToString(in.(*cloudformation.ListStackResourcesInput).StackName) {
+			case failedStack:
+				return &cloudformation.ListStackResourcesOutput{StackResourceSummaries: []cfntypes.StackResourceSummary{
+					{ResourceType: aws.String(fs.TypeRole), PhysicalResourceId: aws.String("spawn-instance-idle"), ResourceStatus: cfntypes.ResourceStatusDeleteFailed},
+					{ResourceType: aws.String(fs.TypeSecurityGroup), PhysicalResourceId: aws.String("sg-idle"), ResourceStatus: cfntypes.ResourceStatusDeleteFailed},
+				}}, nil
+			case crossStack:
+				return &cloudformation.ListStackResourcesOutput{StackResourceSummaries: []cfntypes.StackResourceSummary{
+					{ResourceType: aws.String(fs.TypeRole), PhysicalResourceId: aws.String("spawn-instance-idle"), ResourceStatus: cfntypes.ResourceStatusCreateComplete},
+					{ResourceType: aws.String(fs.TypeSecurityGroup), PhysicalResourceId: aws.String("sg-idle"), ResourceStatus: cfntypes.ResourceStatusImportComplete},
+					{ResourceType: aws.String(fs.TypeVolume), PhysicalResourceId: aws.String("vol-0123456789abcdef0"), ResourceStatus: cfntypes.ResourceStatusImportComplete},
+				}}, nil
+			}
+		}
+		return base(service, op, in)
+	}))
+	in := fpInput()
+	// The volume is tagged with a stack that no longer exists, the security
+	// group with the failed one: each retained, then imported.
+	in.Tagged[1].Tags = spawnT(cfnStackIDTag, goneStack)
+	in.Tagged[3].Tags = spawnT(cfnStackIDTag, failedStack)
+	rep, _ := c.FootprintReportWithGaps(context.Background(), in)
+	by := map[string]footprint.Resource{}
+	for _, r := range rep.Resources {
+		by[r.ARN] = r
+	}
+	for _, arn := range []string{vol, sg, role} {
+		r, ok := by[arn]
+		if !ok {
+			t.Fatalf("%s is not in the footprint", arn)
+		}
+		if r.Deletable || r.StackReleased != "" || r.Class != footprint.ClassPermanent || !strings.Contains(r.Reason, "spawn-reaper-crossaccount") {
+			t.Errorf("%s, held by a live stack: class %s deletable %v (%s), stack_released %q; want it kept with spawn-reaper-crossaccount",
+				arn, r.Class, r.Deletable, r.Reason, r.StackReleased)
+		}
+		if !slices.Contains(by[crossStack].DependsOn, arn) {
+			t.Errorf("spawn-reaper-crossaccount depends on %v, want %s", by[crossStack].DependsOn, arn)
+		}
+		if slices.Contains(by[failedStack].DependsOn, arn) {
+			t.Errorf("the failed stack depends on %s too", arn)
+		}
+	}
+}
+
+// #1741 review: the footprint lists this account's stacks only, so a
+// stack-id tag naming a stack in another account names one it never read:
+// not "no longer exists", not released, and out of every plan.
+func TestFootprintAnotherAccountsStackIsNotGone(t *testing.T) {
+	const theirs = "arn:aws:cloudformation:us-east-1:999999999999:stack/spawn-gone/6"
+	const vol = "arn:aws:ec2:us-east-1:" + fpAcct + ":volume/vol-0123456789abcdef0"
+	in := fpInput()
+	in.Tagged[1].Tags = spawnT(cfnStackIDTag, theirs)
+	rep, gaps := NewClientFromConfig(sdkanswer.Config("us-east-1", fpAccount(t))).FootprintReportWithGaps(context.Background(), in)
+	found := false
+	for _, r := range rep.Resources {
+		if r.ARN != vol {
+			continue
+		}
+		found = true
+		if r.Deletable || r.StackReleased != "" || r.Class != footprint.ClassPermanent ||
+			strings.Contains(r.Reason, "no longer exists") || !strings.Contains(r.Reason, "not in this account") {
+			t.Errorf("a volume tagged with another account's stack: class %s deletable %v (%s), stack_released %q; want it kept",
+				r.Class, r.Deletable, r.Reason, r.StackReleased)
+		}
+	}
+	if !found {
+		t.Fatalf("the volume is not in the footprint")
+	}
+	if len(gaps) != 0 {
+		t.Errorf("gaps %+v: another account's stack is not a failed listing", gaps)
+	}
+	// With the footprint's own account unknown, no stack's tag is matched to
+	// it, this account's included: kept, saying so.
+	in = fpInput()
+	in.Account = ""
+	in.Tagged[1].Tags = spawnT(cfnStackIDTag, "arn:aws:cloudformation:us-east-1:"+fpAcct+":stack/spawn-gone/6")
+	rep, _ = NewClientFromConfig(sdkanswer.Config("us-east-1", fpAccount(t))).FootprintReportWithGaps(context.Background(), in)
+	for _, r := range rep.Resources {
+		if r.ARN == vol && (r.Deletable || r.StackReleased != "" || !strings.Contains(r.Reason, "which the footprint could not read")) {
+			t.Errorf("the volume, the footprint's account unknown: deletable %v (%s), stack_released %q", r.Deletable, r.Reason, r.StackReleased)
+		}
+	}
+	// Nor does release release another account's stack, wherever it is
+	// called from.
+	b := &fpBuilder{account: fpAcct}
+	r := footprint.Resource{ARN: vol}
+	if b.release(&r, theirs); r.StackReleased != "" {
+		t.Errorf("released from another account's stack: %q", r.StackReleased)
+	}
+	if b.release(&r, "arn:aws:cloudformation:us-east-1:"+fpAcct+":stack/spawn-gone/6"); r.StackReleased == "" {
+		t.Error("not released from this account's stack")
+	}
+	r = footprint.Resource{ARN: vol}
+	if (&fpBuilder{}).release(&r, theirs); r.StackReleased != "" {
+		t.Error("released with the footprint's account unknown")
+	}
+}
+
 // spawn#1689 review: with its region's stacks unlisted, a stack ID cannot be
 // judged either way: not permanent, and the region's gap holds the plan.
 func TestFootprintStackTagWithTheStacksUnlisted(t *testing.T) {

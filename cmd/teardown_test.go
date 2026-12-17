@@ -518,17 +518,17 @@ func TestTeardownFailsWhenARecheckCannotRead(t *testing.T) {
 }
 
 // The help's list of what is in use (cmd/teardown.go, spawn#1720), held to
-// the behaviour: each kind it names, as the footprint classes it, is kept in
-// either mode (its row refused, as in use: left for now, libs#99), and so is
-// what it depends on; nothing is read for it, nothing deleted, and the exit
-// is 0. A kind added to the help without a case here fails, and so does a
-// case the help no longer names.
-func TestTeardownHelpsInUseListIsKept(t *testing.T) {
+// the behaviour: each kind it names, as the footprint classes it, is refused
+// in either mode (left for now, libs#99), and what it depends on skipped;
+// nothing is read for it, nothing deleted, and the exit is 0. A kind added to
+// the help without a case here fails, and so does a case the help no longer
+// names.
+func TestTeardownHelpsInUseListIsRefused(t *testing.T) {
 	long := strings.Join(strings.Fields(teardownCmd.Long), " ")
 	_, rest, ok := strings.Cut(long, "Anything in use (")
 	list, tail, ok2 := strings.Cut(rest, ")")
-	if !ok || !ok2 || !strings.HasPrefix(tail, " is kept, and so is everything it depends on.") {
-		t.Fatalf("the help no longer says what is in use is kept, with what it depends on:\n%s", teardownCmd.Long)
+	if !ok || !ok2 || !strings.HasPrefix(tail, " is refused, and what it depends on is skipped: both are left for now") {
+		t.Fatalf("the help no longer says what is in use is refused, and what it depends on skipped:\n%s", teardownCmd.Long)
 	}
 	type kind struct {
 		r     footprint.Resource
@@ -555,7 +555,7 @@ func TestTeardownHelpsInUseListIsKept(t *testing.T) {
 		named[item] = true
 		k, ok := kinds[item]
 		if !ok {
-			t.Errorf("the help says %q is kept, and no case here shows it", item)
+			t.Errorf("the help says %q is refused, and no case here shows it", item)
 			continue
 		}
 		for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
@@ -591,7 +591,7 @@ func TestTeardownHelpsInUseListIsKept(t *testing.T) {
 	}
 	for item := range kinds {
 		if !named[item] {
-			t.Errorf("the help no longer names %q among what is kept", item)
+			t.Errorf("the help no longer names %q among what is in use", item)
 		}
 	}
 }

@@ -898,7 +898,18 @@ type Summary struct {
 	// "global") of each account, under REAPER_ACCOUNT_IDLE. Report mode: it
 	// never deletes. Scopes counts those judged; LeaseUnavailable those
 	// skipped because no creator has marked them or the lease could not be
-	// read; Refused the accounts GuardTeardown refused (the infra account).
+	// read.
+	//
+	// WouldDelete and Kept count the rows of the plans reported. Kept is
+	// every row that is not would-delete: kept (left for good), refused (in
+	// use: left for now), skipped and failed alike (TODO(#1657): split
+	// before reap; accountidle.go reportScope).
+	//
+	// Refused counts accounts, not rows: those GuardTeardown refused (the
+	// infra account, or one the reaper could not identify), once each per
+	// run, before any read. A row the plan or the re-check refuses is in
+	// Kept. The name predates libs v0.59.0's refused outcome and is kept so
+	// that queries of the run summary still read it.
 	AccountIdleScopes           int `json:"account_idle_scopes"`
 	AccountIdleActive           int `json:"account_idle_active"`
 	AccountIdleWaiting          int `json:"account_idle_waiting"` // idle, within the grace

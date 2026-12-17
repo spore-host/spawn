@@ -671,6 +671,7 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 	// (#750, #1660): first, before any read.
 	if err := GuardTeardown(acct.accountID); err != nil {
 		log.Printf("account-idle: account=%s: refused: %v", acct.label, err)
+		// An account, not a row: see Summary.AccountIdleRefused.
 		sum.AccountIdleRefused++
 		return
 	}
@@ -1004,6 +1005,13 @@ func (r *reaper) reportScope(ctx context.Context, acct account, scope string, fp
 		log.Printf("account-idle REPORT account=%s region=%s%s outcome=%s type=%s name=%s arn=%s reason=%q",
 			acct.accountID, scope, label, a.Outcome, a.Type, a.Name, a.ARN, why)
 	}
+	// kept= is every row that is not would-delete: kept (left for good),
+	// refused (in use, or in a bucket's grace: left for now), skipped (what
+	// a refused or failed row depends on) and failed alike, and so is
+	// Summary.AccountIdleKept. Report mode deletes nothing, so the sum is
+	// enough today. TODO(#1657): split failed (and refused) from kept before
+	// reap is enabled, so that a failure is counted and alarmed on, not
+	// read as left for good.
 	would := res.Count(footprint.OutcomeWouldDelete)
 	kept := len(res.Actions) - would
 	log.Printf("account-idle REPORT account=%s region=%s%s would_delete=%d kept=%d", acct.accountID, scope, label, would, kept)
