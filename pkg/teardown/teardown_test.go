@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -99,7 +100,7 @@ func newAccount() *account {
 	return &account{gone: map[string]bool{}, tags: map[string]map[string]string{}, eniOn: map[string]bool{},
 		extraSG: map[string]string{"sg-idle": "spawn-mpi-x"}, instances: map[string]string{}, proxies: map[string]bool{},
 		attached: map[string]map[string]bool{}, lagging: map[string][]int{},
-		workers: poolqueue.InUse{Profiles: map[string]bool{}, RunIDs: map[string]bool{}}}
+		workers: poolqueue.InUse{Profiles: map[string]bool{}, RunIDs: map[string]bool{}, Regions: map[string]bool{"us-east-1": true}}}
 }
 
 // attach attaches policy to role.
@@ -589,28 +590,22 @@ func TestUncollectedScheduleReferencesKeepPerTaskRolesInUse(t *testing.T) {
 }
 
 // A per-task profile whose same-name role is gone (a teardown deleted the
-// role and not the profile) is not a failed read: it is decided by the rules
-// that need no role (instancerole.DecideOrphanProfile), so an old one goes
-// and a young one is kept (spawn#1738 review, 1).
-func TestAProfileWhoseRoleIsGoneIsDecidedNotFailed(t *testing.T) {
+// role and not the profile) is not a failed read, and is not deleted either,
+// however old: it is refused, as released spawn kept it. Profile names are
+// deterministic, and a launch with the same policies reuses the empty profile
+// (#1318), so its age does not show that no launch is about to use it
+// (spawn#1738 review, round 2).
+func TestAProfileWhoseRoleIsGoneIsKeptNotFailed(t *testing.T) {
 	prof := planned(profileARN, fs.TypeInstanceProfile, fs.RegionGlobal, "spawn-instance-abc", spawnTags(), fs.Facts{})
 	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
-		t.Run("old/"+string(mode), func(t *testing.T) {
-			a := newAccount()
+		t.Run(string(mode), func(t *testing.T) {
+			a := newAccount() // the profile is 30 days old
 			a.gone["role/spawn-instance-abc"] = true
 			o := settled(t, a, mode, []footprint.Resource{prof})
-			want := footprint.OutcomeWouldDelete
-			if mode == footprint.ModeReap {
-				want = footprint.OutcomeDeleted
+			wantOutcome(t, "the orphaned profile", o[profileARN], footprint.OutcomeRefused, "in use at the re-check: "+OrphanProfileKept)
+			if o[profileARN].Err != nil {
+				t.Errorf("the orphaned profile's error: %v, want none (a refusal, exit 0)", o[profileARN].Err)
 			}
-			wantOutcome(t, "the orphaned profile", o[profileARN], want, "")
-		})
-		t.Run("young/"+string(mode), func(t *testing.T) {
-			a := newAccount()
-			a.gone["role/spawn-instance-abc"] = true
-			a.profileCreated = now.Add(-time.Hour)
-			o := settled(t, a, mode, []footprint.Resource{prof})
-			wantOutcome(t, "the young orphaned profile", o[profileARN], footprint.OutcomeRefused, "its role is gone, and "+instancerole.KeepProfileYoung)
 			noDeletes(t, a)
 		})
 	}
@@ -642,6 +637,9 @@ func TestOneUnreadableRegionFailsOnlyWhatItCouldHold(t *testing.T) {
 				want = footprint.OutcomeDeleted
 			}
 			wantOutcome(t, "the queue in a readable region", o[qEast], want, "")
+			if mode == footprint.ModeReap && !slices.Contains(a.deletes(), "SQS.DeleteQueue") {
+				t.Errorf("the queue in a readable region was not deleted: %v", a.deletes())
+			}
 			for arn, why := range map[string]string{
 				qAp:     "ap-east-1 could not be read (UnauthorizedOperation); a worker there may work this queue",
 				roleARN: "ap-east-1 could not be read (UnauthorizedOperation); a worker there may use this role",
@@ -657,6 +655,28 @@ func TestOneUnreadableRegionFailsOnlyWhatItCouldHold(t *testing.T) {
 					t.Errorf("deleted after a failed read: %s", d)
 				}
 			}
+		})
+	}
+}
+
+// A pool queue in a region the workers read never covered (one it skipped,
+// or a Workers that does not cover it) fails, naming the region, and is not
+// deleted: no error says the region was unreadable, but nothing was read
+// there either (spawn#1738 review, round 2).
+func TestAQueueInARegionNotReadFails(t *testing.T) {
+	const qWest = "arn:aws:sqs:us-west-1:" + acct + ":spawn-pool-run3"
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			a := newAccount() // the workers read covers us-east-1 only
+			a.tags["spawn-pool-run3"] = spawnTags(poolqueue.RunIDTagKey, "run3")
+			q := planned(qWest, fs.TypeQueue, "us-west-1", "spawn-pool-run3", spawnTags(poolqueue.RunIDTagKey, "run3"), fs.Facts{})
+			o := settled(t, a, mode, []footprint.Resource{q})
+			act := o[qWest]
+			if act.Outcome != footprint.OutcomeFailed || act.Err == nil || errors.Is(act.Err, ErrInUse) ||
+				!strings.Contains(act.Err.Error(), "us-west-1 was not read; a worker there may work this queue") {
+				t.Errorf("the queue: %s (%s, %v), want failed naming us-west-1 as not read", act.Outcome, act.Reason, act.Err)
+			}
+			noDeletes(t, a)
 		})
 	}
 }

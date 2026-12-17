@@ -30,14 +30,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every role and instance profile fails, because a worker there may use it,
   and the reason names the region and the error, for example `ap-east-1
   could not be read (UnauthorizedOperation); a worker there may use this
-  role`. A pool queue fails only when its own region cannot be read: a
-  pool's workers run in its queue's region.
+  role`. A pool queue is decided from its own region's read, so it fails
+  only when that region could not be read or was not read at all: a pool's
+  workers run in its queue's region.
 
   A `spawn-instance-*` instance profile whose role is already gone, left by
-  an earlier teardown that deleted the role and not the profile, is no
-  longer kept forever. It is deleted once it is past its own 24-hour grace,
-  if it is tagged `spawn:managed=true`, holds no role, is on no instance and
-  no schedule names it.
+  an earlier teardown that deleted the role and not the profile, is still
+  `refused`, with exit 0, and is not deleted: "its role is gone; a launch
+  with the same policies may reuse it". Profile names are deterministic and
+  a launch reuses an empty one, so its age does not show it is unused.
 
   The TTL reaper's account-idle report logs these rows `outcome=failed`
   with the error, where it logged `refused`, so a denied region stands out

@@ -198,6 +198,9 @@ func Decide(f Facts, now time.Time) (bool, string) {
 type InUse struct {
 	Profiles map[string]bool
 	RunIDs   map[string]bool
+	// Regions are the regions whose instances were all read: what the
+	// answer covers (spawn#1735). A region not here may hold anything.
+	Regions map[string]bool
 }
 
 // Holds reports whether a live instance belongs to runID's pool: it has the
@@ -221,7 +224,7 @@ var liveStates = []string{"pending", "running", "stopping", "stopped", "shutting
 // the response, rather than asking EC2 to match them: a filter that silently
 // matched nothing would read as "no pool has workers".
 func WorkersInUse(ctx context.Context, regions map[string]instancerole.EC2Describer) (InUse, error) {
-	u := InUse{Profiles: map[string]bool{}, RunIDs: map[string]bool{}}
+	u := InUse{Profiles: map[string]bool{}, RunIDs: map[string]bool{}, Regions: map[string]bool{}}
 	if len(regions) == 0 {
 		return u, errors.New("no regions to check for pool workers")
 	}
@@ -229,27 +232,31 @@ func WorkersInUse(ctx context.Context, regions map[string]instancerole.EC2Descri
 		if err := u.read(ctx, regions[region]); err != nil {
 			return InUse{}, fmt.Errorf("%s: describe instances: %w", region, err)
 		}
+		u.Regions[region] = true
 	}
 	return u, nil
 }
 
 // WorkersInUseByRegion is WorkersInUse that reads every region, not stopping
-// at one it cannot read: what the readable regions hold, and an
-// UnreadableRegions naming each of the others, or nil when there are none
-// (spawn#1735). A caller that decides something regional, such as a pool
+// at one it cannot read: what the readable regions hold (InUse.Regions
+// names them), and an UnreadableRegions naming each of the others, or nil
+// when there are none (spawn#1735). A caller that decides something regional, such as a pool
 // queue, can decide it from its own region while another is unreadable; one
 // that decides something global must not.
 func WorkersInUseByRegion(ctx context.Context, regions map[string]instancerole.EC2Describer) (InUse, error) {
-	u := InUse{Profiles: map[string]bool{}, RunIDs: map[string]bool{}}
+	u := InUse{Profiles: map[string]bool{}, RunIDs: map[string]bool{}, Regions: map[string]bool{}}
 	if len(regions) == 0 {
 		return u, errors.New("no regions to check for pool workers")
 	}
 	failed := UnreadableRegions{}
 	for _, region := range sortedRegions(regions) {
-		// A region read halfway adds what it read: more in use, never less.
+		// A region read halfway adds what it read: more in use, never less;
+		// it is not in Regions.
 		if err := u.read(ctx, regions[region]); err != nil {
 			failed[region] = err
+			continue
 		}
+		u.Regions[region] = true
 	}
 	if len(failed) > 0 {
 		return u, failed

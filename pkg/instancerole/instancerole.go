@@ -128,9 +128,6 @@ const (
 	KeepYoung           = "role younger than the 24h grace"
 	KeepRecentlyUsed    = "role used within the 24h grace"
 	KeepPoolUnmatched   = "pool role's spawn:pool-run-id tag does not match its name"
-	// KeepProfileHoldsRole: a profile whose same-name role is gone still
-	// holds a role (DecideOrphanProfile).
-	KeepProfileHoldsRole = "instance profile holds a role"
 	// KeepService: the role or its profile is part of spore.host's own
 	// service (spore-host/spore-host#750), which cleanup never deletes,
 	// whatever its name.
@@ -270,40 +267,6 @@ func DecideWith(f Facts, now time.Time, opts Options) (bool, string) {
 		return false, KeepYoung
 	case !f.LastUsed.IsZero() && now.Sub(f.LastUsed) < Grace:
 		return false, KeepRecentlyUsed
-	}
-	return true, ""
-}
-
-// DecideOrphanProfile decides a per-task instance profile whose same-name
-// role is gone (spawn#1735): a teardown or cleanup that deleted the role and
-// not the profile. DecideWith decides the pair from the role, which is not
-// there to read, so this applies every rule of DecideWith that does not need
-// it, to the profile: f carries the profile's name, tags and creation time,
-// InUse and ReferencedBy; holdsRole is whether the profile still contains any
-// role. The profile's own 24h grace covers a launch that is recreating the
-// role for it.
-func DecideOrphanProfile(f Facts, holdsRole bool, now time.Time, opts Options) (bool, string) {
-	legacy := opts.LegacyPoolWorkers && IsLegacyPoolWorker(f.Name)
-	pool := legacy || strings.HasPrefix(f.Name, PoolWorkerPrefix)
-	switch {
-	case f.Name == SharedRoleName || f.Name == SharedProfileName:
-		return false, KeepShared
-	case servicetags.IsService(f.ProfileTags):
-		return false, KeepService
-	case !legacy && !IsCandidate(f.Name):
-		return false, KeepNotPerTask
-	case pool && !poolRoleMatches(f.Name, f.ProfileTags):
-		return false, KeepPoolUnmatched
-	case f.ProfileTags[ManagedTagKey] != ManagedTagValue:
-		return false, KeepProfileUntagged
-	case f.ProfileCreated.IsZero() || now.Sub(f.ProfileCreated) < Grace:
-		return false, KeepProfileYoung
-	case holdsRole:
-		return false, KeepProfileHoldsRole
-	case f.InUse:
-		return false, KeepInUse
-	case len(f.ReferencedBy) > 0:
-		return false, KeepReferencedPrefix + strings.Join(f.ReferencedBy, ", ")
 	}
 	return true, ""
 }

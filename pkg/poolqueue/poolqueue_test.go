@@ -340,6 +340,9 @@ func TestWorkersInUse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(u.Regions) != len(regions) {
+		t.Errorf("Regions %v, want every region read", u.Regions)
+	}
 	if !u.Holds("a") || !u.Holds("b") || u.Holds("c") {
 		t.Errorf("Holds a=%t b=%t c=%t, want true true false", u.Holds("a"), u.Holds("b"), u.Holds("c"))
 	}
@@ -370,6 +373,9 @@ func TestWorkersInUseByRegion(t *testing.T) {
 	}
 	if !u.Holds("a") || !u.Holds("b") {
 		t.Errorf("Holds a=%t b=%t: the readable regions were not all read", u.Holds("a"), u.Holds("b"))
+	}
+	if !u.Regions["us-east-1"] || !u.Regions["us-west-2"] || u.Regions["ap-east-1"] || len(u.Regions) != 2 {
+		t.Errorf("Regions %v, want the two read, not the denied one", u.Regions)
 	}
 	if got, want := unread.Describe(), "ap-east-1 could not be read (UnauthorizedOperation (fake))"; got != want {
 		t.Errorf("Describe() = %q, want %q", got, want)

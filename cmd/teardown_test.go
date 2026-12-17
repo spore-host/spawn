@@ -301,7 +301,7 @@ func tdDeleter(t *testing.T, a *tdAccount, liveProfiles ...string) footprint.Del
 	if err != nil {
 		t.Fatal(err)
 	}
-	u := poolqueue.InUse{Profiles: map[string]bool{}, RunIDs: map[string]bool{}}
+	u := poolqueue.InUse{Profiles: map[string]bool{}, RunIDs: map[string]bool{}, Regions: map[string]bool{"us-east-1": true}}
 	for _, p := range liveProfiles {
 		u.Profiles[p] = true
 	}

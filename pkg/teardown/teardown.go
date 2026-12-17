@@ -56,9 +56,10 @@
 // The workers are read in every enabled region. A role or profile, which a
 // worker in any region may use, fails while any region cannot be read, and
 // its error names the region; a pool queue fails only when its own region
-// cannot be read. A per-task profile whose role is gone is not a failed
-// read either: it is decided by the rules that need no role
-// (instancerole.DecideOrphanProfile).
+// cannot be read, or was not read at all. A per-task profile whose role is
+// gone is not a failed read either: it is refused, as released spawn kept
+// it, because profile names are deterministic and a launch with the same
+// policies reuses an empty one (#1318; spawn#1739 is deleting it safely).
 //
 // # A policy and the roles that hold it
 //
@@ -85,7 +86,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
-	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
@@ -190,11 +190,12 @@ type Options struct {
 	// collected, no per-task role or profile is deleted.
 	RoleReferences instancerole.References
 	// Workers returns what poolqueue.WorkersInUseByRegion finds across
-	// every enabled region. Default: computed once from the config. An
-	// error fails the re-check of every role and instance profile, which
-	// any region's worker may use; a poolqueue.UnreadableRegions error fails
-	// only the pool queues in those regions (a pool's workers run in its
-	// queue's region), any other error every pool queue (spawn#1735).
+	// every enabled region, with InUse.Regions the regions it read.
+	// Default: computed once from the config. An error fails the re-check
+	// of every role and instance profile, which any region's worker may
+	// use. A pool queue is decided only when its own region is in
+	// InUse.Regions (a pool's workers run in its queue's region); otherwise
+	// it fails, naming the region (spawn#1735).
 	Workers func(ctx context.Context) (poolqueue.InUse, error)
 	// Egress bounds the egress-proxy group teardown's waits.
 	Egress deploy.DeleteOptions
@@ -458,6 +459,10 @@ func workersUnread(err error, what string) error {
 	}
 	return &readError{msg: fmt.Sprintf("%s; a worker %s may %s", ur.Describe(), there, what), err: err}
 }
+
+// errRegionNotRead is wrapped when the workers read did not cover a pool
+// queue's region.
+var errRegionNotRead = errors.New("the workers read did not cover the region")
 
 // readError is a failed read the re-check reports in its own words, and
 // unwraps to the read's error.
@@ -814,12 +819,14 @@ func (d *deleter) describeProfile(ctx context.Context, r footprint.Resource) (fo
 	case u.Profiles[r.Name]:
 		s.inUse = "attached to a live instance"
 	case instancerole.IsCandidate(r.Name):
-		// A per-task profile goes with its role, by the role's rule; a
-		// profile whose role is gone, by the rules that need no role.
+		// A per-task profile goes with its role, by the role's rule. One
+		// whose role is gone is kept, not failed: a launch with the same
+		// policies reuses the empty profile of that name (#1318), and its
+		// age does not show one is under way.
 		why, _, err := d.perTaskInUse(ctx, r.Name, u.Profiles)
 		switch {
 		case errCode(err, "NoSuchEntity"):
-			why = d.orphanProfileInUse(r.Name, got.InstanceProfile, tags, u.Profiles)
+			why = OrphanProfileKept
 		case err != nil:
 			return r, seen{}, err
 		}
@@ -828,17 +835,10 @@ func (d *deleter) describeProfile(ctx context.Context, r footprint.Resource) (fo
 	return footprint.Resource{Tags: tags}, s, nil
 }
 
-// orphanProfileInUse decides a per-task profile whose same-name role is gone
-// (instancerole.Inspect read NoSuchEntity for it), with
-// instancerole.DecideOrphanProfile: why it is kept, or "" when it may go.
-func (d *deleter) orphanProfileInUse(name string, p *iamtypes.InstanceProfile, tags map[string]string, inUse map[string]bool) string {
-	f := instancerole.Facts{Name: name, ProfileExists: true, ProfileTags: tags, ProfileCreated: aws.ToTime(p.CreateDate),
-		InUse: inUse[name], ReferencedBy: d.opts.RoleReferences.For(name)}
-	if ok, why := instancerole.DecideOrphanProfile(f, len(p.Roles) > 0, d.opts.Now(), instancerole.Options{LegacyPoolWorkers: true}); !ok {
-		return "its role is gone, and " + why
-	}
-	return ""
-}
+// OrphanProfileKept is why a per-task profile whose same-name role is gone
+// is refused (spawn#1735). Deleting one safely needs a grace a reusing
+// launch updates, which its CreateDate is not: spawn#1739.
+const OrphanProfileKept = "its role is gone; a launch with the same policies may reuse it"
 
 func (d *deleter) deleteProfile(ctx context.Context, _ footprint.Resource, s seen) error {
 	return d.client.RemoveResource(ctx, s.mr)
@@ -1116,15 +1116,17 @@ func (d *deleter) describeQueue(ctx context.Context, r footprint.Resource) (foot
 	u, err := d.liveWorkers(ctx)
 	var unread poolqueue.UnreadableRegions
 	switch {
-	case errors.As(err, &unread) && unread[r.Region] == nil:
-		// Only other regions are unreadable. A pool's workers run in its
-		// queue's region (spawn pool), so this queue is decided from what
-		// was read, which includes its region.
-	case errors.As(err, &unread):
+	case errors.As(err, &unread) && unread[r.Region] != nil:
 		return r, seen{}, workersUnread(poolqueue.UnreadableRegions{r.Region: unread[r.Region]}, "work this queue")
-	case err != nil:
+	case err != nil && !errors.As(err, &unread):
 		return r, seen{}, workersUnread(err, "work this queue")
+	case !u.Regions[r.Region]:
+		// Neither read nor unreadable: the read never covered the region.
+		return r, seen{}, &readError{msg: r.Region + " was not read; a worker there may work this queue", err: errRegionNotRead}
 	}
+	// A pool's workers run in its queue's region (spawn pool), and that
+	// region was read: the queue is decided from it, whatever other
+	// regions could not be read.
 	if id, ok := poolqueue.RunID(r.Name); ok {
 		f.InUse = u.Holds(id)
 	}
