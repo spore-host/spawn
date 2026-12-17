@@ -77,6 +77,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `spawn reaper deploy` for a self-hosted one. There are no IAM
   changes.
 
+- **`spawn pipeline launch` now marks spawn active in the lifecycle lease
+  before it starts the run** (#1721). The pipeline orchestrator launches
+  the stages in the account of your infra credentials. When those are your
+  own (a self-hosted or single-account setup, `SPAWN_INFRA_PROFILE=""`), an
+  idle teardown can claim that account. The launch marked only global, for
+  the stage instance profile. So a teardown already holding a stage
+  region's lease wasn't waited for, and the stages could launch into a
+  region whose security groups and key pairs it was deleting.
+  - Now the launch marks every region a stage launches in, the region the
+    orchestrator runs in (`--region`, or the first stage's), and global.
+  - **Order:** the checks that only read come first. A pipeline with a run
+    in flight is refused, and so is an `efa_enabled` stage whose type has
+    no EFA. Neither writes anything, not even the lease. Then the mark.
+    Then the stage instance profile, the upload, the run's record and the
+    orchestrator.
+  - **What you'll notice:** usually nothing. If a teardown holds the lease
+    in one of those regions, the launch waits for it, up to 10 minutes,
+    and says so on stderr after 30 seconds, as `spawn launch` does.
+  - In spore.host's own infra account nothing is marked, as before: no
+    idle teardown runs there.
+  - A mark that fails (most often, your IAM lacks the lease actions) is
+    logged to `~/.spawn/spawn.log` and the launch goes on.
+  - No IAM changes: the mark needs the lease actions the
+    `spore-host/spawn-user-lifecycle` policy already grants, which
+    `spawn launch` already uses.
+
 ## [0.174.0] - 2026-12-16
 
 ### Changed
