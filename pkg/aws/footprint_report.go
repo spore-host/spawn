@@ -59,13 +59,12 @@ type FootprintInput struct {
 // keep a resource from being deleted (spawn#1684): a resource that is kept and
 // so keeps what it depends on (footprint.Execute skips those), the dependency
 // links themselves, the owner of what it made (a CloudFormation stack), or the
-// evidence that something is in use. spawn keeps an active row
-// (footprintspawn.Deletable, spawn#1720), and so classes in use whatever it
-// could not show unused; but footprint.Deletable alone lets an active
-// resource through, because the idle backstop plans only once nothing is
-// active, so the evidence stays a gap. A plan built without the listing has a
-// blind spot, so the account-idle sweep holds the scope instead of planning
-// it.
+// evidence that something is in use. spawn classes in use whatever it could
+// not show unused, and never deletes an active row (footprint.Deletable
+// refuses it, spawn#1720, libs#99); the missing evidence is still a gap, so
+// that a plan is held rather than run on less than it was built to see. A
+// plan built without the listing has a blind spot, so the account-idle sweep
+// holds the scope instead of planning it.
 //
 // Every gap is also one of the report's Warnings. A warning that is not a gap
 // leaves out only rows that keep nothing (a kind the plan never deletes and
@@ -677,11 +676,17 @@ const cfnStackIDTag = "aws:cloudformation:stack-id"
 //
 //   - what a failed stack made (failedStackStatus: a delete or rollback
 //     that did not finish), or what its stack could not delete
-//     (DELETE_FAILED): it blocks the stack's delete, which can be retried
-//     once it is gone;
+//     (DELETE_FAILED) while no operation of the stack's is under way: it
+//     blocks the stack's delete, which can be retried once it is gone;
 //   - what a stack that no longer exists left (a retained resource): its
 //     stack-id tag names a stack in a region whose listing completed and
 //     did not return it.
+//
+// Each of those is also released from its stack (release): the
+// aws:cloudformation tags stay on it for good, and footprint.Deletable
+// refuses what they name (libs#100) unless the footprint says it read that
+// stack and found it no longer holds the resource. Only these read it so: a
+// stack whose listing failed, or that is mid-operation, releases nothing.
 //
 // A stack-id tag naming a stack the listing returned but the footprint did
 // not list (another tool's or a user's) is that stack's: permanent, with no
@@ -727,9 +732,13 @@ func (b *fpBuilder) linkStacks() {
 			continue
 		case failedStackStatus[owner.status]:
 			f.Litter = fmt.Sprintf("its stack %s is %s: teardown may delete it, so that the stack's delete can be retried", owner.name, owner.status)
+			release(r, owner.arn)
 			continue
-		case made.status == string(cftypes.ResourceStatusDeleteFailed):
+		case made.status == string(cftypes.ResourceStatusDeleteFailed) && !strings.HasSuffix(owner.status, "_IN_PROGRESS"):
+			// A stack mid-operation still holds what it made, even what
+			// it has failed to delete so far.
 			f.Litter = fmt.Sprintf("its stack %s could not delete it (DELETE_FAILED): teardown may, so that the stack's delete can be retried", owner.name)
+			release(r, owner.arn)
 			continue
 		}
 		f.Stack = owner.name
@@ -748,13 +757,26 @@ func (b *fpBuilder) unlistedStack(r *footprint.Resource, f *fs.Facts, id string)
 	switch {
 	case exists && failedStackStatus[status]:
 		f.Litter = fmt.Sprintf("its stack %s is %s: teardown may delete it, so that the stack's delete can be retried", name, status)
+		release(r, id)
 	case exists:
 		f.Stack = name
 	case b.stacksListed[region]:
 		f.Litter = fmt.Sprintf("its stack %s no longer exists", id)
+		release(r, id)
 	}
 	// Otherwise its region's stack listing failed, a gap already (an
-	// unscanned region is outOfScope's).
+	// unscanned region is outOfScope's), and it is released from nothing:
+	// footprint.Deletable keeps it for the stack its tags name.
+}
+
+// release records that the footprint read stack (its ID) and found that it
+// no longer holds r: it is gone, or failed, or could not delete r
+// (linkStacks). footprint.Deletable then judges r as if no stack owned it,
+// unless its aws:cloudformation tags name another stack. It is set whether
+// or not the tags the footprint read carry the stack: the re-check before a
+// delete judges r by its live tags, and those may.
+func release(r *footprint.Resource, stack string) {
+	r.StackReleased = stack
 }
 
 // stackRegion is the region a stack ARN names (arn:aws:cloudformation:
@@ -1031,8 +1053,8 @@ func (b *fpBuilder) enrichEC2(ctx context.Context, regions []string) {
 				}
 			}
 			if err != nil {
-				// A gap: the groups are classed active, which spawn's
-				// teardown keeps but footprint.Deletable alone does not.
+				// A gap: the groups are classed active, so kept, but a
+				// plan without the listing is held, not run (FootprintGap).
 				b.gap(region, fmt.Sprintf("%s: network interfaces: %v (reading them needs ec2:DescribeNetworkInterfaces)", region, err))
 			}
 		}
@@ -1381,9 +1403,9 @@ func (b *fpBuilder) markInUse(ctx context.Context, scanned []string) {
 	}
 	if err != nil {
 		// A gap: the profiles, roles and pool queues are classed active,
-		// which spawn's teardown keeps but footprint.Deletable alone does
-		// not. In the global plan, and the plan of each region holding one
-		// of the queues.
+		// so kept, but a plan without the listing is held, not run
+		// (FootprintGap). In the global plan, and the plan of each region
+		// holding one of the queues.
 		why := "the instances that may use it could not all be read: " + err.Error()
 		w := "instances in every enabled region: " + err.Error()
 		b.gap(fs.RegionGlobal, w)

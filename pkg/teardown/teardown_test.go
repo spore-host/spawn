@@ -392,7 +392,7 @@ func run(t *testing.T, a *account, mode footprint.Mode, rs []footprint.Resource)
 		l = testLease(t)
 	}
 	res, err := footprint.Execute(ctx, plan, mode, newDeleter(t, a), l)
-	if err != nil && !errors.Is(err, ErrInUse) {
+	if err != nil {
 		t.Logf("execute: %v", err)
 	}
 	return res
@@ -447,9 +447,11 @@ func TestReapDeletesInDependencyOrder(t *testing.T) {
 }
 
 // Something in use is kept, and so is everything it depends on. To
-// footprint.Execute, before Settle, the re-check's refusal is a failed step
-// wrapping ErrInUse, in report mode as in reap mode (spawn#1720: report mode
-// said would-delete), and what the step depends on is skipped.
+// footprint.Execute the re-check's refusal (InUse, a footprint.RefusalError)
+// is a refused step with no error, not a failed one, in report mode as in
+// reap mode (spawn#1720: report mode said would-delete; libs#99: it was a
+// failed step until Settle relabelled it), and what the step depends on is
+// skipped.
 func TestInUseIsKeptWithWhatItDependsOn(t *testing.T) {
 	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
 		t.Run(string(mode), func(t *testing.T) {
@@ -459,8 +461,9 @@ func TestInUseIsKeptWithWhatItDependsOn(t *testing.T) {
 			sg := planned(sgARN, fs.TypeSecurityGroup, "us-east-1", "spawn-mpi-x", spawnTags(), fs.Facts{})
 			sg.DependsOn = []string{volARN} // contrived, to see the skip
 			o := outcomes(run(t, a, mode, []footprint.Resource{vol, sg}))
-			if o[sgARN].Outcome != footprint.OutcomeFailed || !errors.Is(o[sgARN].Err, ErrInUse) {
-				t.Errorf("security group on an interface: %s %v, want failed with ErrInUse", o[sgARN].Outcome, o[sgARN].Err)
+			if o[sgARN].Outcome != footprint.OutcomeRefused || o[sgARN].Err != nil ||
+				o[sgARN].Reason != "at the re-check: in use: on 1 network interface(s)" {
+				t.Errorf("security group on an interface: %s (%q, %v), want refused, in use, with no error", o[sgARN].Outcome, o[sgARN].Reason, o[sgARN].Err)
 			}
 			if o[volARN].Outcome != footprint.OutcomeSkipped {
 				t.Errorf("what it depends on: %s (%s), want skipped", o[volARN].Outcome, o[volARN].Reason)
@@ -578,7 +581,6 @@ func TestUncollectedScheduleReferencesKeepPerTaskRolesInUse(t *testing.T) {
 				l = testLease(t)
 			}
 			res, _ := footprint.Execute(ctx, plan, mode, d, l)
-			Settle(res)
 			o := outcomes(res)
 			wantOutcome(t, "the profile", o[profileARN], footprint.OutcomeRefused, instancerole.ErrReferencesNotCollected.Error())
 			if o[profileARN].Err != nil {
@@ -601,8 +603,8 @@ func TestAProfileWhoseRoleIsGoneIsKeptNotFailed(t *testing.T) {
 		t.Run(string(mode), func(t *testing.T) {
 			a := newAccount() // the profile is 30 days old
 			a.gone["role/spawn-instance-abc"] = true
-			o := settled(t, a, mode, []footprint.Resource{prof})
-			wantOutcome(t, "the orphaned profile", o[profileARN], footprint.OutcomeRefused, "in use at the re-check: "+OrphanProfileKept)
+			o := executed(t, a, mode, []footprint.Resource{prof})
+			wantOutcome(t, "the orphaned profile", o[profileARN], footprint.OutcomeRefused, "at the re-check: in use: "+OrphanProfileKept)
 			if o[profileARN].Err != nil {
 				t.Errorf("the orphaned profile's error: %v, want none (a refusal, exit 0)", o[profileARN].Err)
 			}
@@ -631,7 +633,7 @@ func TestOneUnreadableRegionFailsOnlyWhatItCouldHold(t *testing.T) {
 				planned(qAp, fs.TypeQueue, "ap-east-1", "spawn-pool-run2", spawnTags(poolqueue.RunIDTagKey, "run2"), fs.Facts{}),
 				planned(roleARN, fs.TypeRole, fs.RegionGlobal, "spawn-instance-abc", spawnTags(), fs.Facts{}),
 			}
-			o := settled(t, a, mode, rs)
+			o := executed(t, a, mode, rs)
 			want := footprint.OutcomeWouldDelete
 			if mode == footprint.ModeReap {
 				want = footprint.OutcomeDeleted
@@ -670,7 +672,7 @@ func TestAQueueInARegionNotReadFails(t *testing.T) {
 			a := newAccount() // the workers read covers us-east-1 only
 			a.tags["spawn-pool-run3"] = spawnTags(poolqueue.RunIDTagKey, "run3")
 			q := planned(qWest, fs.TypeQueue, "us-west-1", "spawn-pool-run3", spawnTags(poolqueue.RunIDTagKey, "run3"), fs.Facts{})
-			o := settled(t, a, mode, []footprint.Resource{q})
+			o := executed(t, a, mode, []footprint.Resource{q})
 			act := o[qWest]
 			if act.Outcome != footprint.OutcomeFailed || act.Err == nil || errors.Is(act.Err, ErrInUse) ||
 				!strings.Contains(act.Err.Error(), "us-west-1 was not read; a worker there may work this queue") {
@@ -764,12 +766,10 @@ const instID = "i-0123456789abcdef0"
 
 var instARN = "arn:aws:ec2:us-east-1:" + acct + ":instance/" + instID
 
-// settled is run, then Settle, as `spawn teardown` and the reaper do.
-func settled(t *testing.T, a *account, mode footprint.Mode, rs []footprint.Resource) map[string]footprint.Action {
+// executed is run's outcomes, by ARN.
+func executed(t *testing.T, a *account, mode footprint.Mode, rs []footprint.Resource) map[string]footprint.Action {
 	t.Helper()
-	res := run(t, a, mode, rs)
-	Settle(res)
-	return outcomes(res)
+	return outcomes(run(t, a, mode, rs))
 }
 
 // wantOutcome fails unless act is o, with a reason containing why.
@@ -812,26 +812,28 @@ func running(a *account) []footprint.Resource {
 
 // A running instance is kept, in either mode, and so is everything it
 // depends on: its security group and profile, the profile's role, and the
-// role's policy (the issue's footprint). The instance is kept as planned, so
-// the rest are skipped behind it.
+// role's policy (the issue's footprint). The instance is refused as planned,
+// with the footprint's own reason (libs#99: in use, so left for now, not
+// kept for good), so the rest are skipped behind it.
 func TestARunningInstanceIsKeptWithEverythingItDependsOn(t *testing.T) {
 	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
 		t.Run(string(mode), func(t *testing.T) {
 			a := newAccount()
-			o := settled(t, a, mode, running(a))
-			wantOutcome(t, "the running instance", o[instARN], footprint.OutcomeKept, "instance is running")
+			o := executed(t, a, mode, running(a))
+			wantOutcome(t, "the running instance", o[instARN], footprint.OutcomeRefused, footprint.ReasonInUse+" (active: instance is running)")
 			for _, arn := range []string{sgARN, profileARN, roleARN, policyARN} {
 				wantOutcome(t, arn, o[arn], footprint.OutcomeSkipped, "depends on it")
 			}
-			wantOutcome(t, "the security group", o[sgARN], footprint.OutcomeSkipped, instARN+" depends on it and was kept")
+			wantOutcome(t, "the security group", o[sgARN], footprint.OutcomeSkipped, instARN+" depends on it and was refused")
 			noDeletes(t, a)
 		})
 	}
 }
 
-// A resource the plan classes active is kept as planned, without being read
-// again: even when the account would now say it is free, a plan that kept it
-// keeps it. Only a new footprint can plan it.
+// A resource the plan classes active is refused as planned, without being
+// read again (footprint.Execute does not call Describe for it): even when
+// the account would now say it is free, a plan that kept it keeps it. Only a
+// new footprint can plan it.
 func TestWhatThePlanClassesActiveIsKeptUnread(t *testing.T) {
 	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
 		t.Run(string(mode), func(t *testing.T) {
@@ -840,8 +842,8 @@ func TestWhatThePlanClassesActiveIsKeptUnread(t *testing.T) {
 			if sg.Deletable || sg.Class != footprint.ClassActive {
 				t.Fatalf("the footprint's verdict: class %s deletable %v (%s), want active and not deletable", sg.Class, sg.Deletable, sg.Reason)
 			}
-			o := settled(t, a, mode, []footprint.Resource{sg})
-			wantOutcome(t, "an active group", o[sgARN], footprint.OutcomeKept, "on 1 network interface(s)")
+			o := executed(t, a, mode, []footprint.Resource{sg})
+			wantOutcome(t, "an active group", o[sgARN], footprint.OutcomeRefused, footprint.ReasonInUse+" (active: on 1 network interface(s))")
 			noDeletes(t, a)
 			for _, c := range a.calls {
 				if strings.HasPrefix(c, "EC2.") {
@@ -862,8 +864,8 @@ func TestASecurityGroupOnANetworkInterfaceIsKept(t *testing.T) {
 			sg := planned(sgARN, fs.TypeSecurityGroup, "us-east-1", "spawn-mpi-x", spawnTags(), fs.Facts{})
 			sg.DependsOn = []string{volARN} // contrived, to see the skip
 			vol := planned(volARN, fs.TypeVolume, "us-east-1", "vol-0123456789abcdef0", spawnTags(), fs.Facts{})
-			o := settled(t, a, mode, []footprint.Resource{vol, sg})
-			wantOutcome(t, "the group", o[sgARN], footprint.OutcomeRefused, "in use at the re-check: on 1 network interface(s)")
+			o := executed(t, a, mode, []footprint.Resource{vol, sg})
+			wantOutcome(t, "the group", o[sgARN], footprint.OutcomeRefused, "at the re-check: in use: on 1 network interface(s)")
 			wantOutcome(t, "what it depends on", o[volARN], footprint.OutcomeSkipped, sgARN+" depends on it and was refused")
 			noDeletes(t, a)
 		})
@@ -878,7 +880,7 @@ func TestAnInstanceProfileOnARunningInstanceIsKept(t *testing.T) {
 		t.Run(string(mode), func(t *testing.T) {
 			a := newAccount()
 			a.workers.Profiles["spawn-instance-abc"] = true
-			o := settled(t, a, mode, iamPlan()[:3])
+			o := executed(t, a, mode, iamPlan()[:3])
 			wantOutcome(t, "the profile", o[profileARN], footprint.OutcomeRefused, "attached to a live instance")
 			wantOutcome(t, "its role", o[roleARN], footprint.OutcomeSkipped, profileARN+" depends on it and was refused")
 			wantOutcome(t, "the role's policy", o[policyARN], footprint.OutcomeSkipped, roleARN+" depends on it and was skipped")
@@ -888,7 +890,8 @@ func TestAnInstanceProfileOnARunningInstanceIsKept(t *testing.T) {
 }
 
 // A pool queue with workers is kept, in either mode, whether the footprint
-// saw them (active, kept as planned) or they started since (refused).
+// saw them (active, refused as planned) or they started since (refused at
+// the re-check).
 func TestAPoolWithWorkersIsKept(t *testing.T) {
 	const qARN = "arn:aws:sqs:us-east-1:" + acct + ":spawn-pool-run1"
 	for _, c := range []struct {
@@ -896,7 +899,7 @@ func TestAPoolWithWorkersIsKept(t *testing.T) {
 		f    fs.Facts
 		want footprint.Outcome
 	}{
-		{"seen by the footprint", fs.Facts{InUse: "the pool has live workers"}, footprint.OutcomeKept},
+		{"seen by the footprint", fs.Facts{InUse: "the pool has live workers"}, footprint.OutcomeRefused},
 		{"started since the plan", fs.Facts{}, footprint.OutcomeRefused},
 	} {
 		for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
@@ -905,7 +908,7 @@ func TestAPoolWithWorkersIsKept(t *testing.T) {
 				a.workers.RunIDs["run1"] = true
 				a.tags["spawn-pool-run1"] = spawnTags(poolqueue.RunIDTagKey, "run1")
 				q := planned(qARN, fs.TypeQueue, "us-east-1", "spawn-pool-run1", spawnTags(poolqueue.RunIDTagKey, "run1"), c.f)
-				o := settled(t, a, mode, []footprint.Resource{q})
+				o := executed(t, a, mode, []footprint.Resource{q})
 				wantOutcome(t, "the queue", o[qARN], c.want, "worker")
 				noDeletes(t, a)
 			})
@@ -924,7 +927,7 @@ func TestAnEgressProxysGroupsAreKeptWhileItRuns(t *testing.T) {
 			a.extraSG["sg-cli"] = deploy.ClientsGroupName("vpc-1")
 			a.proxies["vpc-1"] = true
 			g := planned(cliARN, fs.TypeSecurityGroup, "us-east-1", deploy.ClientsGroupName("vpc-1"), spawnTags(), fs.Facts{})
-			o := settled(t, a, mode, []footprint.Resource{g})
+			o := executed(t, a, mode, []footprint.Resource{g})
 			wantOutcome(t, "the clients group", o[cliARN], footprint.OutcomeRefused, "egress proxy is still there")
 			noDeletes(t, a)
 		})
@@ -941,7 +944,7 @@ func TestAnIdleRoleAndItsPolicyGoInReportAndReap(t *testing.T) {
 	}
 	t.Run("report", func(t *testing.T) {
 		a := newAccount()
-		o := settled(t, a, footprint.ModeReport, idle(a))
+		o := executed(t, a, footprint.ModeReport, idle(a))
 		for _, arn := range []string{profileARN, roleARN, policyARN} {
 			wantOutcome(t, arn, o[arn], footprint.OutcomeWouldDelete, "")
 		}
@@ -949,7 +952,7 @@ func TestAnIdleRoleAndItsPolicyGoInReportAndReap(t *testing.T) {
 	})
 	t.Run("reap", func(t *testing.T) {
 		a := newAccount()
-		o := settled(t, a, footprint.ModeReap, idle(a))
+		o := executed(t, a, footprint.ModeReap, idle(a))
 		for _, arn := range []string{profileARN, roleARN, policyARN} {
 			wantOutcome(t, arn, o[arn], footprint.OutcomeDeleted, "")
 		}
@@ -968,7 +971,7 @@ func TestAPolicyAttachedElsewhereIsKept(t *testing.T) {
 				a.lag = lag
 				a.attach(policyARN, "spawn-instance-abc")
 				a.attach(policyARN, "someone-elses-role")
-				o := settled(t, a, mode, iamPlan()[:3])
+				o := executed(t, a, mode, iamPlan()[:3])
 				wantOutcome(t, "the policy", o[policyARN], footprint.OutcomeRefused, "attached to 1 user(s), group(s) or role(s)")
 				for _, d := range a.deletes() {
 					if d == "IAM.DeletePolicy" {
@@ -988,7 +991,7 @@ func TestAPolicyGoesWhileIAMStillCountsTheRoleTeardownRemoved(t *testing.T) {
 	a := newAccount()
 	a.lag = 3
 	a.attach(policyARN, "spawn-instance-abc")
-	o := settled(t, a, footprint.ModeReap, iamPlan()[:3])
+	o := executed(t, a, footprint.ModeReap, iamPlan()[:3])
 	for _, arn := range []string{profileARN, roleARN, policyARN} {
 		wantOutcome(t, arn, o[arn], footprint.OutcomeDeleted, "")
 	}
@@ -1005,7 +1008,7 @@ func TestAPolicyIAMNeverStopsCountingFailsAfterTheWaits(t *testing.T) {
 	a := newAccount()
 	a.lag = 100
 	a.attach(policyARN, "spawn-instance-abc")
-	o := settled(t, a, footprint.ModeReap, iamPlan()[:3])
+	o := executed(t, a, footprint.ModeReap, iamPlan()[:3])
 	got := o[policyARN]
 	wantOutcome(t, "the policy", got, footprint.OutcomeFailed, "re-check failed")
 	if got.Err == nil || errors.Is(got.Err, ErrInUse) || !strings.Contains(got.Err.Error(), "IAM still counts 1 attachment(s)") {
@@ -1033,7 +1036,7 @@ func TestReportAndReapReadARolesPoliciesFromTheAccount(t *testing.T) {
 			// The plan: the policy attached only to the role (iamPlan).
 			// Now: moved to a role outside the plan.
 			a.attach(policyARN, "someone-elses-role")
-			o := settled(t, a, mode, iamPlan()[:3])
+			o := executed(t, a, mode, iamPlan()[:3])
 			wantOutcome(t, "the moved policy", o[policyARN], footprint.OutcomeRefused, "attached to 1 user(s), group(s) or role(s)")
 			results[mode] = o
 		})
@@ -1060,7 +1063,7 @@ func TestARoleWhosePoliciesCannotBeReadFails(t *testing.T) {
 			a := newAccount()
 			a.attach(policyARN, "spawn-instance-abc")
 			a.listErr = denied
-			o := settled(t, a, mode, iamPlan()[:3])
+			o := executed(t, a, mode, iamPlan()[:3])
 			wantOutcome(t, "the role", o[roleARN], footprint.OutcomeFailed, "re-check failed")
 			if !errors.Is(o[roleARN].Err, denied) {
 				t.Errorf("the role's error: %v, want the read's", o[roleARN].Err)
@@ -1087,7 +1090,7 @@ func TestAnEgressProxyThatCannotBeReadFailsItsGroups(t *testing.T) {
 			a.extraSG["sg-cli"] = deploy.ClientsGroupName("vpc-1")
 			a.proxyErr = denied
 			g := planned(cliARN, fs.TypeSecurityGroup, "us-east-1", deploy.ClientsGroupName("vpc-1"), spawnTags(), fs.Facts{})
-			o := settled(t, a, mode, []footprint.Resource{g})
+			o := executed(t, a, mode, []footprint.Resource{g})
 			got := o[cliARN]
 			wantOutcome(t, "the clients group", got, footprint.OutcomeFailed, "re-check failed")
 			if !errors.Is(got.Err, denied) || errors.Is(got.Err, ErrInUse) {
@@ -1098,58 +1101,110 @@ func TestAnEgressProxyThatCannotBeReadFailsItsGroups(t *testing.T) {
 	}
 }
 
-// Settle labels in-use refusals kept (as planned) or refused (found in use),
-// clears their error, and says so in the reason of each step skipped behind
-// one; anything else, a real failure included, is left as it was. It also
-// pins footprint.Execute's wording for a skipped step, which it rewrites.
-func TestSettleLabelsInUseRefusals(t *testing.T) {
-	boom := errors.New("boom")
-	res := &footprint.Result{Actions: []footprint.Action{
-		{ARN: "a", Outcome: footprint.OutcomeFailed, Reason: "re-check failed", Err: &inUseError{name: "a", why: "instance is running", planned: true}},
-		{ARN: "b", Outcome: footprint.OutcomeFailed, Reason: "re-check failed", Err: &inUseError{name: "b", why: "on 1 network interface(s)"}},
-		{ARN: "c", Outcome: footprint.OutcomeFailed, Reason: "delete failed", Err: errors.Join(boom, ErrInUse)},
-		{ARN: "g", Outcome: footprint.OutcomeFailed, Reason: "re-check failed", Err: fmt.Errorf("footprint: describe g: %w", fmt.Errorf("kept g: %w: a job", ErrInUse))},
-		{ARN: "d", Outcome: footprint.OutcomeFailed, Reason: "delete failed", Err: boom},
-		{ARN: "e", Outcome: footprint.OutcomeSkipped, Reason: "a depends on it and was failed"},
-		{ARN: "f", Outcome: footprint.OutcomeSkipped, Reason: "d depends on it and was failed"},
-	}}
-	Settle(res)
-	o := outcomes(res)
-	for _, c := range []struct {
-		arn  string
-		want footprint.Outcome
-		why  string
-	}{
-		{"a", footprint.OutcomeKept, "instance is running"},
-		{"b", footprint.OutcomeRefused, "in use at the re-check: on 1 network interface(s)"},
-		{"c", footprint.OutcomeRefused, "in use at the delete"},
-		{"g", footprint.OutcomeRefused, "in use at the re-check: kept g: in use: a job"},
-		{"d", footprint.OutcomeFailed, "delete failed"},
-		{"e", footprint.OutcomeSkipped, "a depends on it and was kept"},
-		{"f", footprint.OutcomeSkipped, "d depends on it and was failed"},
-	} {
-		wantOutcome(t, c.arn, o[c.arn], c.want, c.why)
+// What a deleted or failed CloudFormation stack left is still removed by an
+// idle teardown (spore-host/spore-host#752), though the stack's tags stay on
+// it for good and footprint.Deletable refuses what they name (libs#100): the
+// footprint released it (StackReleased), and the re-check, which reads the
+// tags live, honours that. Unreleased, it is kept for the stack; released
+// from one stack while its live tags name another, it is refused.
+func TestAGoneStacksLeftoverGoes(t *testing.T) {
+	const gone = "arn:aws:cloudformation:us-east-1:" + acct + ":stack/spawn-gone/6"
+	const other = "arn:aws:cloudformation:us-east-1:" + acct + ":stack/spawn-other/7"
+	// CloudFormation's own tags, both of them, as it puts them on a group.
+	stackTags := func(id string) map[string]string {
+		name, _, _ := footprint.TaggedStack(footprint.Resource{Tags: map[string]string{footprint.StackIDTag: id}})
+		return spawnTags(footprint.StackIDTag, id, footprint.StackNameTag, name)
 	}
-	for _, arn := range []string{"a", "b", "c", "g"} {
-		if o[arn].Err != nil {
-			t.Errorf("%s keeps its error %v", arn, o[arn].Err)
+	for _, c := range []struct {
+		what      string
+		released  string
+		live      string // the stack ID the live tags name
+		want      map[footprint.Mode]footprint.Outcome
+		reason    string
+		deletable bool
+	}{
+		{"released", gone, gone, map[footprint.Mode]footprint.Outcome{footprint.ModeReport: footprint.OutcomeWouldDelete, footprint.ModeReap: footprint.OutcomeDeleted}, "", true},
+		{"not released", "", gone, map[footprint.Mode]footprint.Outcome{footprint.ModeReport: footprint.OutcomeKept, footprint.ModeReap: footprint.OutcomeKept},
+			footprint.StackReason("spawn-gone"), false},
+		{"released, another stack's now", gone, other, map[footprint.Mode]footprint.Outcome{footprint.ModeReport: footprint.OutcomeRefused, footprint.ModeReap: footprint.OutcomeRefused},
+			"changed since the plan: " + footprint.StackReason("spawn-other"), true},
+	} {
+		for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+			t.Run(c.what+"/"+string(mode), func(t *testing.T) {
+				a := newAccount()
+				a.tags["spawn-mpi-x"] = stackTags(c.live)
+				sg := footprint.Resource{ARN: sgARN, Type: fs.TypeSecurityGroup, Region: "us-east-1", Name: "spawn-mpi-x", Tags: stackTags(gone),
+					StackReleased: c.released}
+				fs.Finish(&sg, fs.Facts{Account: acct, Litter: "its stack " + gone + " no longer exists"})
+				if sg.Deletable != c.deletable {
+					t.Fatalf("the footprint's verdict: deletable %v (%s), want %v", sg.Deletable, sg.Reason, c.deletable)
+				}
+				o := executed(t, a, mode, []footprint.Resource{sg})
+				wantOutcome(t, "the leftover", o[sgARN], c.want[mode], c.reason)
+				if del := slices.Contains(a.deletes(), "EC2.DeleteSecurityGroup"); del != (c.want[mode] == footprint.OutcomeDeleted) {
+					t.Errorf("deleted %v; delete calls %v", del, a.deletes())
+				}
+			})
 		}
 	}
-	if o["d"].Err != boom {
-		t.Errorf("a real failure lost its error: %v", o["d"].Err)
-	}
+}
 
-	// footprint.Execute's own wording, which Settle matches.
-	a := newAccount()
-	a.eniOn["sg-idle"] = true
-	sg := planned(sgARN, fs.TypeSecurityGroup, "us-east-1", "spawn-mpi-x", spawnTags(), fs.Facts{})
-	sg.DependsOn = []string{volARN}
-	raw := outcomes(run(t, a, footprint.ModeReport, []footprint.Resource{
-		planned(volARN, fs.TypeVolume, "us-east-1", "vol-0123456789abcdef0", spawnTags(), fs.Facts{}), sg}))
-	if got, want := raw[volARN].Reason, sgARN+" depends on it and was failed"; got != want {
-		t.Errorf("footprint.Execute's reason for a skipped step is %q, want %q: Settle no longer matches it", got, want)
+// InUse is a refusal: a *footprint.RefusalError wrapping ErrInUse, which
+// footprint.Execute records refused, with why and no error, at the re-check
+// and at the delete alike; a step behind it is skipped, saying so. Before
+// libs#99 an in-use error was a failed step, which Settle relabelled after
+// the fact.
+func TestInUseIsARefusal(t *testing.T) {
+	err := InUse("a job")
+	var re *footprint.RefusalError
+	if !errors.As(err, &re) || re.Reason != "in use: a job" || !errors.Is(err, ErrInUse) {
+		t.Fatalf("InUse = %#v, want a RefusalError, \"in use: a job\", wrapping ErrInUse", err)
 	}
-	if got, want := raw[sgARN].Reason, "re-check failed"; got != want {
-		t.Errorf("footprint.Execute's reason for a failed re-check is %q, want %q: Settle no longer matches it", got, want)
+	const volARN2 = "arn:aws:ec2:us-east-1:" + acct + ":volume/vol-0123456789abcdef1"
+	for _, c := range []struct {
+		at                     string
+		describeErr, deleteErr error
+		mode                   footprint.Mode
+		want                   string
+	}{
+		{"the re-check", InUse("a job"), nil, footprint.ModeReport, "at the re-check: in use: a job"},
+		{"the delete", nil, InUse("IAM reports it attached"), footprint.ModeReap, "at the delete: in use: IAM reports it attached"},
+	} {
+		t.Run(c.at, func(t *testing.T) {
+			d := buildDeleter(aws.Config{Region: "us-east-1"}, Options{Account: acct})
+			del := footprint.ByType{fs.TypeVolume: typed{d,
+				func(_ context.Context, r footprint.Resource) (footprint.Resource, seen, error) {
+					if r.ARN == volARN2 {
+						return footprint.Resource{Tags: r.Tags}, seen{}, nil
+					}
+					return footprint.Resource{Tags: r.Tags}, seen{}, c.describeErr
+				},
+				func(_ context.Context, r footprint.Resource, _ seen) error {
+					if r.ARN == volARN2 {
+						return nil
+					}
+					return c.deleteErr
+				}}}
+			first := planned(volARN, fs.TypeVolume, "us-east-1", "vol-0123456789abcdef0", spawnTags(), fs.Facts{})
+			first.DependsOn = []string{volARN2} // contrived, to see the skip
+			plan, err := footprint.NewPlan(fs.Tool, fs.Patterns, []footprint.Resource{first,
+				planned(volARN2, fs.TypeVolume, "us-east-1", "vol-0123456789abcdef1", spawnTags(), fs.Facts{})})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var l *lifecycle.Lease
+			if c.mode == footprint.ModeReap {
+				l = testLease(t)
+			}
+			res, err := footprint.Execute(ctx, plan, c.mode, del, l)
+			if err != nil {
+				t.Errorf("execute: %v, want no error: a refusal is not a failure", err)
+			}
+			o := outcomes(res)
+			if a := o[volARN]; a.Outcome != footprint.OutcomeRefused || a.Reason != c.want || a.Err != nil {
+				t.Errorf("refused at %s: %s (%q, %v), want refused, %q", c.at, a.Outcome, a.Reason, a.Err, c.want)
+			}
+			wantOutcome(t, "what it depends on", o[volARN2], footprint.OutcomeSkipped, volARN+" depends on it and was refused")
+		})
 	}
 }

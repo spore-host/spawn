@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -555,19 +557,35 @@ func TestFootprintStackLinksOnlyWhatItCanStillOwn(t *testing.T) {
 	for _, r := range rep.Resources {
 		by[r.ARN] = r
 	}
+	// Each leftover is released from the stack the footprint read
+	// (StackReleased), so that footprint.Deletable, which refuses what a
+	// stack's tags name (libs#100), passes it: by the plan, and at the
+	// re-check, whose live tags may carry the stack's even where the
+	// footprint's did not. What a stack still owns is released from nothing.
 	for arn, want := range map[string]struct {
 		class     footprint.Class
 		deletable bool
 		reason    string
+		released  string
 	}{
-		"arn:aws:iam::" + fpAcct + ":role/spawn-instance-idle":              {footprint.ClassLitter, true, "its stack spawn-old is DELETE_FAILED: teardown may delete it"},
-		"arn:aws:ec2:us-east-1:" + fpAcct + ":security-group/sg-idle":       {footprint.ClassLitter, true, "its stack spawn-reaper-crossaccount could not delete it (DELETE_FAILED)"},
-		"arn:aws:ec2:us-east-1:" + fpAcct + ":volume/vol-0123456789abcdef0": {footprint.ClassLitter, true, "its stack " + goneStack + " no longer exists"},
-		"arn:aws:s3:::spawn-results-" + fpAcct + "-us-east-1":               {footprint.ClassUserData, false, "user-data"},
+		"arn:aws:iam::" + fpAcct + ":role/spawn-instance-idle":              {footprint.ClassLitter, true, "its stack spawn-old is DELETE_FAILED: teardown may delete it", failedStack},
+		"arn:aws:ec2:us-east-1:" + fpAcct + ":security-group/sg-idle":       {footprint.ClassLitter, true, "its stack spawn-reaper-crossaccount could not delete it (DELETE_FAILED)", crossStack},
+		"arn:aws:ec2:us-east-1:" + fpAcct + ":volume/vol-0123456789abcdef0": {footprint.ClassLitter, true, "its stack " + goneStack + " no longer exists", goneStack},
+		"arn:aws:s3:::spawn-results-" + fpAcct + "-us-east-1":               {footprint.ClassUserData, false, "user-data", ""},
 	} {
 		r := by[arn]
 		if r.Class != want.class || r.Deletable != want.deletable || !strings.Contains(r.Reason, want.reason) {
 			t.Errorf("%s: class %s deletable %v (%s), want %s %v saying %q", arn, r.Class, r.Deletable, r.Reason, want.class, want.deletable, want.reason)
+		}
+		if r.StackReleased != want.released {
+			t.Errorf("%s: stack_released %q, want %q", arn, r.StackReleased, want.released)
+		}
+		// As the re-check sees it: its live tags name the stack.
+		live := r
+		live.Tags = maps.Clone(r.Tags)
+		live.Tags[footprint.StackIDTag] = want.released
+		if ok, why := fs.Deletable(live); want.deletable && !ok {
+			t.Errorf("%s, its stack's tags read live: refused (%s)", arn, why)
 		}
 	}
 	for _, stack := range []string{crossStack, failedStack} {
@@ -577,18 +595,19 @@ func TestFootprintStackLinksOnlyWhatItCanStillOwn(t *testing.T) {
 			}
 		}
 	}
-	// Another stack's, failed: not kept for it.
+	// Another stack's, failed: not kept for it, and released from it.
 	if k := by["arn:aws:ec2:us-east-1:"+fpAcct+":key-pair/key-0123456789abcdef1"]; k.Class == footprint.ClassPermanent ||
-		!strings.Contains(k.Reason, "its stack theirs-failed is ROLLBACK_FAILED") {
-		t.Errorf("a key pair a failed stack made: %s (%s)", k.Class, k.Reason)
+		!strings.Contains(k.Reason, "its stack theirs-failed is ROLLBACK_FAILED") || k.StackReleased != theirsFailed ||
+		strings.Contains(k.Reason, footprint.StackReason("theirs-failed")) {
+		t.Errorf("a key pair a failed stack made: %s (%s), stack_released %q", k.Class, k.Reason, k.StackReleased)
 	}
 	// #1689 review: made by a stack in a region not scanned, it cannot be
 	// judged here: out of every plan, and no gap, which would hold the
 	// scope's plan on every run for being out of scope, not for a failed
 	// listing.
 	key := by["arn:aws:ec2:us-east-1:"+fpAcct+":key-pair/key-0123456789abcdef0"]
-	if key.Deletable || !strings.Contains(key.Reason, "is in us-west-2, which this footprint does not scan") {
-		t.Errorf("a key pair made by a stack in an unscanned region: deletable %v (%s)", key.Deletable, key.Reason)
+	if key.Deletable || !strings.Contains(key.Reason, "is in us-west-2, which this footprint does not scan") || key.StackReleased != "" {
+		t.Errorf("a key pair made by a stack in an unscanned region: deletable %v (%s), stack_released %q", key.Deletable, key.Reason, key.StackReleased)
 	}
 	if len(gaps) != 0 {
 		t.Errorf("gaps %+v: being out of scope is not a failed listing", gaps)
@@ -660,9 +679,44 @@ func TestFootprintStackTagWithTheStacksUnlisted(t *testing.T) {
 		if r.ARN == "arn:aws:ec2:us-east-1:"+fpAcct+":volume/vol-0123456789abcdef0" && (r.Class == footprint.ClassPermanent || strings.Contains(r.Reason, "no longer exists")) {
 			t.Errorf("the volume, its stack unknown: %s (%s)", r.Class, r.Reason)
 		}
+		// A stack that could not be read releases nothing: the guard keeps
+		// what its tags name for it (libs#100).
+		if r.ARN == "arn:aws:ec2:us-east-1:"+fpAcct+":volume/vol-0123456789abcdef0" &&
+			(r.Deletable || r.StackReleased != "" || !strings.Contains(r.Reason, footprint.StackReason("spawn-maybe"))) {
+			t.Errorf("the volume, its stack unread: deletable %v (%s), stack_released %q", r.Deletable, r.Reason, r.StackReleased)
+		}
 	}
 	if len(gaps) == 0 || gaps[0].Region != "us-east-1" {
 		t.Errorf("gaps %+v, want the stacks listing's", gaps)
+	}
+}
+
+// A stack mid-operation still holds what it made (libs#100's StackReleased),
+// even what it has failed to delete so far: that is kept with the stack,
+// which is active, not released as a failed stack's leftover.
+func TestFootprintStackMidOperationKeepsWhatItFailedToDelete(t *testing.T) {
+	const busyStack = "arn:aws:cloudformation:us-east-1:" + fpAcct + ":stack/spore-member-events/3" // UPDATE_IN_PROGRESS
+	const sg = "arn:aws:ec2:us-east-1:" + fpAcct + ":security-group/sg-idle"
+	base := fpAccount(t)
+	c := NewClientFromConfig(sdkanswer.Config("us-east-1", func(service, op string, in any) (any, error) {
+		if service+"."+op == "CloudFormation.ListStackResources" && aws.ToString(in.(*cloudformation.ListStackResourcesInput).StackName) == busyStack {
+			return &cloudformation.ListStackResourcesOutput{StackResourceSummaries: []cfntypes.StackResourceSummary{
+				{ResourceType: aws.String(fs.TypeSecurityGroup), PhysicalResourceId: aws.String("sg-idle"), ResourceStatus: cfntypes.ResourceStatusDeleteFailed},
+			}}, nil
+		}
+		return base(service, op, in)
+	}))
+	rep, _ := c.FootprintReportWithGaps(context.Background(), fpInput())
+	by := map[string]footprint.Resource{}
+	for _, r := range rep.Resources {
+		by[r.ARN] = r
+	}
+	if r := by[sg]; r.Deletable || r.StackReleased != "" || r.Class != footprint.ClassPermanent || !strings.Contains(r.Reason, "spore-member-events") {
+		t.Errorf("what a stack mid-update failed to delete: class %s deletable %v (%s), stack_released %q; want it kept with the stack",
+			r.Class, r.Deletable, r.Reason, r.StackReleased)
+	}
+	if !slices.Contains(by[busyStack].DependsOn, sg) {
+		t.Errorf("the stack depends on %v, want %s", by[busyStack].DependsOn, sg)
 	}
 }
 

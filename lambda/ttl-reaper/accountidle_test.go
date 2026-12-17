@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"log"
 	"strings"
 	"sync"
@@ -193,7 +192,7 @@ func (d *recordingDeleter) Describe(_ context.Context, r footprint.Resource) (fo
 	d.describedARNs = append(d.describedARNs, r.ARN)
 	if why, ok := d.inUse[r.ARN]; ok {
 		// As pkg/teardown's Describe refuses one (spawn#1720).
-		return footprint.Resource{}, fmt.Errorf("kept %s: %w: %s", r.Name, teardown.ErrInUse, why)
+		return footprint.Resource{}, teardown.InUse(why)
 	}
 	return footprint.Resource{Tags: r.Tags}, nil
 }
@@ -673,9 +672,10 @@ func TestAccountIdleConstantsAgree(t *testing.T) {
 	}
 }
 
-// spawn#1720: what the plan's re-check finds in use is logged kept, with
-// why (teardown.Settle), not would-delete, nor failed with its why only in
-// an error; and what depends on it stays out of would_delete.
+// spawn#1720: what the plan's re-check finds in use is logged refused, with
+// why (teardown.InUse, a footprint.RefusalError, libs#99), not would-delete,
+// nor failed with its why only in an error; and what depends on it stays out
+// of would_delete.
 func TestAccountIdleLogsWhatTheReCheckFindsInUseAsRefused(t *testing.T) {
 	w := newIdleWorld(t)
 	sg := "arn:aws:ec2:us-east-1:" + idleAcct + ":security-group/sg-0123456789abcdef0"
@@ -688,7 +688,7 @@ func TestAccountIdleLogsWhatTheReCheckFindsInUseAsRefused(t *testing.T) {
 	}
 	logs := w.logs.String()
 	for _, want := range []string{
-		`outcome=refused type=AWS::EC2::SecurityGroup name=spawn-mpi-x arn=` + sg + ` reason="in use at the re-check: `,
+		`outcome=refused type=AWS::EC2::SecurityGroup name=spawn-mpi-x arn=` + sg + ` reason="at the re-check: in use: on 1 network interface(s)"`,
 		"account-idle REPORT account=" + idleAcct + " region=us-east-1 would_delete=0 kept=2",
 	} {
 		if !strings.Contains(logs, want) {

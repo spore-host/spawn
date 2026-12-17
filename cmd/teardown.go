@@ -230,7 +230,7 @@ type leaseFunc func(ctx context.Context) (*lifecycle.Lease, error)
 
 // executeTeardown checks rep against the account it is carried out in, and
 // runs it: footprint.NewPlan with spawn's patterns, then footprint.Execute,
-// whose steps kept because they are in use teardown.Settle labels.
+// which records what is in use refused, with why (teardown.InUse).
 func executeTeardown(ctx context.Context, rep *footprint.Report, account string, mode footprint.Mode, deleter footprint.Deleter, lease leaseFunc) (*footprint.Result, error) {
 	switch {
 	case rep.Tool != fs.Tool:
@@ -251,9 +251,7 @@ func executeTeardown(ctx context.Context, rep *footprint.Report, account string,
 			return nil, fmt.Errorf("take the teardown lease: %w", err)
 		}
 	}
-	res, err := footprint.Execute(ctx, plan, mode, deleter, l)
-	teardown.Settle(res)
-	return res, err
+	return footprint.Execute(ctx, plan, mode, deleter, l)
 }
 
 // noLeaseScope is the scope of the stand-in lease.
@@ -304,15 +302,16 @@ func renderTeardown(w io.Writer, res *footprint.Result) {
 	}
 }
 
-// teardownExitError is the command's error: Execute's, without the steps
-// kept because they are in use, which are the teardown working as meant.
+// teardownExitError is the command's error: each failed or stopped step's,
+// and a lost lease. A step refused as in use (teardown.InUse, a
+// footprint.RefusalError) has none: that is the teardown working as meant.
 func teardownExitError(res *footprint.Result, err error) error {
 	if err == nil {
 		return nil
 	}
 	var real []error
 	for _, a := range res.Actions {
-		if a.Err != nil && !errors.Is(a.Err, teardown.ErrInUse) {
+		if a.Err != nil {
 			real = append(real, a.Err)
 		}
 	}

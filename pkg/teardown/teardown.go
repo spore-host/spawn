@@ -28,21 +28,22 @@
 //
 // # Nothing in use is deleted
 //
-// footprint.Deletable lets an active resource through: the idle backstop
-// (spawn#1654) only plans a teardown once nothing is active. This is also
-// the human path, run on demand, so spawn keeps what is in use itself
-// (spawn#1720), at the re-check, in report mode as in reap mode:
+// Nothing in use is deleted, in report mode as in reap mode (spawn#1720):
 //
-//   - Describe refuses a resource the plan classes active, without reading
-//     it: a plan that kept it keeps it (footprintspawn.Deletable);
+//   - footprint.Execute refuses a resource the plan classes active without
+//     calling Describe at all: footprint.Deletable refuses class active
+//     (libs#99, libs v0.59.0), so a plan that kept it keeps it, with the
+//     footprint's own reason ("in use (active: instance is running)");
 //   - Describe re-derives "in use" from the live account for every other
 //     resource, with the same checks the footprint uses, and refuses one in
 //     use now: what became active since the plan was made is kept too.
 //
-// Each refusal is an error wrapping ErrInUse, so footprint.Execute records
-// the step failed, never deletes it, and skips everything it depends on;
-// Settle then labels it kept or refused, with why. Delete still refuses one
-// Describe found in use, as a backstop.
+// Each refusal is InUse's: a *footprint.RefusalError wrapping ErrInUse, so
+// footprint.Execute records the step refused, with why, not failed; never
+// deletes it; and skips everything it depends on. Delete still refuses one
+// Describe found in use, as a backstop, and refuses at the delete what only
+// the delete can find in use (an egress proxy's groups, a policy IAM still
+// reports attached, a bucket bucketsweep finds in use).
 //
 // A read the re-check needs and cannot make is not a refusal (spawn#1735):
 // Describe returns its error, so the step is failed, the teardown fails with
@@ -101,81 +102,18 @@ import (
 	"github.com/spore-host/spawn/pkg/taskproto"
 )
 
-// ErrInUse is wrapped by Describe's refusal of a resource that is in use, or
-// that the plan classes active, and by Delete's of one found in use.
+// ErrInUse is wrapped by every refusal InUse makes: Describe's of a resource
+// it finds in use, and Delete's.
 var ErrInUse = errors.New("in use")
 
-// inUseError is Describe's refusal: planned when the plan classes the
-// resource active, else found in use at the re-check. It wraps ErrInUse.
-type inUseError struct {
-	name, why string
-	planned   bool
-}
-
-func (e *inUseError) Error() string {
-	if e.planned {
-		return fmt.Sprintf("kept %s: %v: the plan classes it active (%s)", e.name, ErrInUse, e.why)
-	}
-	return fmt.Sprintf("kept %s: %v: %s", e.name, ErrInUse, e.why)
-}
-
-func (e *inUseError) Unwrap() error { return ErrInUse }
-
-// Settle relabels the steps of res that were kept because they are in use.
-// footprint.Execute records a refusal wrapping ErrInUse as failed, with the
-// reason "re-check failed" and the why only in Err, which the JSON result
-// leaves out. Settle makes one the plan classed active kept, with the plan's
-// reason, as footprint.Execute labels whatever else the plan keeps; one found
-// in use refused, with why; and clears its Err. A step skipped because it
-// waited on one says it waited on a kept or refused step. Nothing else
-// changes: what Execute deleted, kept or skipped stays as it was.
-func Settle(res *footprint.Result) {
-	// footprint.Execute's reason for a step whose Describe failed.
-	const reCheckFailed = "re-check failed"
-	if res == nil {
-		return
-	}
-	relabeled := map[string]footprint.Outcome{}
-	for i := range res.Actions {
-		a := &res.Actions[i]
-		if a.Outcome != footprint.OutcomeFailed || !errors.Is(a.Err, ErrInUse) {
-			continue
-		}
-		var iu *inUseError
-		switch {
-		case errors.As(a.Err, &iu) && iu.planned:
-			a.Outcome, a.Reason = footprint.OutcomeKept, iu.why
-		case errors.As(a.Err, &iu):
-			a.Outcome, a.Reason = footprint.OutcomeRefused, "in use at the re-check: "+iu.why
-		default:
-			// Another Deleter's refusal (pkg/lastmilespawn's), or Delete's:
-			// the error Execute wrapped it in names the step.
-			at, why := "the delete", a.Err
-			if a.Reason == reCheckFailed {
-				at = "the re-check"
-			}
-			if u := errors.Unwrap(a.Err); u != nil {
-				why = u
-			}
-			a.Outcome, a.Reason = footprint.OutcomeRefused, "in use at "+at+": "+why.Error()
-		}
-		a.Err = nil
-		relabeled[a.ARN] = a.Outcome
-	}
-	// footprint.Execute's reason for a skipped step: "<ARN> depends on it
-	// and was <outcome>", naming the first step it waited on.
-	const waited = " depends on it and was "
-	for i := range res.Actions {
-		a := &res.Actions[i]
-		if a.Outcome != footprint.OutcomeSkipped {
-			continue
-		}
-		if arn, ok := strings.CutSuffix(a.Reason, waited+string(footprint.OutcomeFailed)); ok {
-			if o, ok := relabeled[arn]; ok {
-				a.Reason = arn + waited + string(o)
-			}
-		}
-	}
+// InUse is the refusal of a resource that is in use, and why: a
+// *footprint.RefusalError, so footprint.Execute records the step refused,
+// with the reason "in use: <why>" (after "at the re-check: " or "at the
+// delete: "), and not failed; and skips everything it depends on. It wraps
+// ErrInUse. pkg/lastmilespawn's re-check of the reaper's residue refuses
+// with it too.
+func InUse(why string) error {
+	return &footprint.RefusalError{Reason: footprint.ReasonInUse + ": " + why, Err: ErrInUse}
 }
 
 // Options configures New.
@@ -334,8 +272,8 @@ type deleter struct {
 
 // typed adapts one type's describe and delete to footprint.Deleter. describe
 // returns the live resource and what Delete needs; typed records it, sets the
-// live class to active when it is in use, and refuses it then (the package
-// documentation's "Nothing in use is deleted").
+// live class to active when it is in use, and refuses it then (InUse; the
+// package documentation's "Nothing in use is deleted").
 type typed struct {
 	d        *deleter
 	describe func(ctx context.Context, r footprint.Resource) (footprint.Resource, seen, error)
@@ -345,15 +283,6 @@ type typed struct {
 func (t typed) Describe(ctx context.Context, r footprint.Resource) (footprint.Resource, error) {
 	if err := t.d.checkAccount(r); err != nil {
 		return footprint.Resource{}, err
-	}
-	if r.Class == footprint.ClassActive {
-		// Kept as planned, unread: footprint.Deletable passed it, which
-		// footprintspawn.Deletable does not.
-		why := r.Reason
-		if why == "" {
-			why = fs.ActiveKept
-		}
-		return footprint.Resource{}, &inUseError{name: r.Name, why: why, planned: true}
 	}
 	live, s, err := t.describe(ctx, r)
 	if err != nil {
@@ -372,7 +301,7 @@ func (t typed) Describe(ctx context.Context, r footprint.Resource) (footprint.Re
 		if live.Class == "" {
 			live.Class = footprint.ClassActive
 		}
-		return live, &inUseError{name: r.Name, why: s.inUse}
+		return live, InUse(s.inUse)
 	}
 	// Ownership from what the account says now, by the footprint's own
 	// rule: a resource that has since gained another tool's tag, or that
@@ -401,7 +330,7 @@ func (t typed) Delete(ctx context.Context, r footprint.Resource) error {
 	case !ok:
 		return fmt.Errorf("refusing to delete %s: it was not re-read first", r.ARN)
 	case s.inUse != "":
-		return fmt.Errorf("kept %s: %w: %s", r.Name, ErrInUse, s.inUse)
+		return InUse(s.inUse)
 	}
 	err := t.del(ctx, r, s)
 	if releasing && (err == nil || errors.Is(err, footprint.ErrNotFound)) {
@@ -661,7 +590,7 @@ func (d *deleter) deleteSecurityGroup(ctx context.Context, r footprint.Resource,
 		}
 		plan := deploy.PlanDelete(v)
 		if len(plan.Terminate)+len(plan.Await)+len(plan.Refused) > 0 {
-			return fmt.Errorf("kept %s: %w: the VPC's egress proxy is still there", r.Name, ErrInUse)
+			return InUse("the VPC's egress proxy is still there")
 		}
 		_, err := deploy.Delete(ctx, deploy.Deps{EC2: ec}, plan, d.opts.Egress)
 		return err
@@ -1014,7 +943,7 @@ func (d *deleter) deletePolicy(ctx context.Context, r footprint.Resource, _ seen
 	case errCode(err, "NoSuchEntity"):
 		return notFound("policy " + r.ARN)
 	case errCode(err, "DeleteConflict"):
-		return fmt.Errorf("kept %s: %w: IAM reports it attached", r.Name, ErrInUse)
+		return InUse("IAM reports it attached")
 	}
 	return err
 }
@@ -1066,7 +995,7 @@ func (d *deleter) deleteBucket(ctx context.Context, r footprint.Resource, _ seen
 	case bucketsweep.Absent:
 		return notFound("bucket " + r.Name)
 	case bucketsweep.InUse:
-		return fmt.Errorf("kept %s: %w: %s", r.Name, ErrInUse, res.Reason)
+		return InUse(res.Reason)
 	case bucketsweep.Stamped, bucketsweep.Waiting:
 		return fmt.Errorf("kept %s: empty, but not yet for the %s grace (%s since %s); a later teardown deletes it",
 			r.Name, bucketsweep.Grace, bucketsweep.EmptySinceTagKey, res.EmptySince.Format(time.RFC3339))
