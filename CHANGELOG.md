@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.174.0] - 2026-12-16
+
 ### Changed
 
 - **spawn is on libs v0.58.0** (libs#96). The lease rule spawn added in
@@ -15089,7 +15091,8 @@ Initial tagged release from the standalone `spore-host/spawn` repository.
 Older releases are summarized in the
 [GitHub Releases](https://github.com/spore-host/spawn/releases) for this repo.
 
-[Unreleased]: https://github.com/spore-host/spawn/compare/v0.173.0...HEAD
+[Unreleased]: https://github.com/spore-host/spawn/compare/v0.174.0...HEAD
+[0.174.0]: https://github.com/spore-host/spawn/compare/v0.173.0...v0.174.0
 [0.173.0]: https://github.com/spore-host/spawn/compare/v0.172.0...v0.173.0
 [0.172.0]: https://github.com/spore-host/spawn/compare/v0.171.0...v0.172.0
 [0.171.0]: https://github.com/spore-host/spawn/compare/v0.170.0...v0.171.0
