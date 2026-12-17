@@ -502,7 +502,9 @@ func (c *Client) CreateOrGetInstanceProfile(ctx context.Context, config IAMRoleC
 // name is per account.
 func (c *Client) createOrGetInstanceProfile(ctx context.Context, config IAMRoleConfig, baselineDoc, managedBase string) (string, error) {
 	// IAM is account-wide: the global scope of the lifecycle lease (spawn#1654).
-	lifecyclemark.Mark(ctx, c.cfg, lifecyclemark.ScopeGlobal)
+	if err := lifecyclemark.Mark(ctx, c.cfg, lifecyclemark.ScopeGlobal); err != nil {
+		return "", err
+	}
 	iamClient := iam.NewFromConfig(c.cfg)
 
 	// Generate role name if not provided
@@ -1702,7 +1704,9 @@ func (c *Client) putSporedGrants(ctx context.Context, api sporedPolicyAPI, role,
 // invocations landing on different SIDES of that split is exactly #550's
 // symptom.
 func (c *Client) SetupSporedIAMRole(ctx context.Context) (string, error) {
-	lifecyclemark.Mark(ctx, c.cfg, lifecyclemark.ScopeGlobal) // before the shared spored role (spawn#1654)
+	if err := lifecyclemark.Mark(ctx, c.cfg, lifecyclemark.ScopeGlobal); err != nil { // before the shared spored role (spawn#1654)
+		return "", err
+	}
 	iamClient := iam.NewFromConfig(c.cfg)
 
 	roleName := SporedRoleName

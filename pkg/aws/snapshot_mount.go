@@ -99,7 +99,9 @@ func (c *Client) AttachSnapshotToSelfWithOptions(ctx context.Context, snapshotID
 	}
 
 	ec2Client := c.regionalEC2(idDoc.Region)
-	lifecyclemark.Mark(ctx, c.cfg, idDoc.Region) // before the volume (spawn#1654)
+	if err := lifecyclemark.Mark(ctx, c.cfg, idDoc.Region); err != nil { // before the volume (spawn#1654)
+		return nil, err
+	}
 
 	tags := []ec2types.Tag{
 		{Key: aws.String("spawn:managed"), Value: aws.String("true")},

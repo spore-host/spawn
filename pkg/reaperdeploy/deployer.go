@@ -402,7 +402,9 @@ func (d *Deployer) Deploy(ctx context.Context, opts Options) (*Result, error) {
 
 	// The reaper's bucket, function and rules are regional; its role is IAM.
 	// Mark both scopes of the lifecycle lease before creating any (spawn#1654).
-	lifecyclemark.Mark(ctx, d.Config, opts.Region, lifecyclemark.ScopeGlobal)
+	if err := lifecyclemark.Mark(ctx, d.Config, opts.Region, lifecyclemark.ScopeGlobal); err != nil {
+		return nil, err
+	}
 
 	roleARN, created, err := d.ensureRole(ctx, opts)
 	if err != nil {

@@ -1409,7 +1409,9 @@ func launchSweepDetached(ctx context.Context, paramFormat *ParamFileFormat, base
 	// in every region a member launches in and globally, before anything is
 	// created for the sweep. The orchestrator Lambda launches the members
 	// later; the reaper counts the running sweep record as activity.
-	lifecyclemark.Mark(ctx, devCfg, append(sweepRegions(paramFormat, sweepRegion), lifecyclemark.ScopeGlobal)...)
+	if err := lifecyclemark.Mark(ctx, devCfg, append(sweepRegions(paramFormat, sweepRegion), lifecyclemark.ScopeGlobal)...); err != nil {
+		return err
+	}
 
 	// Use spore-host-infra config for Lambda/S3/DynamoDB operations
 	infraCfg, err := spawnconfig.LoadInfraAWSConfig(ctx, "us-east-1")

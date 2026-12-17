@@ -761,7 +761,9 @@ func runEgressProxyUpgrade(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
-	lifecyclemark.Mark(ctx, env.awsCfg, region) // before the new proxy (spawn#1654)
+	if err := lifecyclemark.Mark(ctx, env.awsCfg, region); err != nil { // before the new proxy (spawn#1654)
+		return err
+	}
 	res, err := egressProxyUpgrade(ctx, client.Deps, deploy.Request{
 		Region: region, VPCID: vpc, AvailabilityZone: plan.Replace[0].Proxy.AvailabilityZone,
 		PublicSubnets: network.PublicSubnets, Version: version(), Idle: idle, InstanceProfile: profile,

@@ -629,7 +629,9 @@ func resumeSweepDetached(ctx context.Context, sweepID string) error {
 	// finished, so without the mark nothing would make the relaunches wait
 	// for a teardown of those regions, or a teardown wait for them.
 	if markCfg, scopes := detachedResumeLeaseScopes(ctx, state, params, computeClient); len(scopes) > 0 {
-		lifecyclemark.Mark(ctx, markCfg, scopes...)
+		if err := lifecyclemark.Mark(ctx, markCfg, scopes...); err != nil {
+			return err
+		}
 	}
 
 	// After the mark, not before: a mark waits (up to lifecycle's 10 minutes)

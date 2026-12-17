@@ -296,7 +296,9 @@ type zoneLaunchAPI interface {
 // that failed before the one that launched.
 func (c *Client) LaunchWithZoneFallback(ctx context.Context, launchConfig LaunchConfig, out io.Writer) (*LaunchResult, error) {
 	// As Launch: mark the lifecycle lease before anything is created (spawn#1654).
-	lifecyclemark.Mark(ctx, c.cfg, c.regionalConfig(launchConfig.Region).Region)
+	if err := lifecyclemark.Mark(ctx, c.cfg, c.regionalConfig(launchConfig.Region).Region); err != nil {
+		return nil, err
+	}
 	p, err := c.prepareLaunch(ctx, launchConfig)
 	if err != nil {
 		return nil, err

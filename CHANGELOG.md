@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **spawn no longer creates anything where a teardown is still running**
+  (#1726). Before spawn creates something, it marks the region (or, for
+  IAM, the account) in spawn's lifecycle lease. If an idle teardown holds
+  that lease, spawn waits for it, up to 10 minutes. Before, if the wait ran
+  out, spawn created anyway, into a teardown that could delete what it
+  made. Now the command stops with an error that names the region, says a
+  teardown is running there, and asks you to try again once it has
+  finished. Nothing is created.
+  - **One wait per region, not one per step.** One command marks the same
+    region several times (a detached sweep marks the account four times,
+    for its role, its instance profiles and its members). Once a wait has
+    run out, a later mark in the same command doesn't wait for the teardown
+    again: it stops at once while the teardown is still running. Before,
+    each mark could wait another 10 minutes. Once the teardown has
+    finished, marks work as usual, even if the teardown deleted spawn's
+    lifecycle table on its way out: the table is created again and waited
+    for.
+  - **No false teardown notice.** A first launch in a new account, with
+    stages or members in several regions, creates spawn's lifecycle table
+    in each region, which takes a few seconds per region. Those waits
+    used to add up, and after 30 seconds spawn said on stderr that a
+    teardown held the lease when none did. Now only a wait for a real
+    teardown counts, region by region.
+  - **What hasn't changed:** a lease spawn can't use (your IAM lacks the
+    lease actions, or DynamoDB is throttling) still never stops a command.
+    It is logged to `~/.spawn/spawn.log` and the command goes on.
+  - No IAM changes: the lease calls are the ones spawn already made.
+
 ### Fixed
 
 - **`spawn teardown` now keeps anything in use, and everything it depends

@@ -52,11 +52,11 @@ var creatingExempt = map[string]string{
 // program with a static call to Mark. Each command's reachable code is then
 // walked with the markers as cuts (Program.Calls), and any creating action
 // still reachable is a path that creates without marking. A marker is trusted
-// to mark before it creates; that order, that a mark never fails the create,
-// and that a denied mark shows the user nothing (only a diagnostic log line)
-// are pkg/lifecyclemark's tests and pkg/aws's
-// TestADeniedLeaseMarkIsSilentAndTheCreateProceeds, which runs a real
-// creator with a denied lease.
+// to mark before it creates; that order, that a mark fails the create only
+// while a teardown runs (TestEveryMarkFailsItsCreate), and that a denied mark
+// shows the user nothing (only a diagnostic log line) are pkg/lifecyclemark's
+// tests and pkg/aws's TestADeniedLeaseMarkIsSilentAndTheCreateProceeds,
+// which runs a real creator with a denied lease.
 func TestEveryCreatorMarksTheLease(t *testing.T) {
 	creating := map[string]bool{}
 	for _, typ := range fs.DeletableTypes() {
@@ -127,6 +127,64 @@ func TestEveryCreatorMarksTheLease(t *testing.T) {
 	t.Logf("%d marker functions; %d commands create something", len(markers)-len(creatingExempt), creators)
 }
 
+// TestEveryMarkFailsItsCreate: every call of lifecyclemark.Mark uses the
+// error it returns (spawn#1726). Mark fails only while a teardown runs in a
+// scope it marks, and the caller must then not create: a call that drops the
+// error (a bare call, `_ =`, a go or defer) creates into a teardown that may
+// delete what it makes. That a caller returns the error, rather than only
+// reading it, is the caller's own test (the detached sweep path's, in cmd
+// and pkg/aws); this holds every call, now and to come, to deciding.
+func TestEveryMarkFailsItsCreate(t *testing.T) {
+	prog, err := Load(LoadConfig{Dir: repoRoot, GOOS: "linux", GOARCH: "amd64", Patterns: []string{"."}, Root: repoRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	var bad []string
+	for _, f := range prog.byStr {
+		for _, b := range f.Blocks {
+			for _, ins := range b.Instrs {
+				c, ok := ins.(ssa.CallInstruction)
+				if !ok {
+					continue
+				}
+				if callee := c.Common().StaticCallee(); callee == nil || callee.String() != markFunc {
+					continue
+				}
+				calls++
+				if call, ok := c.(*ssa.Call); ok && resultUsed(call) {
+					continue
+				}
+				bad = append(bad, f.String()+" at "+prog.pos(c.Pos(), f))
+			}
+		}
+	}
+	if calls == 0 {
+		t.Fatalf("found no call of %s: the discovery has broken, or nothing marks", markFunc)
+	}
+	sort.Strings(bad)
+	for _, b := range bad {
+		t.Errorf("%s drops the error lifecyclemark.Mark returns: a teardown is running when it fails, and the create must "+
+			"not go on (return the error before creating)", b)
+	}
+	t.Logf("%d calls of %s, each using its error", calls, markFunc)
+}
+
+// resultUsed reports whether call's value is used by an instruction (a
+// DebugRef is not a use).
+func resultUsed(call *ssa.Call) bool {
+	refs := call.Referrers()
+	if refs == nil {
+		return false
+	}
+	for _, r := range *refs {
+		if _, debug := r.(*ssa.DebugRef); !debug {
+			return true
+		}
+	}
+	return false
+}
+
 func anyCreating(inv Inventory, creating map[string]bool) bool {
 	for a := range inv.Actions {
 		if creating[a] {
@@ -179,7 +237,8 @@ const markFail = "(*github.com/spore-host/spawn/pkg/lifecyclemark.marker).fail"
 // checkFailIsSilent: a failed mark prints nothing the user sees. Most users'
 // IAM lacks the lease actions (spawn#1666) and each CLI invocation is a new
 // process, so a print here, even once per process, is a line on every
-// launch. fail may only log, through the marker's diagnostic logger (a call
+// launch. (A teardown that made the mark give up is the error fail returns:
+// the caller refuses its create with it, and that is what the user sees.) fail may only log, through the marker's diagnostic logger (a call
 // through a func value, which cmd routes to ~/.spawn/spawn.log); it must make
 // no fmt or log call of its own and must not name os.Stdout or os.Stderr.
 // The behaviour, through a real creator, is pkg/aws's
