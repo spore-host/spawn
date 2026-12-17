@@ -30,11 +30,6 @@ var scheduleWrites = map[string]bool{"scheduler:CreateSchedule": true, "schedule
 // Do not add an entry to make the gate pass: mark first, in the account and
 // regions the orchestrator will launch in.
 var unmarkedHandoffs = map[string]string{
-	// The pipeline orchestrator launches each stage in its own account. That
-	// is spore.host's infra account, where nothing is marked or torn down,
-	// unless the infra profile is the caller's own (a self-hosted or
-	// single-account deployment), where it races an idle teardown.
-	"spawn pipeline launch | lambda:InvokeFunction | github.com/spore-host/spawn/cmd.runLaunchPipeline": "#1721",
 	// A paused schedule is not pending to the reaper, so its regions can go
 	// idle; resuming it makes it fire again.
 	"spawn schedule resume | scheduler:UpdateSchedule | (*github.com/spore-host/spawn/pkg/scheduler.Client).ResumeSchedule": "#1722",

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/spf13/cobra"
 	spawnaws "github.com/spore-host/spawn/pkg/aws"
 	spawnconfig "github.com/spore-host/spawn/pkg/config"
+	"github.com/spore-host/spawn/pkg/lifecyclemark"
 	"github.com/spore-host/spawn/pkg/pipeline"
 )
 
@@ -402,6 +404,27 @@ func runLaunchPipeline(cmd *cobra.Command, args []string) error {
 		return pipelineBPACheck(ctx, awsClient, cfg)
 	}, os.Stderr)
 
+	// Leave no trace (spawn#1721): mark spawn active in the lifecycle lease
+	// before anything is created for the run or it is handed to the
+	// orchestrator, so a teardown holding a stage region's lease is waited
+	// for, and one that has not begun sees spawn in use. The reaper counts
+	// the run as activity only once its record is written, below.
+	//
+	// The mark is made with cfg, in cfg's account: the orchestrator is
+	// invoked there and launches the stages there, with its own role. In
+	// spore.host's infra account Mark marks nothing, as no idle teardown
+	// runs there; where the infra credentials are the caller's own (a
+	// self-hosted or single-account deployment) a teardown can claim the
+	// account, and the mark fences it. After the read-only refusals above
+	// (an active run, a stage type without EFA), so a launch they refuse
+	// writes nothing. A teardown still running in one of the scopes after
+	// the mark's wait (up to 10 minutes for each scope a teardown holds)
+	// refuses the launch (spawn#1726): it creates no instance, profile or
+	// record; scopes already marked stay marked for up to an hour.
+	if err := lifecyclemark.Mark(ctx, cfg, pipelineLeaseScopes(p, region)...); err != nil {
+		return err
+	}
+
 	// The stages' instance profile, scoped to the pipeline's bucket and prefix.
 	// The shared default spored profile has no access to pipeline data, so the
 	// stages could neither read their inputs nor write outputs or markers
@@ -519,6 +542,28 @@ func runLaunchPipeline(cmd *cobra.Command, args []string) error {
 		return waitForPipeline(ctx, store, p.PipelineID, flagWaitTimeout)
 	}
 	return nil
+}
+
+// pipelineLeaseScopes is what `spawn pipeline launch` marks in the lifecycle
+// lease (spawn#1721): each stage's region (EffectiveRegion, where the
+// orchestrator launches it) and the orchestrator's own region (where it
+// runs, and creates the run's notification topic), once each, sorted, then
+// the global scope, for the stage instance profile and its role.
+func pipelineLeaseScopes(p *pipeline.Pipeline, orchestratorRegion string) []string {
+	seen := map[string]bool{}
+	var regions []string
+	add := func(r string) {
+		if r != "" && !seen[r] {
+			seen[r] = true
+			regions = append(regions, r)
+		}
+	}
+	add(orchestratorRegion)
+	for i := range p.Stages {
+		add(p.Stages[i].EffectiveRegion())
+	}
+	sort.Strings(regions)
+	return append(regions, lifecyclemark.ScopeGlobal)
 }
 
 // pipelineBPACheck is aws.Client.CheckLaunchBlockPublicAccess. A seam so
