@@ -290,9 +290,10 @@ func TestPipelineLaunchSaysNothingOfATeardownWhileTablesAreMade(t *testing.T) {
 }
 
 // A teardown still holding a stage region's lease after the mark's wait
-// stops the launch before anything is created (spawn#1726): no IAM, S3,
-// record or orchestrator call, and the error says a teardown is running
-// there. The user was told about the wait.
+// stops the launch before it creates an instance, profile or record
+// (spawn#1726): no IAM, S3, record or orchestrator call, and the error says
+// a teardown is running there. (Scopes already marked stay marked for up
+// to an hour.) The user was told about the wait.
 func TestPipelineLaunchStopsWhileATeardownRuns(t *testing.T) {
 	run := launchPipeline(t, leasePipeline(), pipelineLease{held: []string{"eu-west-1"}})
 	if !errors.Is(run.err, lifecyclemark.ErrTeardownRunning) || !strings.Contains(run.err.Error(), "eu-west-1") {

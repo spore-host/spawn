@@ -418,7 +418,9 @@ func runLaunchPipeline(cmd *cobra.Command, args []string) error {
 	// account, and the mark fences it. After the read-only refusals above
 	// (an active run, a stage type without EFA), so a launch they refuse
 	// writes nothing. A teardown still running in one of the scopes after
-	// the mark's wait refuses the launch (spawn#1726): nothing is created.
+	// the mark's wait (up to 10 minutes for each scope a teardown holds)
+	// refuses the launch (spawn#1726): it creates no instance, profile or
+	// record; scopes already marked stay marked for up to an hour.
 	if err := lifecyclemark.Mark(ctx, cfg, pipelineLeaseScopes(p, region)...); err != nil {
 		return err
 	}
