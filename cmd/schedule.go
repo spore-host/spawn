@@ -240,22 +240,11 @@ func runScheduleCreate(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to get compute account ID: %w", err)
 	}
-	// The schedule will launch into the compute account: mark spawn active
-	// there (every region its sweeps launch in, and global for the roles it
-	// may make) before anything is created for it, so an idle teardown cannot
-	// claim the account between now and the first firing (spawn#1654). The
-	// reaper also counts a pending schedule as activity. The regions are the
-	// params' (sweepRegions, spawn#1722 review): the sweep orchestrator
-	// launches each row in its own region, not only in --region. The record
-	// stores them (LeaseRegions), so a resume marks them again from it.
-	leaseRegions := sweepRegions(&ParamFileFormat{Defaults: params.defaults, Params: params.params}, scheduleRegion)
-	if err := lifecyclemark.Mark(ctx, computeCfg, scheduleLeaseScopes(leaseRegions)...); err != nil {
-		return err
-	}
-
 	// Seed the launch keys the orchestrator cannot derive — above all a per-row
 	// AMI (#749) — exactly as the detached launch path does before its upload.
-	// What is uploaded is the seeded file, as JSON (which is also YAML).
+	// What is uploaded is the seeded file, as JSON (which is also YAML). First
+	// the part that only reads, with every refusal of its own, so a create it
+	// refuses writes nothing, not even the lease (spawn#1722 review).
 	plat, err := platform.Detect()
 	if err != nil {
 		return fmt.Errorf("failed to detect platform: %w", err)
@@ -265,7 +254,25 @@ func runScheduleCreate(cmd *cobra.Command, args []string) error {
 	// lands, now, since the orchestrator launches without the check. A
 	// schedule's runs come later, so the check can go stale; said once.
 	boot.publicAccessOf = scheduleBlockPublicAccessCheck(ctx, computeClient, os.Stderr)
-	seeded, err := seedScheduleParams(ctx, computeClient, params, scheduleRegion, computeClient, boot)
+	seed, err := prepareScheduleParams(ctx, computeClient, params, scheduleRegion, boot)
+	if err != nil {
+		return fmt.Errorf("scheduled sweep: %w", err)
+	}
+
+	// The schedule will launch into the compute account: mark spawn active
+	// there (every region its sweeps launch in, and global for the roles it
+	// may make) before anything is created for it, so an idle teardown cannot
+	// claim the account between now and the first firing (spawn#1654). The
+	// reaper also counts a pending schedule as activity. The regions are
+	// where the orchestrator places the seeded params' rows (sweepRegions,
+	// spawn#1722 review, spawn#1736): each in its own region, not only in
+	// --region. The record stores them (LeaseRegions), so a resume marks them
+	// again from it.
+	leaseRegions := sweepRegions(seed.pf, scheduleRegion)
+	if err := lifecyclemark.Mark(ctx, computeCfg, scheduleLeaseScopes(leaseRegions)...); err != nil {
+		return err
+	}
+	seeded, err := finishScheduleParams(ctx, computeClient, seed)
 	if err != nil {
 		return fmt.Errorf("scheduled sweep: %w", err)
 	}
@@ -749,7 +756,9 @@ type parsedParams struct {
 	unknownTopLevelKeys []string
 }
 
-// seedScheduleParams returns the schedule's params with the launch keys the
+// scheduleSeed is a schedule's params seeded as far as reading takes them
+// (prepareScheduleParams); finishScheduleParams seeds the rest and encodes
+// them. Together they return the schedule's params with the launch keys the
 // orchestrator needs seeded, encoded as the orchestrator reads them. The
 // scheduler-handler stages these bytes, converted only from YAML to JSON, so
 // whatever is not seeded here is not seeded at all.
@@ -757,7 +766,19 @@ type parsedParams struct {
 // That includes each member's spored bootstrap and instance profile (#1323): a
 // schedule's members launch through the same orchestrator as any detached
 // sweep, which refuses a member with no bootstrap.
-func seedScheduleParams(ctx context.Context, client *aws.Client, p *parsedParams, region string, profiles sporedProfileEnsurer, boot detachedBootstrap) ([]byte, error) {
+type scheduleSeed struct {
+	pf   *ParamFileFormat // what is uploaded
+	view *ParamFileFormat // the members' view, without the schedule-only keys
+}
+
+// prepareScheduleParams is the part of seeding a schedule's params that
+// creates nothing, and so every refusal of its own: a profile the
+// orchestrator cannot pass, each member's AMI (looked up, not created), and
+// each member's bootstrap, with its guards and the VPC Block Public Access
+// check. `spawn schedule create` runs it before it marks the lifecycle lease,
+// so a create it refuses writes nothing, not even the lease (spawn#1722
+// review); as `spawn schedule resume` refuses before it marks.
+func prepareScheduleParams(ctx context.Context, client *aws.Client, p *parsedParams, region string, boot detachedBootstrap) (*scheduleSeed, error) {
 	pf := &ParamFileFormat{Defaults: p.defaults, Params: p.params}
 	if err := refuseUnpassableDetachedProfiles(pf); err != nil {
 		return nil, err
@@ -765,12 +786,13 @@ func seedScheduleParams(ctx context.Context, client *aws.Client, p *parsedParams
 	if err := seedDetachedLaunchKeys(ctx, client, pf, &aws.LaunchConfig{}, region); err != nil {
 		return nil, err
 	}
-	if err := ensureDetachedInstanceProfile(ctx, profiles, pf); err != nil {
-		return nil, err
-	}
 	// The schedule's own settings sit in defaults: beside the launch keys
 	// (getSweepName, getMaxConcurrent, getLaunchDelay); they are not member
-	// settings, so the member configs are built without them.
+	// settings, so the member configs are built without them. The bootstrap
+	// does not read a member's instance profile beyond refusing one the
+	// orchestrator cannot pass, so it renders the same before
+	// finishScheduleParams settles the default one (as a detached launch's
+	// does, before its prompt).
 	view := &ParamFileFormat{Defaults: map[string]interface{}{}, Params: pf.Params}
 	for k, v := range pf.Defaults {
 		if !scheduleOnlyKeys[k] {
@@ -780,11 +802,21 @@ func seedScheduleParams(ctx context.Context, client *aws.Client, p *parsedParams
 	if err := seedDetachedBootstrap(view, aws.LaunchConfig{}, scheduledSweepIDPlaceholder, scheduleSweepName(p), boot); err != nil {
 		return nil, err
 	}
-	delete(pf.Defaults, detachedUserDataKey)
-	if ud, ok := view.Defaults[detachedUserDataKey]; ok {
-		pf.Defaults[detachedUserDataKey] = ud
+	return &scheduleSeed{pf: pf, view: view}, nil
+}
+
+// finishScheduleParams seeds what prepareScheduleParams left, which creates:
+// spored's instance profile, for members with no iam_role (created if
+// missing). Then it encodes the params. After the lease mark.
+func finishScheduleParams(ctx context.Context, profiles sporedProfileEnsurer, s *scheduleSeed) ([]byte, error) {
+	if err := ensureDetachedInstanceProfile(ctx, profiles, s.pf); err != nil {
+		return nil, err
 	}
-	return json.Marshal(pf)
+	delete(s.pf.Defaults, detachedUserDataKey)
+	if ud, ok := s.view.Defaults[detachedUserDataKey]; ok {
+		s.pf.Defaults[detachedUserDataKey] = ud
+	}
+	return json.Marshal(s.pf)
 }
 
 // scheduleSweepName is the sweep name a schedule's runs carry: --name, else the

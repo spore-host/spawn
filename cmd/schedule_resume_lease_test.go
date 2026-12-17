@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -280,8 +281,9 @@ func TestScheduleResumeMarksTheRegionsItsRecordStores(t *testing.T) {
 // A record written before create stored its regions has none, so a resume
 // reads them from the schedule's uploaded params (with the infra
 // credentials, as scheduler-handler reads them) and marks every one:
-// eu-west-1 (the record's), ca-central-1 (the defaults'), us-west-2 and
-// ap-south-1 (two rows'), and global.
+// ca-central-1 (the defaults', for the row with none), us-west-2 and
+// ap-south-1 (two rows'), and global. Not eu-west-1, the record's region: no
+// row launches there (spawn#1736).
 func TestScheduleResumeOfAnOlderRecordMarksEveryRegionItsParamsName(t *testing.T) {
 	run := resumeScheduleWithLease(t, pausedSchedule())
 	if run.err != nil {
@@ -291,7 +293,7 @@ func TestScheduleResumeOfAnOlderRecordMarksEveryRegionItsParamsName(t *testing.T
 	if read < 0 {
 		t.Fatalf("a resume of a record without its regions did not read its params: %v", run.seq)
 	}
-	want := []string{"ap-south-1", "ca-central-1", "eu-west-1", "us-west-2", lifecyclemark.ScopeGlobal}
+	want := []string{"ap-south-1", "ca-central-1", "us-west-2", lifecyclemark.ScopeGlobal}
 	for _, scope := range want {
 		if !run.marked(scope) {
 			t.Errorf("%s is not marked ACTIVE in the lease; the schedule's sweeps launch there (calls: %v)", scope, run.seq)
@@ -303,6 +305,9 @@ func TestScheduleResumeOfAnOlderRecordMarksEveryRegionItsParamsName(t *testing.T
 		}
 	}
 	assertMarkedBeforeTheResumeWrites(t, run)
+	if _, ok := run.tables["eu-west-1"]; ok {
+		t.Errorf("eu-west-1 (the record's region) was marked, and no row launches there: %v", run.leaseCalls())
+	}
 	if len(run.tables) != len(want) {
 		t.Errorf("lease tables touched in %d regions (%v), want the %d the sweeps launch in and the control region's",
 			len(run.tables), run.leaseCalls(), len(want)-1)
@@ -362,55 +367,77 @@ func TestScheduleResumeOfAnOlderRecordRefusesWhenItsParamsCannotBeRead(t *testin
 	}
 }
 
-// `spawn schedule create` marks the same regions, every one its params
-// name, and global, before it creates anything for the schedule (the review
-// of #1734): it used to mark only --region. The create here stops at its
-// first AWS call after the mark, which the fake refuses.
-func TestScheduleCreateMarksEveryRegionItsParamsName(t *testing.T) {
-	f := &scheduleAWS{}
-	run := scheduleLeaseEnv(t, f)
-	file := filepath.Join(t.TempDir(), "params.yaml")
-	if err := os.WriteFile(file, []byte(`defaults:
-  region: ca-central-1
-  instance_type: t3.micro
-params:
-  - trial: a
-  - trial: b
-    region: us-west-2
-  - trial: c
-    region: ap-south-1
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	prevAt, prevCron, prevRegion, prevName := scheduleAt, scheduleCron, scheduleRegion, scheduleName
-	scheduleAt, scheduleCron, scheduleRegion, scheduleName = "2027-01-01T00:00:00Z", "", "eu-west-1", "lease"
-	t.Cleanup(func() {
-		scheduleAt, scheduleCron, scheduleRegion, scheduleName = prevAt, prevCron, prevRegion, prevName
-	})
-	scheduleCreateCmd.SetContext(context.Background())
-	_ = captureStderr(t, func() { run.err = runScheduleCreate(scheduleCreateCmd, []string{file}) })
-	got := finishScheduleRun(run, f)
-	if got.err == nil {
-		t.Fatalf("the create went past the fake (calls: %v)", got.seq)
-	}
-	for _, scope := range []string{"ap-south-1", "ca-central-1", "eu-west-1", "us-west-2", lifecyclemark.ScopeGlobal} {
-		if !got.marked(scope) {
-			t.Errorf("%s is not marked ACTIVE in the lease; the schedule's sweeps launch there (calls: %v)", scope, got.seq)
-		}
-	}
-	firstOther := slices.IndexFunc(got.seq, func(s string) bool { return strings.HasPrefix(s, "unexpected ") })
-	for i, s := range got.seq {
-		if strings.HasPrefix(s, "lease ") && firstOther >= 0 && i > firstOther {
-			t.Errorf("the lease was marked (%s) after the create's next AWS call: %v", s, got.seq)
-		}
-	}
+// scheduleCreateRun is one `spawn schedule create` run to its end against
+// Substrate, with the lease of lifecycletest fakes.
+type scheduleCreateRun struct {
+	err     error
+	out     string
+	seq     []string // each AWS operation, and each lease client ("lease <region>"), in order
+	lease   *scheduleLeaseRun
+	records []scheduler.ScheduleRecord
 }
 
-// `spawn schedule create` stores the regions it marked on the schedule's
-// record (LeaseRegions), so `spawn schedule resume` marks them again from
-// the record alone, with no S3 call (the review of #1734). The create here
-// runs to its end, against Substrate, and the record is read back.
-func TestScheduleCreateStoresTheRegionsItMarks(t *testing.T) {
+// awsOpRecorder passes each request to next, and records its operation: the
+// X-Amz-Target's, the query protocol's Action, or the REST method and path.
+type awsOpRecorder struct {
+	mu   sync.Mutex
+	seq  []string
+	next http.Handler
+}
+
+func (r *awsOpRecorder) add(s string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.seq = append(r.seq, s)
+}
+
+func (r *awsOpRecorder) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	body, _ := io.ReadAll(req.Body)
+	req.Body = io.NopCloser(bytes.NewReader(body))
+	op := req.Header.Get("X-Amz-Target")
+	if i := strings.LastIndex(op, "."); i >= 0 {
+		op = op[i+1:]
+	}
+	if op == "" && strings.HasPrefix(req.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
+		form, _ := url.ParseQuery(string(body))
+		op = form.Get("Action")
+	}
+	if op == "" {
+		op = req.Method + " " + req.URL.Path
+	}
+	r.add(op)
+	r.next.ServeHTTP(w, req)
+}
+
+// awsWrite reports whether the recorded operation op creates or changes
+// something: a REST PUT, POST or DELETE, or an action that does.
+func awsWrite(op string) bool {
+	if strings.HasPrefix(op, "PUT ") || strings.HasPrefix(op, "DELETE ") {
+		return true
+	}
+	if path, ok := strings.CutPrefix(op, "POST "); ok {
+		// A REST-JSON read is a POST too (account:GetAccountInformation).
+		last := path[strings.LastIndex(path, "/")+1:]
+		for _, p := range []string{"get", "list", "describe"} {
+			if strings.HasPrefix(last, p) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, p := range []string{"Create", "Put", "Add", "Attach", "Tag", "Import", "Update", "Delete", "Associate", "Authorize"} {
+		if strings.HasPrefix(op, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// createScheduleOnSubstrate runs `spawn schedule create --at ... --region
+// eu-west-1` on the params file paramsYAML, against Substrate, and returns
+// what it called and the schedule records it left.
+func createScheduleOnSubstrate(t *testing.T, paramsYAML string) scheduleCreateRun {
+	t.Helper()
 	env := testutil.SubstrateServer(t)
 	ctx := context.Background()
 	if _, err := env.DynamoClient().CreateTable(ctx, &dynamodb.CreateTableInput{
@@ -421,10 +448,49 @@ func TestScheduleCreateStoresTheRegionsItMarks(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("create table: %v", err)
 	}
-	run := scheduleLeaseEnvAt(t, env.URL, func(string) {})
+	target, err := url.Parse(env.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &awsOpRecorder{next: httputil.NewSingleHostReverseProxy(target)}
+	proxy := httptest.NewServer(rec)
+	t.Cleanup(proxy.Close)
+	lease := scheduleLeaseEnvAt(t, proxy.URL, rec.add)
+
 	file := filepath.Join(t.TempDir(), "params.yaml")
-	// An AMI in the defaults, so seeding resolves none.
-	if err := os.WriteFile(file, []byte(`defaults:
+	if err := os.WriteFile(file, []byte(paramsYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prevAt, prevCron, prevRegion, prevName := scheduleAt, scheduleCron, scheduleRegion, scheduleName
+	scheduleAt, scheduleCron, scheduleRegion, scheduleName = "2027-01-01T00:00:00Z", "", "eu-west-1", "lease"
+	t.Cleanup(func() {
+		scheduleAt, scheduleCron, scheduleRegion, scheduleName = prevAt, prevCron, prevRegion, prevName
+	})
+	scheduleCreateCmd.SetContext(ctx)
+	var run scheduleCreateRun
+	run.out = captureStderr(t, func() { run.err = runScheduleCreate(scheduleCreateCmd, []string{file}) })
+	rec.mu.Lock()
+	run.seq = append([]string(nil), rec.seq...)
+	rec.mu.Unlock()
+	run.lease = lease
+	scan, err := env.DynamoClient().Scan(ctx, &dynamodb.ScanInput{TableName: awssdk.String(scheduler.TableName)})
+	if err != nil {
+		t.Fatalf("scan %s: %v", scheduler.TableName, err)
+	}
+	for _, it := range scan.Items {
+		var r scheduler.ScheduleRecord
+		if err := attributevalue.UnmarshalMap(it, &r); err != nil {
+			t.Fatal(err)
+		}
+		run.records = append(run.records, r)
+	}
+	return run
+}
+
+// multiRegionParamsYAML is multiRegionParams as a file, with an AMI in the
+// defaults so seeding resolves none: rows in ca-central-1 (the defaults'),
+// us-west-2 and ap-south-1, none in eu-west-1 (--region).
+const multiRegionParamsYAML = `defaults:
   region: ca-central-1
   instance_type: t3.micro
   ami: ami-0123456789abcdef0
@@ -434,36 +500,82 @@ params:
     region: us-west-2
   - trial: c
     region: ap-south-1
-`), 0o600); err != nil {
-		t.Fatal(err)
+`
+
+// `spawn schedule create` marks every region the orchestrator will launch
+// its rows in, and global, before it creates anything for the schedule (the
+// review of #1734): it used to mark only --region. Not --region itself when
+// no row lands there (spawn#1736): the defaults name another region, so a
+// mark there would only make a lease table. The create runs to its end.
+func TestScheduleCreateMarksEveryRegionItsParamsName(t *testing.T) {
+	run := createScheduleOnSubstrate(t, multiRegionParamsYAML)
+	if run.err != nil {
+		t.Fatalf("create: %v\n%s", run.err, run.out)
 	}
-	prevAt, prevCron, prevRegion, prevName := scheduleAt, scheduleCron, scheduleRegion, scheduleName
-	scheduleAt, scheduleCron, scheduleRegion, scheduleName = "2027-01-01T00:00:00Z", "", "eu-west-1", "lease"
-	t.Cleanup(func() {
-		scheduleAt, scheduleCron, scheduleRegion, scheduleName = prevAt, prevCron, prevRegion, prevName
-	})
-	scheduleCreateCmd.SetContext(ctx)
-	var err error
-	out := captureStderr(t, func() { err = runScheduleCreate(scheduleCreateCmd, []string{file}) })
-	if err != nil {
-		t.Fatalf("create: %v\n%s", err, out)
-	}
-	scan, err := env.DynamoClient().Scan(ctx, &dynamodb.ScanInput{TableName: awssdk.String(scheduler.TableName)})
-	if err != nil || len(scan.Items) != 1 {
-		t.Fatalf("scan %s: %d records, %v; want the one the create wrote", scheduler.TableName, len(scan.Items), err)
-	}
-	var rec scheduler.ScheduleRecord
-	if err := attributevalue.UnmarshalMap(scan.Items[0], &rec); err != nil {
-		t.Fatal(err)
-	}
-	want := []string{"ap-south-1", "ca-central-1", "eu-west-1", "us-west-2"}
-	if !slices.Equal(rec.LeaseRegions, want) {
-		t.Errorf("the record stores lease regions %v, want %v, the regions the create marked", rec.LeaseRegions, want)
-	}
-	for _, scope := range append(want, lifecyclemark.ScopeGlobal) {
-		if !run.marked(scope) {
-			t.Errorf("%s is not marked ACTIVE in the lease", scope)
+	for _, scope := range []string{"ap-south-1", "ca-central-1", "us-west-2", lifecyclemark.ScopeGlobal} {
+		if !run.lease.marked(scope) {
+			t.Errorf("%s is not marked ACTIVE in the lease; the schedule's sweeps launch there (calls: %v)", scope, run.seq)
 		}
+	}
+	if _, ok := run.lease.tables["eu-west-1"]; ok {
+		t.Errorf("eu-west-1 (--region) was marked, and no row launches there: %v", run.seq)
+	}
+	firstWrite := slices.IndexFunc(run.seq, awsWrite)
+	if firstWrite < 0 {
+		t.Fatalf("the create wrote nothing: %v", run.seq)
+	}
+	for i, s := range run.seq {
+		if strings.HasPrefix(s, "lease ") && i > firstWrite {
+			t.Errorf("the lease was marked (%s) after the create's first write (%s): %v", s, run.seq[firstWrite], run.seq)
+		}
+	}
+}
+
+// `spawn schedule create` stores the regions it marked on the schedule's
+// record (LeaseRegions), so `spawn schedule resume` marks them again from
+// the record alone, with no S3 call (the review of #1734).
+func TestScheduleCreateStoresTheRegionsItMarks(t *testing.T) {
+	run := createScheduleOnSubstrate(t, multiRegionParamsYAML)
+	if run.err != nil {
+		t.Fatalf("create: %v\n%s", run.err, run.out)
+	}
+	if len(run.records) != 1 {
+		t.Fatalf("%d schedule records, want the one the create wrote", len(run.records))
+	}
+	want := []string{"ap-south-1", "ca-central-1", "us-west-2"}
+	if got := run.records[0].LeaseRegions; !slices.Equal(got, want) {
+		t.Errorf("the record stores lease regions %v, want %v, the regions the create marked", got, want)
+	}
+}
+
+// What `spawn schedule create` refuses while seeding its params only reads,
+// and is refused before the lease is marked (the review of #1734): a mark
+// has no undo, and the create marks every region its params name, each a
+// lease table. An iam_role the orchestrator cannot pass
+// (refuseUnpassableDetachedProfiles), and a Spot member that would stop
+// (detachedSpotGuard, in the bootstrap), each refuse it with no lease call
+// and nothing created.
+func TestScheduleCreateRefusesBeforeMarking(t *testing.T) {
+	for name, tc := range map[string]struct{ params, refusal string }{
+		"an iam_role the orchestrator cannot pass": {
+			strings.Replace(multiRegionParamsYAML, "  - trial: a\n", "  - trial: a\n    iam_role: AdminRole\n", 1), "AdminRole"},
+		"a Spot member that would stop": {
+			strings.Replace(multiRegionParamsYAML, "  - trial: a\n", "  - trial: a\n    spot: true\n    on_complete: stop\n", 1), "Spot"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			run := createScheduleOnSubstrate(t, tc.params)
+			if run.err == nil || !strings.Contains(run.err.Error(), tc.refusal) {
+				t.Fatalf("create: %v, want its refusal naming %q:\n%s", run.err, tc.refusal, run.out)
+			}
+			for _, s := range run.seq {
+				if strings.HasPrefix(s, "lease ") || awsWrite(s) {
+					t.Errorf("a create refused while seeding called %q (%v): %v", s, run.err, run.seq)
+				}
+			}
+			if len(run.records) != 0 {
+				t.Errorf("a refused create left %d schedule records", len(run.records))
+			}
+		})
 	}
 }
 
@@ -472,12 +584,50 @@ params:
 func TestScheduleLeaseScopes(t *testing.T) {
 	regions := sweepRegions(multiRegionParams(), "eu-west-1")
 	got := scheduleLeaseScopes(regions)
-	want := []string{"ap-south-1", "ca-central-1", "eu-west-1", "us-west-2", lifecyclemark.ScopeGlobal}
+	want := []string{"ap-south-1", "ca-central-1", "us-west-2", lifecyclemark.ScopeGlobal}
 	if !slices.Equal(got, want) {
 		t.Errorf("scheduleLeaseScopes = %v, want %v", got, want)
 	}
 	if !slices.Equal(regions, want[:len(want)-1]) {
 		t.Errorf("scheduleLeaseScopes changed the regions it was given: %v", regions)
+	}
+}
+
+// sweepRegions is where the orchestrator places a sweep's rows
+// (sweep.GroupParamsByRegion; NewScheduledSweepRecord for a schedule): a
+// row's own region, else the defaults', else def. def, or the defaults'
+// region, only when a row falls back to it (spawn#1736).
+func TestSweepRegions(t *testing.T) {
+	row := func(r string) map[string]interface{} {
+		if r == "" {
+			return map[string]interface{}{"trial": "x"}
+		}
+		return map[string]interface{}{"region": r}
+	}
+	for _, tc := range []struct {
+		name     string
+		defaults map[string]interface{}
+		rows     []map[string]interface{}
+		def      string
+		want     []string
+	}{
+		{"a row with no region goes to def", nil, []map[string]interface{}{row(""), row("us-west-2")}, "eu-west-1", []string{"eu-west-1", "us-west-2"}},
+		{"the defaults' region, not def", map[string]interface{}{"region": "ca-central-1"}, []map[string]interface{}{row(""), row("us-west-2")}, "eu-west-1", []string{"ca-central-1", "us-west-2"}},
+		{"the defaults' region and no def, no --region", map[string]interface{}{"region": "ca-central-1"}, []map[string]interface{}{row("")}, "us-east-1", []string{"ca-central-1"}},
+		{"every row its own: neither def nor the defaults'", map[string]interface{}{"region": "ca-central-1"}, []map[string]interface{}{row("us-west-2"), row("ap-south-1")}, "eu-west-1", []string{"ap-south-1", "us-west-2"}},
+		{"an empty def adds nothing", nil, []map[string]interface{}{row(""), row("sa-east-1")}, "", []string{"sa-east-1"}},
+		{"an empty region is no region", map[string]interface{}{"region": ""}, []map[string]interface{}{{"region": ""}}, "eu-west-1", []string{"eu-west-1"}},
+		{"no rows: nothing launches", map[string]interface{}{"region": "ca-central-1"}, nil, "eu-west-1", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sweepRegions(&ParamFileFormat{Defaults: tc.defaults, Params: tc.rows}, tc.def)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("sweepRegions = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	if got := sweepRegions(nil, "eu-west-1"); !slices.Equal(got, []string{"eu-west-1"}) {
+		t.Errorf("sweepRegions(nil) = %v, want def", got)
 	}
 }
 

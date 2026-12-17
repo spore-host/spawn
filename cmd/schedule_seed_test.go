@@ -8,6 +8,17 @@ import (
 	"github.com/spore-host/spawn/pkg/aws"
 )
 
+// seedScheduleParams is what `spawn schedule create` uploads:
+// prepareScheduleParams, then finishScheduleParams (the lease mark comes
+// between them in runScheduleCreate).
+func seedScheduleParams(ctx context.Context, client *aws.Client, p *parsedParams, region string, profiles sporedProfileEnsurer, boot detachedBootstrap) ([]byte, error) {
+	seed, err := prepareScheduleParams(ctx, client, p, region, boot)
+	if err != nil {
+		return nil, err
+	}
+	return finishScheduleParams(ctx, profiles, seed)
+}
+
 // seedWithoutAWS runs seedDetachedLaunchKeys with no client: any attempt to
 // resolve an AMI dereferences it, which is reported as "tried to resolve".
 func seedWithoutAWS(t *testing.T, pf *ParamFileFormat) {
