@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	dynamodbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -266,5 +267,77 @@ func TestCompleteScheduleDeletesWhatARunOutScheduleLeaves(t *testing.T) {
 	// And it cannot be resumed into looking live again.
 	if err := e.client.UpdateScheduleStatus(context.Background(), rec.ScheduleID, ScheduleStatusActive); err == nil {
 		t.Error("a completed schedule was resumed")
+	}
+}
+
+// ReadParams reads back what the CLI uploaded, from the bucket the record
+// names, as scheduler-handler does (spawn#1722: `spawn schedule resume`
+// marks every region the params name). A missing object is an error naming
+// the object.
+func TestReadParamsReadsTheUploadedParams(t *testing.T) {
+	e := newLifetimeEnv(t)
+	rec := e.create(t, "sched-read-params", nil)
+	b, err := e.client.ReadParams(context.Background(), rec)
+	if err != nil {
+		t.Fatalf("ReadParams: %v", err)
+	}
+	if string(b) != "params: []\n" {
+		t.Errorf("ReadParams = %q, want what was uploaded", b)
+	}
+	gone := *rec
+	gone.S3ParamsKey = ParamsKeyPrefix + "nope/params.yaml"
+	if _, err := e.client.ReadParams(context.Background(), &gone); err == nil || !strings.Contains(err.Error(), "s3://spawn-schedules-us-east-1/"+gone.S3ParamsKey) {
+		t.Errorf("ReadParams of a missing object: %v, want an error naming it", err)
+	}
+}
+
+// The record carries the regions `spawn schedule create` marked
+// (LeaseRegions, spawn#1722) in the one PutItem that writes it, and
+// GetSchedule reads them back. A record without them (written before) reads
+// back with none. Readers of the record ignore what they do not know: a
+// scheduler-handler built before LeaseRegions decodes a record that has it,
+// and this build decodes one with an attribute added later still.
+func TestTheRecordCarriesItsLeaseRegions(t *testing.T) {
+	e := newLifetimeEnv(t)
+	ctx := context.Background()
+	want := []string{"ap-south-1", "eu-west-1", "us-west-2"}
+	e.create(t, "sched-lease-regions", func(r *ScheduleRecord) { r.LeaseRegions = want })
+	got, err := e.client.GetSchedule(ctx, "sched-lease-regions")
+	if err != nil {
+		t.Fatalf("GetSchedule: %v", err)
+	}
+	if strings.Join(got.LeaseRegions, ",") != strings.Join(want, ",") {
+		t.Errorf("GetSchedule().LeaseRegions = %v, want %v", got.LeaseRegions, want)
+	}
+	if _, ok := e.rawRecord(t, "sched-lease-regions")["lease_regions"]; !ok {
+		t.Error("the record has no lease_regions attribute")
+	}
+
+	e.create(t, "sched-no-lease-regions", nil)
+	if _, ok := e.rawRecord(t, "sched-no-lease-regions")["lease_regions"]; ok {
+		t.Error("a record without lease regions has a lease_regions attribute; omitempty keeps older readers' view unchanged")
+	}
+	older, err := e.client.GetSchedule(ctx, "sched-no-lease-regions")
+	if err != nil || len(older.LeaseRegions) != 0 {
+		t.Errorf("GetSchedule of a record without lease regions = %v, %v; want none, no error", older, err)
+	}
+
+	// What a reader built before LeaseRegions decodes the record into.
+	raw := e.rawRecord(t, "sched-lease-regions")
+	var before struct {
+		ScheduleID   string `dynamodbav:"schedule_id"`
+		Region       string `dynamodbav:"region"`
+		S3ParamsKey  string `dynamodbav:"s3_params_key"`
+		AWSAccountID string `dynamodbav:"aws_account_id"`
+	}
+	if err := attributevalue.UnmarshalMap(raw, &before); err != nil || before.ScheduleID != "sched-lease-regions" || before.Region != "us-east-1" {
+		t.Errorf("a reader without LeaseRegions decoded the record as %+v, %v", before, err)
+	}
+	raw["a_later_attribute"] = &dynamodbtypes.AttributeValueMemberS{Value: "x"}
+	if _, err := e.db.PutItem(ctx, &dynamodb.PutItemInput{TableName: aws.String(TableName), Item: raw}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := e.client.GetSchedule(ctx, "sched-lease-regions"); err != nil || len(got.LeaseRegions) != len(want) {
+		t.Errorf("GetSchedule of a record with an attribute it does not know = %v, %v", got, err)
 	}
 }

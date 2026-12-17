@@ -46,6 +46,15 @@ type ScheduleRecord struct {
 	// had nothing to go on. omitempty so older records unmarshal; the
 	// scheduler-handler refuses to start a sweep from one.
 	AWSAccountID string `dynamodbav:"aws_account_id,omitempty"`
+	// LeaseRegions are the regions the schedule's sweeps launch in: each
+	// row's region, the defaults' region, and Region for a row with neither
+	// (spawn#1722). `spawn schedule create` marks each of them, and global,
+	// in the lifecycle lease before it creates the schedule, and stores them
+	// here so `spawn schedule resume` marks them again from the record alone,
+	// without reading the params. omitempty so records written before this
+	// field existed unmarshal cleanly; a resume reads their params instead.
+	// Nothing else reads it: scheduler-handler launches from the params.
+	LeaseRegions []string `dynamodbav:"lease_regions,omitempty"`
 
 	// Execution limits
 	Status         string    `dynamodbav:"status"` // "active" | "paused" | "cancelled"

@@ -1715,23 +1715,38 @@ func waitForSweepCompletion(ctx context.Context, sweepID string, timeout time.Du
 	}
 }
 
-// sweepRegions is every region a sweep's members launch in: each row's
-// region, and def for a row with none. Sorted, without duplicates.
+// sweepRegions is every region a sweep's members launch in: each row's own
+// region, else the defaults' region, else def (the launch's or the record's
+// region), as the orchestrator places them (sweep.GroupParamsByRegion, and
+// sweep.NewScheduledSweepRecord for a schedule). Sorted, without duplicates.
+// def counts only when a row falls back to it: no region of its own and none
+// in the defaults; the defaults' region only when a row has none of its own
+// (spawn#1736). An empty def adds nothing. An egress proxy the orchestrator
+// ensures goes in its member's region, so it is one of these. A detached
+// launch, a detached resume, `spawn schedule create` and `spawn schedule
+// resume` all mark these in the lifecycle lease: a region marked that
+// nothing launches in gets a lease table for nothing.
 func sweepRegions(pf *ParamFileFormat, def string) []string {
+	if pf == nil {
+		if def == "" {
+			return nil
+		}
+		return []string{def}
+	}
+	fallback := def
+	if r, ok := pf.Defaults["region"].(string); ok && r != "" {
+		fallback = r
+	}
 	seen := map[string]bool{}
 	var out []string
-	add := func(r string) {
+	for _, row := range pf.Params {
+		r, _ := row["region"].(string)
+		if r == "" {
+			r = fallback
+		}
 		if r != "" && !seen[r] {
 			seen[r] = true
 			out = append(out, r)
-		}
-	}
-	add(def)
-	if pf != nil {
-		for _, row := range pf.Params {
-			if r, ok := row["region"].(string); ok {
-				add(r)
-			}
 		}
 	}
 	sort.Strings(out)

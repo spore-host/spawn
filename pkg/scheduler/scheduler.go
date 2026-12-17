@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -37,6 +38,11 @@ type ParamsDeleteAPI interface {
 	DeleteObject(ctx context.Context, params *s3.DeleteObjectInput, optFns ...func(*s3.Options)) (*s3.DeleteObjectOutput, error)
 }
 
+// ParamsGetAPI is the S3 call that reads a schedule's params object.
+type ParamsGetAPI interface {
+	GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error)
+}
+
 // Client handles scheduled execution operations
 type Client struct {
 	schedulerClient SchedulerAPI
@@ -44,7 +50,9 @@ type Client struct {
 	// paramsS3 returns an S3 client for a params bucket in region: the
 	// buckets are per region (the record's Region), and a client in another
 	// region gets a 301 for them.
-	paramsS3  func(region string) ParamsDeleteAPI
+	paramsS3 func(region string) ParamsDeleteAPI
+	// paramsGet is paramsS3's reader, for ReadParams.
+	paramsGet func(region string) ParamsGetAPI
 	lambdaARN string
 	roleARN   string
 	accountID string
@@ -62,6 +70,9 @@ func NewClientWithTableName(cfg aws.Config, lambdaARN, roleARN, accountID, table
 		schedulerClient: scheduler.NewFromConfig(cfg),
 		dynamoClient:    dynamodb.NewFromConfig(cfg),
 		paramsS3: func(region string) ParamsDeleteAPI {
+			return s3.NewFromConfig(cfg, func(o *s3.Options) { o.Region = region })
+		},
+		paramsGet: func(region string) ParamsGetAPI {
 			return s3.NewFromConfig(cfg, func(o *s3.Options) { o.Region = region })
 		},
 		lambdaARN: lambdaARN,
@@ -402,6 +413,28 @@ func (c *Client) deleteResources(ctx context.Context, record *ScheduleRecord) er
 		return fmt.Errorf("delete schedule metadata: %w", err)
 	}
 	return nil
+}
+
+// ReadParams returns record's uploaded params file, as scheduler-handler
+// reads it (downloadParams): from the bucket the record names (or, for a
+// record written before #804, its region's), with a client in the record's
+// region. `spawn schedule resume` reads it for the regions the schedule
+// launches in (spawn#1722).
+func (c *Client) ReadParams(ctx context.Context, record *ScheduleRecord) ([]byte, error) {
+	bucket := record.ParamsBucketName(ParamsBucketTemplate)
+	out, err := c.paramsGet(record.Region).GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(record.S3ParamsKey),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read schedule params s3://%s/%s: %w", bucket, record.S3ParamsKey, err)
+	}
+	defer func() { _ = out.Body.Close() }()
+	b, err := io.ReadAll(out.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read schedule params s3://%s/%s: %w", bucket, record.S3ParamsKey, err)
+	}
+	return b, nil
 }
 
 // deleteParams deletes record's params object. DeleteObject of a missing key

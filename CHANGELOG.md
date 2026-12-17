@@ -106,6 +106,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `spore-host/spawn-user-lifecycle` policy already grants, which
     `spawn launch` already uses.
 
+- **`spawn schedule resume` now marks spawn active in the lifecycle lease
+  before it re-enables the schedule, and `spawn schedule create` marks
+  every region the schedule launches in** (#1722). The TTL reaper's
+  account-idle sweep doesn't count a paused schedule as activity, so the
+  account it launches in can go idle while it's paused, and an idle
+  teardown can claim it. Resuming makes the schedule fire again, and each
+  firing launches a sweep, each param row in its own region. Nothing waited
+  for a teardown already running in those regions.
+  - **Create:** it marked only `--region` and global. A row that names
+    another region launched there unfenced. Now it marks every region a
+    row launches in, and global, before it creates anything: each row's
+    `region`, else the `defaults:` region, else `--region`. It also stores
+    those regions on the schedule's record.
+  - **Order on create:** the checks that only read come first. These are an
+    `iam_role` the orchestrator can't pass, each member's AMI and
+    bootstrap checks (a Spot member that would stop, for example), and the
+    VPC Block Public Access check. A create they refuse writes nothing, not
+    even the lease. Then the mark. Then spored's instance profile, the
+    upload and the schedule.
+  - **Resume:** before the schedule is re-enabled, spawn marks the regions
+    stored on the record, and global. It reads nothing else to find them.
+    The marks are made in the account the schedule's sweeps launch in.
+  - **Order on resume:** the checks that only read come first. A schedule
+    that's gone, cancelled or completed is refused, and nothing is
+    written, not even the lease. Then the mark. Then the schedule goes
+    back to active and is re-enabled.
+  - **New permission, for older schedules only:** schedules created
+    before this release have no regions on their record. Resuming one
+    reads the regions from its params, which needs `s3:GetObject` on its
+    params object (`spawn-schedules-<region>/schedules/...`), with the
+    same credentials you created it with. No spore.host policy grants that permission. If
+    the read fails, the resume is refused and nothing changes. The message
+    says why and offers two fixes: re-create the schedule with
+    `spawn schedule cancel` and then `spawn schedule create`, which stores
+    its regions, or get that permission on the object it names. Schedules
+    created with this release or later need no new permission.
+  - **What you'll notice:** usually nothing. If a teardown is running in
+    one of those regions, the command waits for it, up to 10 minutes for
+    each region a teardown holds, and says so on stderr after 30 seconds.
+    If the teardown is still running then, the command stops. A refused
+    create makes no schedule and a refused resume leaves it paused; regions
+    it had already marked stay marked for up to an hour.
+  - The mark is made with your compute credentials. If they're for
+    another account than the schedule's, nothing is marked, the reason is
+    logged to `~/.spawn/spawn.log`, and the resume goes on. A schedule
+    created before spawn recorded its account is never launched, so its
+    resume marks nothing and doesn't read its params.
+  - A mark that fails for any other reason (most often, your IAM lacks the
+    lease actions) is logged to `~/.spawn/spawn.log` and the command goes
+    on.
+  - Resuming a cancelled or completed schedule is refused as before; the
+    message now names the status it found.
+  - The lease actions are the ones the `spore-host/spawn-user-lifecycle`
+    policy already grants, which `spawn schedule create` already uses.
+
+- **A detached sweep and a schedule no longer mark a region nothing
+  launches in** (#1736). `spawn launch --param-file --detach`,
+  `spawn schedule create` and `spawn schedule resume` marked `--region` in
+  the lifecycle lease even when no row launches there. That happened when
+  the `defaults:` name another region, or when every row names its own,
+  and the mark created a lease table in a region spawn doesn't use. Now
+  they mark only the regions the rows launch in: a row's `region`, else
+  the `defaults:` region, else `--region`. The `defaults:` region is
+  marked only when a row uses it. No IAM changes.
+
 ## [0.174.0] - 2026-12-16
 
 ### Changed

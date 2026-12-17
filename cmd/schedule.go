@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"sort"
 	"strings"
@@ -239,18 +240,11 @@ func runScheduleCreate(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to get compute account ID: %w", err)
 	}
-	// The schedule will launch into the compute account: mark spawn active
-	// there (the launch region, and global for the roles it may make) before
-	// anything is created for it, so an idle teardown cannot claim the
-	// account between now and the first firing (spawn#1654). The reaper also
-	// counts a pending schedule as activity.
-	if err := lifecyclemark.Mark(ctx, computeCfg, scheduleRegion, lifecyclemark.ScopeGlobal); err != nil {
-		return err
-	}
-
 	// Seed the launch keys the orchestrator cannot derive — above all a per-row
 	// AMI (#749) — exactly as the detached launch path does before its upload.
-	// What is uploaded is the seeded file, as JSON (which is also YAML).
+	// What is uploaded is the seeded file, as JSON (which is also YAML). First
+	// the part that only reads, with every refusal of its own, so a create it
+	// refuses writes nothing, not even the lease (spawn#1722 review).
 	plat, err := platform.Detect()
 	if err != nil {
 		return fmt.Errorf("failed to detect platform: %w", err)
@@ -260,7 +254,25 @@ func runScheduleCreate(cmd *cobra.Command, args []string) error {
 	// lands, now, since the orchestrator launches without the check. A
 	// schedule's runs come later, so the check can go stale; said once.
 	boot.publicAccessOf = scheduleBlockPublicAccessCheck(ctx, computeClient, os.Stderr)
-	seeded, err := seedScheduleParams(ctx, computeClient, params, scheduleRegion, computeClient, boot)
+	seed, err := prepareScheduleParams(ctx, computeClient, params, scheduleRegion, boot)
+	if err != nil {
+		return fmt.Errorf("scheduled sweep: %w", err)
+	}
+
+	// The schedule will launch into the compute account: mark spawn active
+	// there (every region its sweeps launch in, and global for the roles it
+	// may make) before anything is created for it, so an idle teardown cannot
+	// claim the account between now and the first firing (spawn#1654). The
+	// reaper also counts a pending schedule as activity. The regions are
+	// where the orchestrator places the seeded params' rows (sweepRegions,
+	// spawn#1722 review, spawn#1736): each in its own region, not only in
+	// --region. The record stores them (LeaseRegions), so a resume marks them
+	// again from it.
+	leaseRegions := sweepRegions(seed.pf, scheduleRegion)
+	if err := lifecyclemark.Mark(ctx, computeCfg, scheduleLeaseScopes(leaseRegions)...); err != nil {
+		return err
+	}
+	seeded, err := finishScheduleParams(ctx, computeClient, seed)
 	if err != nil {
 		return fmt.Errorf("scheduled sweep: %w", err)
 	}
@@ -331,6 +343,7 @@ func runScheduleCreate(cmd *cobra.Command, args []string) error {
 		LaunchDelay:        params.getLaunchDelay(),
 		Region:             scheduleRegion,
 		AWSAccountID:       computeAccountID,
+		LeaseRegions:       leaseRegions,
 		Status:             string(scheduler.ScheduleStatusActive),
 		ExecutionCount:     0,
 		MaxExecutions:      scheduleMaxExec,
@@ -559,11 +572,138 @@ func runScheduleResume(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	// Leave no trace (spawn#1722): a paused schedule is not pending to the
+	// reaper's account-idle sweep, so its account can have gone idle, and an
+	// idle teardown can be running there. Resuming makes it fire again, and
+	// each firing launches a sweep in the record's account, each member in
+	// its row's region. So spawn is marked active in every region the
+	// schedule's params name (stored on its record by create), and globally,
+	// before the schedule is ENABLED:
+	// a teardown holding a region's lease is waited for, and one that has
+	// not begun sees spawn in use.
+	//
+	// First the refusals that only read, so a resume they refuse writes
+	// nothing, not even the lease (a mark has no undo): a schedule that is
+	// gone, one that is cancelled or completed, and one from before create
+	// stored its regions whose params cannot be read (its regions would not
+	// be known). ResumeSchedule's conditional write still decides the status.
+	rec, err := schedulerClient.GetSchedule(ctx, scheduleID)
+	if err != nil {
+		return fmt.Errorf("failed to read schedule: %w", err)
+	}
+	if err := refuseScheduleResume(rec); err != nil {
+		return err
+	}
+	markCfg, scopes, err := scheduleResumeLeaseScopes(ctx, schedulerClient, rec)
+	if err != nil {
+		return err
+	}
+	if len(scopes) > 0 {
+		if err := lifecyclemark.Mark(ctx, markCfg, scopes...); err != nil {
+			return err
+		}
+	}
 	if err := schedulerClient.ResumeSchedule(ctx, scheduleID); err != nil {
 		return fmt.Errorf("failed to update schedule status: %w", err)
 	}
 	fmt.Fprintf(os.Stderr, "✅ Schedule %s successfully!\n\n", scheduler.ScheduleStatusActive)
 	return nil
+}
+
+// refuseScheduleResume refuses, from the record alone, a resume
+// ResumeSchedule's conditional write would refuse: only a paused (or
+// already active) schedule can be resumed.
+func refuseScheduleResume(rec *scheduler.ScheduleRecord) error {
+	switch scheduler.ScheduleStatus(rec.Status) {
+	case scheduler.ScheduleStatusPaused, scheduler.ScheduleStatusActive:
+		return nil
+	}
+	return fmt.Errorf("schedule %s is %s, not paused (only a paused schedule can be resumed; "+
+		"a cancelled or completed one cannot run again — create a new schedule)", rec.ScheduleID, rec.Status)
+}
+
+// scheduleLeaseScopes is what a schedule whose sweeps launch in regions
+// marks in the lifecycle lease: each of those regions, then global. Its
+// regions are sweepRegions of its params: each row's region, the defaults'
+// region, and the record's region for a row with neither (an egress proxy
+// goes in its member's region). `spawn schedule create` marks these and
+// stores the regions on the record (LeaseRegions); `spawn schedule resume`
+// marks them again from it (spawn#1722 review).
+func scheduleLeaseScopes(regions []string) []string {
+	return append(append([]string(nil), regions...), lifecyclemark.ScopeGlobal)
+}
+
+// scheduleResumeLeaseScopes is what resuming the schedule rec marks in the
+// lifecycle lease (spawn#1722), and the config to mark it with: the regions
+// `spawn schedule create` marked, then global. The mark is made with the
+// compute credentials, in rec's region, and only when they are for the
+// record's account (leaseAccountIs, the rule spawn#1675 set for a detached
+// resume). Otherwise nothing is marked, and spawn's diagnostic log says why.
+//
+// The regions are the record's own (LeaseRegions), so no other call is made
+// for them. A record written before create stored them has none, and its
+// regions are read from its uploaded params, with the infra credentials the
+// schedule was created with (downloadScheduleParams). That read needs
+// s3:GetObject on the params, which no spore.host policy grants, so it can
+// fail. A failed read refuses the resume before anything is written: the
+// regions the schedule launches in are not known, marking fewer would leave
+// the others unfenced, and marking more (every region, say) would create a
+// lease table in each. The refusal says how to re-create the schedule so its
+// record carries them.
+//
+// A record without an account (written before #1026) is marked nowhere, and
+// its params are not read: scheduler-handler starts no sweep from one, so
+// nothing launches.
+func scheduleResumeLeaseScopes(ctx context.Context, sc *scheduler.Client, rec *scheduler.ScheduleRecord) (awssdk.Config, []string, error) {
+	if rec.AWSAccountID == "" {
+		return awssdk.Config{}, nil, nil
+	}
+	client, err := newComputeClient(ctx, rec.Region)
+	if err != nil {
+		log.Printf("lifecyclemark: not marking spawn active for resumed schedule %s: no compute credentials (%v). "+
+			"Its sweeps launch unmarked, not fenced from an idle teardown.", rec.ScheduleID, err)
+		return awssdk.Config{}, nil, nil
+	}
+	if ok, why := leaseAccountIs(ctx, client, rec.AWSAccountID); !ok {
+		log.Printf("lifecyclemark: not marking spawn active for resumed schedule %s: its sweeps launch in account %s, "+
+			"and %s. They launch there unmarked, not fenced from an idle teardown.", rec.ScheduleID, rec.AWSAccountID, why)
+		return awssdk.Config{}, nil, nil
+	}
+	if len(rec.LeaseRegions) > 0 {
+		return client.Config(), scheduleLeaseScopes(rec.LeaseRegions), nil
+	}
+	pf, err := downloadScheduleParams(ctx, sc, rec)
+	if err != nil {
+		where := fmt.Sprintf("s3://%s/%s", rec.ParamsBucketName(scheduler.ParamsBucketTemplate), rec.S3ParamsKey)
+		return awssdk.Config{}, nil, fmt.Errorf("schedule %s was not resumed. Nothing was changed. "+
+			"It was created before spawn stored a schedule's regions on its record, so they have to be read from "+
+			"its params at %s, and that failed: %w. spawn marks each region a schedule launches in, in the lifecycle "+
+			"lease, before the schedule fires again, so it does not resume one whose regions it does not know. "+
+			"To resume it, either re-create it with `spawn schedule cancel %s` then `spawn schedule create` with "+
+			"the same params, which stores its regions; or, if your infra credentials have s3:GetObject on %s, "+
+			"run the resume again", rec.ScheduleID, where, err, rec.ScheduleID, where)
+	}
+	return client.Config(), scheduleLeaseScopes(sweepRegions(pf, rec.Region)), nil
+}
+
+// downloadScheduleParams reads the schedule rec's uploaded params with sc
+// (ReadParams, as scheduler-handler reads them), in the infra account the
+// schedule was created in. A variable so tests need no S3.
+var downloadScheduleParams = func(ctx context.Context, sc *scheduler.Client, rec *scheduler.ScheduleRecord) (*ParamFileFormat, error) {
+	b, err := sc.ReadParams(ctx, rec)
+	if err != nil {
+		return nil, err
+	}
+	var pf struct {
+		Defaults map[string]interface{}   `yaml:"defaults"`
+		Params   []map[string]interface{} `yaml:"params"`
+	}
+	// The uploaded file is JSON, which is also YAML; scheduler-handler
+	// decodes it the same way.
+	if err := yaml.Unmarshal(b, &pf); err != nil {
+		return nil, fmt.Errorf("decode params: %w", err)
+	}
+	return &ParamFileFormat{Defaults: pf.Defaults, Params: pf.Params}, nil
 }
 
 // scheduleStatusClient says what is being done to the schedule and returns
@@ -616,7 +756,9 @@ type parsedParams struct {
 	unknownTopLevelKeys []string
 }
 
-// seedScheduleParams returns the schedule's params with the launch keys the
+// scheduleSeed is a schedule's params seeded as far as reading takes them
+// (prepareScheduleParams); finishScheduleParams seeds the rest and encodes
+// them. Together they return the schedule's params with the launch keys the
 // orchestrator needs seeded, encoded as the orchestrator reads them. The
 // scheduler-handler stages these bytes, converted only from YAML to JSON, so
 // whatever is not seeded here is not seeded at all.
@@ -624,7 +766,19 @@ type parsedParams struct {
 // That includes each member's spored bootstrap and instance profile (#1323): a
 // schedule's members launch through the same orchestrator as any detached
 // sweep, which refuses a member with no bootstrap.
-func seedScheduleParams(ctx context.Context, client *aws.Client, p *parsedParams, region string, profiles sporedProfileEnsurer, boot detachedBootstrap) ([]byte, error) {
+type scheduleSeed struct {
+	pf   *ParamFileFormat // what is uploaded
+	view *ParamFileFormat // the members' view, without the schedule-only keys
+}
+
+// prepareScheduleParams is the part of seeding a schedule's params that
+// creates nothing, and so every refusal of its own: a profile the
+// orchestrator cannot pass, each member's AMI (looked up, not created), and
+// each member's bootstrap, with its guards and the VPC Block Public Access
+// check. `spawn schedule create` runs it before it marks the lifecycle lease,
+// so a create it refuses writes nothing, not even the lease (spawn#1722
+// review); as `spawn schedule resume` refuses before it marks.
+func prepareScheduleParams(ctx context.Context, client *aws.Client, p *parsedParams, region string, boot detachedBootstrap) (*scheduleSeed, error) {
 	pf := &ParamFileFormat{Defaults: p.defaults, Params: p.params}
 	if err := refuseUnpassableDetachedProfiles(pf); err != nil {
 		return nil, err
@@ -632,12 +786,13 @@ func seedScheduleParams(ctx context.Context, client *aws.Client, p *parsedParams
 	if err := seedDetachedLaunchKeys(ctx, client, pf, &aws.LaunchConfig{}, region); err != nil {
 		return nil, err
 	}
-	if err := ensureDetachedInstanceProfile(ctx, profiles, pf); err != nil {
-		return nil, err
-	}
 	// The schedule's own settings sit in defaults: beside the launch keys
 	// (getSweepName, getMaxConcurrent, getLaunchDelay); they are not member
-	// settings, so the member configs are built without them.
+	// settings, so the member configs are built without them. The bootstrap
+	// does not read a member's instance profile beyond refusing one the
+	// orchestrator cannot pass, so it renders the same before
+	// finishScheduleParams settles the default one (as a detached launch's
+	// does, before its prompt).
 	view := &ParamFileFormat{Defaults: map[string]interface{}{}, Params: pf.Params}
 	for k, v := range pf.Defaults {
 		if !scheduleOnlyKeys[k] {
@@ -647,11 +802,21 @@ func seedScheduleParams(ctx context.Context, client *aws.Client, p *parsedParams
 	if err := seedDetachedBootstrap(view, aws.LaunchConfig{}, scheduledSweepIDPlaceholder, scheduleSweepName(p), boot); err != nil {
 		return nil, err
 	}
-	delete(pf.Defaults, detachedUserDataKey)
-	if ud, ok := view.Defaults[detachedUserDataKey]; ok {
-		pf.Defaults[detachedUserDataKey] = ud
+	return &scheduleSeed{pf: pf, view: view}, nil
+}
+
+// finishScheduleParams seeds what prepareScheduleParams left, which creates:
+// spored's instance profile, for members with no iam_role (created if
+// missing). Then it encodes the params. After the lease mark.
+func finishScheduleParams(ctx context.Context, profiles sporedProfileEnsurer, s *scheduleSeed) ([]byte, error) {
+	if err := ensureDetachedInstanceProfile(ctx, profiles, s.pf); err != nil {
+		return nil, err
 	}
-	return json.Marshal(pf)
+	delete(s.pf.Defaults, detachedUserDataKey)
+	if ud, ok := s.view.Defaults[detachedUserDataKey]; ok {
+		s.pf.Defaults[detachedUserDataKey] = ud
+	}
+	return json.Marshal(s.pf)
 }
 
 // scheduleSweepName is the sweep name a schedule's runs carry: --name, else the
