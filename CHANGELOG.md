@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.176.0] - 2026-12-17
+
 ### Changed
 
 - **`spawn teardown` now fails when a re-check cannot read what may be using
@@ -15296,7 +15298,8 @@ Initial tagged release from the standalone `spore-host/spawn` repository.
 Older releases are summarized in the
 [GitHub Releases](https://github.com/spore-host/spawn/releases) for this repo.
 
-[Unreleased]: https://github.com/spore-host/spawn/compare/v0.175.0...HEAD
+[Unreleased]: https://github.com/spore-host/spawn/compare/v0.176.0...HEAD
+[0.176.0]: https://github.com/spore-host/spawn/compare/v0.175.0...v0.176.0
 [0.175.0]: https://github.com/spore-host/spawn/compare/v0.174.0...v0.175.0
 [0.174.0]: https://github.com/spore-host/spawn/compare/v0.173.0...v0.174.0
 [0.173.0]: https://github.com/spore-host/spawn/compare/v0.172.0...v0.173.0
