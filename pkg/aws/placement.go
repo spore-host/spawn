@@ -31,7 +31,9 @@ func PlacementGroupAvailableWait() time.Duration { return placementGroupAvailabl
 // region must match the launch region; passing an empty string falls back to
 // the client's default region.
 func (c *Client) CreatePlacementGroup(ctx context.Context, name, region string) error {
-	lifecyclemark.Mark(ctx, c.cfg, c.regionalConfig(region).Region) // before the group (spawn#1654)
+	if err := lifecyclemark.Mark(ctx, c.cfg, c.regionalConfig(region).Region); err != nil { // before the group (spawn#1654)
+		return err
+	}
 	ec2Client := c.regionalEC2(region)
 
 	_, err := ec2Client.CreatePlacementGroup(ctx, &ec2.CreatePlacementGroupInput{

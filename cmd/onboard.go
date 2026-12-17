@@ -176,7 +176,9 @@ func runOnboard(cmd *cobra.Command, args []string) error {
 	fmt.Fprintf(progress, "Onboarding account %s (region %s)…\n", accountID, region)
 	// The ExternalId is decided inside ensurePortalOnboardRole: an existing role
 	// already trusts one, and a re-run must keep presenting THAT one (#1138).
-	lifecyclemark.Mark(ctx, cfg, lifecyclemark.ScopeGlobal) // before the role (spawn#1654)
+	if err := lifecyclemark.Mark(ctx, cfg, lifecyclemark.ScopeGlobal); err != nil { // before the role (spawn#1654)
+		return fmt.Errorf("ensure onboarding role: %w", err)
+	}
 	roleARN, externalID, err := ensurePortalOnboardRole(ctx, onboardIAMClient(cfg), progress, accountID, phoneHomeRole, onboardExternalID, sporedRole)
 	if err != nil {
 		return fmt.Errorf("ensure onboarding role: %w", err)

@@ -51,7 +51,9 @@ func CreateForRun(ctx context.Context, sqsAPI SQSAPI, specs *SpecStore, runID st
 // directly — the AWS-SDK dependency stays inside pkg/ (the #326/#327 cmd-layer
 // boundary). specBucket/specPrefix locate staged specs.
 func CreateForRunWithConfig(ctx context.Context, cfg awssdk.Config, runID, specBucket, specPrefix string, visibilityTimeout int) (*Pool, error) {
-	lifecyclemark.Mark(ctx, cfg, cfg.Region) // before the queue (spawn#1654)
+	if err := lifecyclemark.Mark(ctx, cfg, cfg.Region); err != nil { // before the queue (spawn#1654)
+		return nil, err
+	}
 	sqsClient := sqs.NewFromConfig(cfg)
 	specs := &SpecStore{Client: s3.NewFromConfig(cfg), Bucket: specBucket, Prefix: specPrefix}
 	return CreateForRun(ctx, sqsClient, specs, runID, visibilityTimeout)

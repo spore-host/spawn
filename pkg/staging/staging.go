@@ -141,7 +141,9 @@ func (c *Client) ensureBucket(ctx context.Context, bucket, region string, k para
 	// the infra account, which no idle teardown ever runs in, so nothing is
 	// marked for it: a mark would create the lifecycle table there.
 	if k == kindQueueConfig {
-		lifecyclemark.Mark(ctx, c.cfg, region)
+		if err := lifecyclemark.Mark(ctx, c.cfg, region); err != nil {
+			return "", err
+		}
 	}
 
 	// Attempt to create

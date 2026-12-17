@@ -195,7 +195,9 @@ func (r *sweepRole) ensure(ctx context.Context, out io.Writer) error {
 	warn := func(msg string) { fmt.Fprintf(os.Stderr, "⚠️  %s\n", msg) }
 	accountID, orchestrator := r.accountID, r.orchestrator
 
-	lifecyclemark.Mark(ctx, r.cfg, lifecyclemark.ScopeGlobal) // before the role (spawn#1654)
+	if err := lifecyclemark.Mark(ctx, r.cfg, lifecyclemark.ScopeGlobal); err != nil { // before the role (spawn#1654)
+		return fmt.Errorf("%s in account %s: %w", sweepCrossAccountRoleName, accountID, err)
+	}
 	res, err := aws.EnsureSweepCrossAccountRole(ctx, sweepRoleIAM(r.cfg), accountID, orchestrator, warn)
 	switch {
 	case err == nil:

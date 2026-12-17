@@ -244,7 +244,9 @@ func runScheduleCreate(cmd *cobra.Command, args []string) error {
 	// anything is created for it, so an idle teardown cannot claim the
 	// account between now and the first firing (spawn#1654). The reaper also
 	// counts a pending schedule as activity.
-	lifecyclemark.Mark(ctx, computeCfg, scheduleRegion, lifecyclemark.ScopeGlobal)
+	if err := lifecyclemark.Mark(ctx, computeCfg, scheduleRegion, lifecyclemark.ScopeGlobal); err != nil {
+		return err
+	}
 
 	// Seed the launch keys the orchestrator cannot derive — above all a per-row
 	// AMI (#749) — exactly as the detached launch path does before its upload.

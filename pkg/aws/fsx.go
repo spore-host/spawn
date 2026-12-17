@@ -55,7 +55,9 @@ type FSxConfig struct {
 // blocks and sets up the DRA; CreateFSxLustreFilesystemAsync returns immediately
 // and leaves AVAILABLE-wait + DRA to spored (#194).
 func (c *Client) startFSxCreate(ctx context.Context, config FSxConfig) (filesystemID string, fsxClient *fsx.Client, importPath, exportPath string, err error) {
-	lifecyclemark.Mark(ctx, c.cfg, c.regionalConfig(config.Region).Region) // before the filesystem (spawn#1654)
+	if err = lifecyclemark.Mark(ctx, c.cfg, c.regionalConfig(config.Region).Region); err != nil { // before the filesystem (spawn#1654)
+		return "", nil, "", "", err
+	}
 	// 1. Construct import/export paths early (needed for S3 bucket tags)
 	importPath = config.ImportPath
 	if importPath == "" && config.S3Bucket != "" {

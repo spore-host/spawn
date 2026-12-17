@@ -124,7 +124,9 @@ func runSetupAccount(cmd *cobra.Command, _ []string) error {
 	warn := func(s string) { fmt.Fprintf(cmd.ErrOrStderr(), "  ! %s\n", s) }
 	// Both policies are kept until --remove, but this is a create in the
 	// account like any other (spawn#1654).
-	lifecyclemark.Mark(ctx, cfg, lifecyclemark.ScopeGlobal)
+	if err := lifecyclemark.Mark(ctx, cfg, lifecyclemark.ScopeGlobal); err != nil {
+		return err
+	}
 	api := setupAccountIAMClient(cfg)
 	res, err := spawnaws.EnsureSpawnInstanceBoundary(ctx, api, account, warn)
 	if err != nil {

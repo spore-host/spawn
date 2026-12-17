@@ -600,7 +600,8 @@ func TestUserActionsAreTheMarkAndTheVerdictRead(t *testing.T) {
 
 // A mark that a teardown holding the lease made give up is its own line
 // (spawn#1705, after spawn-ts#145): it names the teardown and its heartbeat,
-// and says the create goes on unfenced, which is not what a refusal means.
+// and says the create is refused, which is not what a refusal of the
+// caller's identity means.
 // So is a mark the table's deletion made give up. Each kind of failure is
 // logged once per table region, so a later failure of another kind is never
 // silent.
@@ -637,7 +638,7 @@ func TestMarkReportsEachKindOfFailureOncePerRegion(t *testing.T) {
 	for _, want := range []string{
 		"lifecyclemark: a teardown is running in us-east-1 right now: it holds spawn's lifecycle lease (spawn-ttl-reaper, heartbeat 2026-11-16T12:00:00Z), " +
 			"and this mark gave up after waiting 10m0s.",
-		"The create goes on without the lease, so nothing fences it from that teardown",
+		"The create is refused, as that teardown may delete",
 		"(DynamoDB table " + lifecycle.TableName + " in us-east-1)",
 	} {
 		if !strings.Contains(log, want) {
@@ -690,5 +691,136 @@ func TestMarkReportsEachKindOfFailureOncePerRegion(t *testing.T) {
 	}
 	if buf.Len() == 0 || strings.Contains(buf.String(), "lifecyclemark:") {
 		t.Errorf("the user saw %q: want only the long-wait notice, never the diagnostic line", buf.String())
+	}
+}
+
+// holdLease has a teardown (the reaper) claim spawn's lease in scope on f at
+// testNow, as the account-idle sweep does, and returns the lease.
+func holdLease(t *testing.T, f *lifecycletest.Fake, scope string) *lifecycle.Lease {
+	t.Helper()
+	ctx := context.Background()
+	// The reaper's clock starts a mark bound before testNow, so the scope's
+	// MarkActive has aged out when it claims at testNow (libs v0.58.0).
+	reaperNow := testNow.Add(-lifecycle.DefaultMarkBound)
+	reaper, err := lifecycle.New(lifecycle.Options{DynamoDB: func(string) (lifecycle.API, error) { return f, nil },
+		Owner: "spawn-ttl-reaper", Now: func() time.Time { return reaperNow }, Sleep: func(context.Context, time.Duration) error { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reaper.MarkActive(ctx, Tool, scope); err != nil {
+		t.Fatal(err)
+	}
+	reaperNow = testNow
+	it, _, err := reaper.Observe(ctx, Tool, scope, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := reaper.ClaimIfUnchanged(ctx, Tool, scope, 0, lifecycle.ExpectOf(it, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+// A teardown that holds the lease all through a mark's wait fails the mark
+// (spawn#1726): the caller must not create while it runs. A later mark of
+// the same scope in the same process does not wait again: it tries once and
+// fails at once with the same error while the teardown holds the lease, and
+// marks as usual once the teardown has finished.
+func TestMarkWaitsForATeardownOnceAndFailsAtOnceAfter(t *testing.T) {
+	ctx := context.Background()
+	f := lifecycletest.New()
+	lease := holdLease(t, f, "us-east-1")
+	var buf bytes.Buffer
+	debug := install(t, func(aws.Config, string) (lifecycle.API, error) { return f, nil }, &buf)
+	sleeps := 0
+	std.mu.Lock()
+	std.sleep = func(context.Context, time.Duration) error { sleeps++; return nil }
+	std.mu.Unlock()
+
+	err := Mark(ctx, cfgFor("AKIA1"), "us-east-1", ScopeGlobal)
+	if !errors.Is(err, ErrTeardownRunning) {
+		t.Fatalf("a mark a teardown held all through its wait: %v, want ErrTeardownRunning", err)
+	}
+	for _, want := range []string{
+		"a teardown is running in us-east-1: it holds spawn's lifecycle lease (spawn-ttl-reaper, heartbeat 2026-11-16T12:00:00Z), " +
+			"and spawn waited 10m0s for it.",
+		"spawn will not create anything in us-east-1 while the teardown runs, as it may delete what spawn creates",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not say %q", err, want)
+		}
+	}
+	first := sleeps
+	if first == 0 {
+		t.Fatal("the first mark did not wait: the test wants it to wait out the teardown")
+	}
+	if f.Item(lifecycle.TableName, lifecycle.ItemKey(Tool, ScopeGlobal)) != nil {
+		t.Error("the global scope was marked after the regional mark failed: the create is refused, so nothing else is marked")
+	}
+
+	again := Mark(ctx, cfgFor("AKIA1"), "us-east-1")
+	if again == nil || again.Error() != err.Error() || !errors.Is(again, ErrTeardownRunning) {
+		t.Errorf("the second mark of the held scope: %v, want the first's error, %v", again, err)
+	}
+	if sleeps != first {
+		t.Errorf("the second mark of the held scope waited again (%d sleeps after %d): a process waits once per scope", sleeps, first)
+	}
+	if n := strings.Count(debug.String(), "a teardown is running"); n != 1 {
+		t.Errorf("%d teardown lines for two marks of one scope, want 1:\n%s", n, debug.String())
+	}
+
+	// Other credentials have not waited for it: they wait for themselves.
+	if err := Mark(ctx, cfgFor("AKIA2"), "us-east-1"); !errors.Is(err, ErrTeardownRunning) || sleeps == first {
+		t.Errorf("other credentials: %v after %d sleeps (first %d), want their own wait and the same refusal", err, sleeps, first)
+	}
+
+	// The teardown finishes: the next mark marks, and does not wait.
+	if err := lease.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := sleeps
+	if err := Mark(ctx, cfgFor("AKIA1"), "us-east-1"); err != nil {
+		t.Fatalf("a mark once the teardown has finished: %v", err)
+	}
+	if sleeps != before {
+		t.Errorf("the mark after the teardown waited (%d sleeps)", sleeps-before)
+	}
+	if got := attr(item(t, f, "us-east-1"), "state"); got != "ACTIVE" {
+		t.Errorf("state %q after the teardown finished, want ACTIVE", got)
+	}
+}
+
+// A teardown deleting a region's table all through the wait fails the mark
+// the same way, and a refusal of the caller's identity does not fail it.
+func TestMarkFailsOnlyWhileATeardownRuns(t *testing.T) {
+	ctx := context.Background()
+	closing := lifecycletest.New()
+	if err := lifecycleClient(t, closing).MarkActive(ctx, Tool, "eu-west-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := closing.PutRaw(lifecycle.TableName, map[string]types.AttributeValue{
+		"pk": &types.AttributeValueMemberS{Value: lifecycle.SentinelKey}, "token": &types.AttributeValueMemberS{Value: "closer"},
+		"since": &types.AttributeValueMemberS{Value: testNow.Format("2006-01-02T15:04:05.000Z")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	denied := lifecycletest.New()
+	denied.Err = func(string, any) error {
+		return &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "not authorized to perform: dynamodb:DescribeTable"}
+	}
+	var buf bytes.Buffer
+	install(t, func(_ aws.Config, region string) (lifecycle.API, error) {
+		if region == "eu-west-1" {
+			return closing, nil
+		}
+		return denied, nil
+	}, &buf)
+	if err := Mark(ctx, cfgFor("AKIA1"), "us-west-2"); err != nil {
+		t.Errorf("a refused mark failed the create: %v", err)
+	}
+	err := Mark(ctx, cfgFor("AKIA1"), "eu-west-1")
+	if !errors.Is(err, ErrTeardownRunning) || !strings.Contains(err.Error(), "it is deleting spawn's lifecycle table there") {
+		t.Errorf("a mark the table's deletion held all through its wait: %v, want ErrTeardownRunning saying so", err)
 	}
 }

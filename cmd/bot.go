@@ -213,7 +213,9 @@ func runBotRegister(cmd *cobra.Command, args []string) error {
 		}
 		fmt.Printf("No --role-arn provided — ensuring %s role exists in account %s...\n",
 			botCrossAccountRoleName, accountID)
-		lifecyclemark.Mark(ctx, cfg, lifecyclemark.ScopeGlobal) // before the role (spawn#1654)
+		if err := lifecyclemark.Mark(ctx, cfg, lifecyclemark.ScopeGlobal); err != nil { // before the role (spawn#1654)
+			return fmt.Errorf("cross-account role: %w", err)
+		}
 		roleARN, externalID, err = bot.EnsureCrossAccountRole(ctx, iam.NewFromConfig(cfg),
 			botPrincipal, botRepair, generateExternalID, os.Stdout)
 		if err != nil {

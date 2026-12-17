@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
@@ -158,6 +160,9 @@ type leaseResume struct {
 	// when set, says IAM has no profile by its name.
 	iamRecord   *SweepIAMRole
 	profileGone func() bool
+	// held are the scopes whose lease a teardown holds all through the
+	// resume (spawn#1726); a mark's waits then take no time.
+	held []string
 }
 
 // resumeDetached is resumeDetachedWithLease with the role and the lease's
@@ -227,6 +232,11 @@ func resumeDetached(t *testing.T, rec *sweep.SweepRecord, o leaseResume) leaseRu
 		fk, ok := run.tables[region]
 		if !ok {
 			fk = lifecycletest.New()
+			for _, s := range o.held {
+				if leaseTableRegion(s) == region {
+					holdSpawnLease(t, fk, s)
+				}
+			}
 			if leaseErr != nil {
 				fk.Err = func(string, any) error { return leaseErr }
 			}
@@ -235,6 +245,9 @@ func resumeDetached(t *testing.T, rec *sweep.SweepRecord, o leaseResume) leaseRu
 		return fk, nil
 	}, &userOut, func(format string, args ...any) { fmt.Fprintf(&debug, format+"\n", args...) })
 	t.Cleanup(restore)
+	if len(o.held) > 0 {
+		t.Cleanup(lifecyclemark.OverrideSleep(func(context.Context, time.Duration) error { return nil }))
+	}
 	prevLog := log.Writer()
 	log.SetOutput(&stdLog)
 	t.Cleanup(func() { log.SetOutput(prevLog) })
@@ -552,5 +565,27 @@ func TestDetachedResumeChecksTheProfileAgainAfterTheMark(t *testing.T) {
 	lease := slices.IndexFunc(run.seq, func(s string) bool { return strings.HasPrefix(s, "lease ") })
 	if first < 0 || lease < 0 || first > lease || last < lease {
 		t.Errorf("want the profile checked before the mark and again after it: %v", run.seq)
+	}
+}
+
+// A teardown that holds a region's lease all through the resume's mark
+// stops the resume there (spawn#1726): the orchestrator is not re-invoked,
+// and neither the role nor a profile is re-created.
+func TestDetachedResumeStopsWhileATeardownRuns(t *testing.T) {
+	role := &roleIAMFake{err: errNoCrossAccountRole}
+	run := resumeDetached(t, failedResumeRecord(), leaseResume{role: role, held: []string{"us-west-2"}})
+	if !errors.Is(run.err, lifecyclemark.ErrTeardownRunning) {
+		t.Fatalf("resume with a teardown running in us-west-2: %v, want ErrTeardownRunning", run.err)
+	}
+	if run.invokedAt() >= 0 {
+		t.Errorf("the orchestrator was re-invoked while a teardown ran: %v", run.seq)
+	}
+	if role.created {
+		t.Errorf("%s was re-created while a teardown ran", sweepCrossAccountRoleName)
+	}
+	for _, s := range run.seq {
+		if strings.HasPrefix(s, "iam:") {
+			t.Errorf("IAM call %s while a teardown ran: %v", s, run.seq)
+		}
 	}
 }

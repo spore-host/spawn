@@ -121,7 +121,9 @@ func (c *Client) EnsureImageBuilderSLR(ctx context.Context) (string, error) {
 // existing resources are reused, not recreated. This is what lets
 // `spawn image import` run without a separate CloudFormation deploy step.
 func (c *Client) EnsureImportInfrastructure(ctx context.Context, in EnsureImportInfrastructureInput) (string, error) {
-	lifecyclemark.Mark(ctx, c.cfg, lifecyclemark.ScopeGlobal) // before the import role and profile (spawn#1654)
+	if err := lifecyclemark.Mark(ctx, c.cfg, lifecyclemark.ScopeGlobal); err != nil { // before the import role and profile (spawn#1654)
+		return "", err
+	}
 	cfg := c.regionalConfig(in.Region)
 	iamClient := iam.NewFromConfig(cfg)
 	ibClient := imagebuilder.NewFromConfig(cfg)
