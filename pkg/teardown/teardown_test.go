@@ -77,15 +77,25 @@ type account struct {
 	// attached are the roles each policy is attached to, by policy ARN;
 	// DetachRolePolicy and DeleteRole take a role off.
 	attached map[string]map[string]bool
+	// lag is how many reads of a policy's attachment count (GetPolicy, and
+	// the check DeletePolicy makes) still count a role after it is taken
+	// off: IAM's eventual consistency. lagging are those left, by policy.
+	lag     int
+	lagging map[string][]int
+	// proxyErr fails the egress proxy inventory (deploy.Inventory), and
+	// listErr the read of a role's attached policies.
+	proxyErr, listErr error
 	// workers are what poolqueue.WorkersInUse finds.
 	workers poolqueue.InUse
+	// slept are the deleter's waits.
+	slept []time.Duration
 }
 
 func newAccount() *account {
 	return &account{gone: map[string]bool{}, tags: map[string]map[string]string{}, eniOn: map[string]bool{},
 		extraSG: map[string]string{"sg-idle": "spawn-mpi-x"}, instances: map[string]string{}, proxies: map[string]bool{},
-		attached: map[string]map[string]bool{},
-		workers:  poolqueue.InUse{Profiles: map[string]bool{}, RunIDs: map[string]bool{}}}
+		attached: map[string]map[string]bool{}, lagging: map[string][]int{},
+		workers: poolqueue.InUse{Profiles: map[string]bool{}, RunIDs: map[string]bool{}}}
 }
 
 // attach attaches policy to role.
@@ -98,9 +108,33 @@ func (a *account) attach(policy, role string) {
 
 // detach takes role off every policy attached to it.
 func (a *account) detach(role string) {
-	for _, roles := range a.attached {
-		delete(roles, role)
+	for arn := range a.attached {
+		a.detachFrom(arn, role)
 	}
+}
+
+// detachFrom takes role off policy, which IAM goes on counting for a.lag
+// reads.
+func (a *account) detachFrom(policy, role string) {
+	if !a.attached[policy][role] {
+		return
+	}
+	delete(a.attached[policy], role)
+	if a.lag > 0 {
+		a.lagging[policy] = append(a.lagging[policy], a.lag)
+	}
+}
+
+// count is policy's attachment count as IAM reports it now: a read.
+func (a *account) count(policy string) int32 {
+	n := int32(len(a.attached[policy]))
+	for i, left := range a.lagging[policy] {
+		if left > 0 {
+			n++
+			a.lagging[policy][i]--
+		}
+	}
+	return n
 }
 
 func (a *account) liveTags(name string) map[string]string {
@@ -139,6 +173,9 @@ func (a *account) answer(service, op string, in any) (any, error) {
 	case "IAM.DeleteInstanceProfile":
 		a.gone["profile/"+aws.ToString(in.(*iam.DeleteInstanceProfileInput).InstanceProfileName)] = true
 	case "IAM.ListAttachedRolePolicies":
+		if a.listErr != nil {
+			return nil, a.listErr
+		}
 		n := aws.ToString(in.(*iam.ListAttachedRolePoliciesInput).RoleName)
 		out := &iam.ListAttachedRolePoliciesOutput{}
 		for arn, roles := range a.attached {
@@ -149,7 +186,7 @@ func (a *account) answer(service, op string, in any) (any, error) {
 		return out, nil
 	case "IAM.DetachRolePolicy":
 		d := in.(*iam.DetachRolePolicyInput)
-		delete(a.attached[aws.ToString(d.PolicyArn)], aws.ToString(d.RoleName))
+		a.detachFrom(aws.ToString(d.PolicyArn), aws.ToString(d.RoleName))
 	case "IAM.DeleteRole":
 		n := aws.ToString(in.(*iam.DeleteRoleInput).RoleName)
 		a.gone["role/"+n] = true
@@ -161,9 +198,13 @@ func (a *account) answer(service, op string, in any) (any, error) {
 		}
 		name := arn[strings.LastIndex(arn, "/")+1:]
 		return &iam.GetPolicyOutput{Policy: &iamtypes.Policy{Arn: aws.String(arn), PolicyName: aws.String(name),
-			AttachmentCount: aws.Int32(int32(len(a.attached[arn]))), Tags: iamT(a.liveTags(name))}}, nil
+			AttachmentCount: aws.Int32(a.count(arn)), Tags: iamT(a.liveTags(name))}}, nil
 	case "IAM.DeletePolicy":
-		a.gone[aws.ToString(in.(*iam.DeletePolicyInput).PolicyArn)] = true
+		arn := aws.ToString(in.(*iam.DeletePolicyInput).PolicyArn)
+		if a.count(arn) > 0 {
+			return nil, &iamtypes.DeleteConflictException{Message: aws.String("attached (fake)")}
+		}
+		a.gone[arn] = true
 	case "EC2.DescribeSecurityGroups":
 		id := in.(*ec2.DescribeSecurityGroupsInput).Filters[0].Values[0]
 		name, ok := a.extraSG[id]
@@ -192,6 +233,9 @@ func (a *account) answer(service, op string, in any) (any, error) {
 				}
 			case "tag:" + deploy.ProxyTag:
 				// The egress proxy inventory, by VPC (deploy.Inventory).
+				if a.proxyErr != nil {
+					return nil, a.proxyErr
+				}
 				for _, vpc := range f.Values {
 					if a.proxies[vpc] {
 						out.Reservations = append(out.Reservations, ec2types.Reservation{Instances: []ec2types.Instance{{
@@ -267,6 +311,12 @@ func newDeleter(t *testing.T, a *account) footprint.ByType {
 	return New(sdkanswer.Config("us-east-1", a.answer), Options{
 		Account: acct, Now: func() time.Time { return now }, RoleReferences: collected(t),
 		Workers: func(context.Context) (poolqueue.InUse, error) { return a.workers, nil },
+		sleep: func(_ context.Context, d time.Duration) error {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			a.slept = append(a.slept, d)
+			return nil
+		},
 	})
 }
 
@@ -772,20 +822,142 @@ func TestAnIdleRoleAndItsPolicyGoInReportAndReap(t *testing.T) {
 
 // A policy attached to a role the plan does not remove first is kept, in
 // either mode: report mode excuses only the attachments of the roles it
-// would remove, and reap mode none.
+// would remove, and reap mode none, whether or not IAM still counts the role
+// it removed.
 func TestAPolicyAttachedElsewhereIsKept(t *testing.T) {
+	for _, lag := range []int{0, 2} {
+		for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+			t.Run(fmt.Sprintf("lag %d/%s", lag, mode), func(t *testing.T) {
+				a := newAccount()
+				a.lag = lag
+				a.attach(policyARN, "spawn-instance-abc")
+				a.attach(policyARN, "someone-elses-role")
+				o := settled(t, a, mode, iamPlan()[:3])
+				wantOutcome(t, "the policy", o[policyARN], footprint.OutcomeRefused, "attached to 1 user(s), group(s) or role(s)")
+				for _, d := range a.deletes() {
+					if d == "IAM.DeletePolicy" {
+						t.Error("deleted a policy another role has attached")
+					}
+				}
+			})
+		}
+	}
+}
+
+// A policy whose only role this teardown removed goes, though IAM goes on
+// counting the role's attachment for a few reads after it is deleted
+// (eventual consistency): its re-check waits, a bounded while, until the
+// count drops by the roles removed (spawn#1731 review, round 1, 1).
+func TestAPolicyGoesWhileIAMStillCountsTheRoleTeardownRemoved(t *testing.T) {
+	a := newAccount()
+	a.lag = 3
+	a.attach(policyARN, "spawn-instance-abc")
+	o := settled(t, a, footprint.ModeReap, iamPlan()[:3])
+	for _, arn := range []string{profileARN, roleARN, policyARN} {
+		wantOutcome(t, arn, o[arn], footprint.OutcomeDeleted, "")
+	}
+	if len(a.slept) == 0 || len(a.slept) > len(policySettle) {
+		t.Errorf("waited %v, want between one and %d waits", a.slept, len(policySettle))
+	}
+}
+
+// When IAM's count has not dropped by the roles this teardown removed once
+// the waits are up, the policy's step is failed, not refused: IAM's count
+// cannot tell a lagging attachment from a new one, so the teardown says it
+// does not know, and the policy is not deleted.
+func TestAPolicyIAMNeverStopsCountingFailsAfterTheWaits(t *testing.T) {
+	a := newAccount()
+	a.lag = 100
+	a.attach(policyARN, "spawn-instance-abc")
+	o := settled(t, a, footprint.ModeReap, iamPlan()[:3])
+	got := o[policyARN]
+	wantOutcome(t, "the policy", got, footprint.OutcomeFailed, "re-check failed")
+	if got.Err == nil || errors.Is(got.Err, ErrInUse) || !strings.Contains(got.Err.Error(), "IAM still counts 1 attachment(s)") {
+		t.Errorf("the policy's error: %v, want IAM's count, and not an in-use refusal", got.Err)
+	}
+	if len(a.slept) != len(policySettle) {
+		t.Errorf("waited %v, want each of %v", a.slept, policySettle)
+	}
+	for _, d := range a.deletes() {
+		if d == "IAM.DeletePolicy" {
+			t.Error("tried to delete a policy IAM still counts attached")
+		}
+	}
+}
+
+// Report mode excuses a policy's attachment to a role it would remove only
+// when that role has it attached now, not because the plan says it did: a
+// policy moved since the plan from the plan's role to another is kept in
+// report mode as in reap mode (spawn#1731 review, round 1, 2).
+func TestReportAndReapReadARolesPoliciesFromTheAccount(t *testing.T) {
+	results := map[footprint.Mode]map[string]footprint.Action{}
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			a := newAccount()
+			// The plan: the policy attached only to the role (iamPlan).
+			// Now: moved to a role outside the plan.
+			a.attach(policyARN, "someone-elses-role")
+			o := settled(t, a, mode, iamPlan()[:3])
+			wantOutcome(t, "the moved policy", o[policyARN], footprint.OutcomeRefused, "attached to 1 user(s), group(s) or role(s)")
+			results[mode] = o
+		})
+	}
+	rep, reap := results[footprint.ModeReport], results[footprint.ModeReap]
+	for _, arn := range []string{profileARN, roleARN} {
+		if rep[arn].Outcome != footprint.OutcomeWouldDelete || reap[arn].Outcome != footprint.OutcomeDeleted {
+			t.Errorf("%s: report %s, reap %s; want would-delete and deleted", arn, rep[arn].Outcome, reap[arn].Outcome)
+		}
+	}
+	if rep[policyARN].Outcome != reap[policyARN].Outcome || rep[policyARN].Reason != reap[policyARN].Reason {
+		t.Errorf("the policy: report %s (%s), reap %s (%s); want the same", rep[policyARN].Outcome, rep[policyARN].Reason,
+			reap[policyARN].Outcome, reap[policyARN].Reason)
+	}
+}
+
+// A role whose attached policies cannot be read fails its re-check, in
+// either mode, and its policy is skipped: which of them it would release is
+// not known.
+func TestARoleWhosePoliciesCannotBeReadFails(t *testing.T) {
+	denied := errors.New("AccessDenied: iam:ListAttachedRolePolicies (fake)")
 	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
 		t.Run(string(mode), func(t *testing.T) {
 			a := newAccount()
 			a.attach(policyARN, "spawn-instance-abc")
-			a.attach(policyARN, "someone-elses-role")
+			a.listErr = denied
 			o := settled(t, a, mode, iamPlan()[:3])
-			wantOutcome(t, "the policy", o[policyARN], footprint.OutcomeRefused, "attached to 1 user(s), group(s) or role(s)")
+			wantOutcome(t, "the role", o[roleARN], footprint.OutcomeFailed, "re-check failed")
+			if !errors.Is(o[roleARN].Err, denied) {
+				t.Errorf("the role's error: %v, want the read's", o[roleARN].Err)
+			}
+			wantOutcome(t, "its policy", o[policyARN], footprint.OutcomeSkipped, roleARN+" depends on it and was failed")
 			for _, d := range a.deletes() {
-				if d == "IAM.DeletePolicy" {
-					t.Error("deleted a policy another role has attached")
+				if d == "IAM.DeleteRole" || d == "IAM.DeletePolicy" {
+					t.Errorf("deleted after a failed read: %s", d)
 				}
 			}
+		})
+	}
+}
+
+// An egress proxy that cannot be read fails its groups' re-check, in either
+// mode: the groups are not deleted, and the step is failed with the read's
+// error, not refused as in use (spawn#1731 review, round 1, 3).
+func TestAnEgressProxyThatCannotBeReadFailsItsGroups(t *testing.T) {
+	const cliARN = "arn:aws:ec2:us-east-1:" + acct + ":security-group/sg-cli"
+	denied := errors.New("UnauthorizedOperation: not allowed (fake)")
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			a := newAccount()
+			a.extraSG["sg-cli"] = deploy.ClientsGroupName("vpc-1")
+			a.proxyErr = denied
+			g := planned(cliARN, fs.TypeSecurityGroup, "us-east-1", deploy.ClientsGroupName("vpc-1"), spawnTags(), fs.Facts{})
+			o := settled(t, a, mode, []footprint.Resource{g})
+			got := o[cliARN]
+			wantOutcome(t, "the clients group", got, footprint.OutcomeFailed, "re-check failed")
+			if !errors.Is(got.Err, denied) || errors.Is(got.Err, ErrInUse) {
+				t.Errorf("the group's error: %v, want the inventory's, and not an in-use refusal", got.Err)
+			}
+			noDeletes(t, a)
 		})
 	}
 }

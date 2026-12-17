@@ -31,7 +31,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A spored managed policy attached only to spawn's own roles is no longer
     counted as in use. Teardown deletes it after those roles, and keeps it
     while one of them is kept. A policy attached to anything else, or used
-    as a permissions boundary, is kept.
+    as a permissions boundary, is kept. Which roles have it attached is read
+    from the account at the re-check, not taken from the plan, so report
+    mode and reap mode agree. IAM can take a few seconds to stop counting a
+    role teardown has just deleted, so teardown re-reads the policy for up
+    to 30 seconds. If IAM still counts the role after that, the policy's row
+    reads `failed`, the policy is not deleted, and teardown exits non-zero.
+  - If teardown cannot read whether a VPC's egress proxy is running, it
+    keeps the proxy's security groups, their rows read `failed`, and
+    teardown exits non-zero. It does not report them as in use.
   - `spawn teardown --help` now says which attached policies are kept.
 
   The TTL reaper's account-idle report labels its rows the same way. To

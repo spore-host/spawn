@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/spore-host/spawn/internal/sdkanswer"
 	"github.com/spore-host/spawn/pkg/aws"
+	"github.com/spore-host/spawn/pkg/egressproxy/deploy"
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
 	"github.com/spore-host/spawn/pkg/instancerole"
 	"github.com/spore-host/spawn/pkg/poolqueue"
@@ -202,12 +204,15 @@ func TestTeardownRefusesAnIncompletePlan(t *testing.T) {
 // tdAccount answers the reads spawn's deleter (pkg/teardown) makes of a
 // security group, an instance profile, its role and the role's policy, and
 // records every call. eni puts the group on a network interface; attached
-// is the policy's attachment count.
+// is the policy's attachment count; group names the group (default
+// spawn-mpi-x); proxyErr fails the egress proxy inventory.
 type tdAccount struct {
 	mu       sync.Mutex
 	calls    []string
 	eni      bool
 	attached int32
+	group    string
+	proxyErr error
 }
 
 func (a *tdAccount) answer(service, op string, in any) (any, error) {
@@ -217,9 +222,19 @@ func (a *tdAccount) answer(service, op string, in any) (any, error) {
 	tags := []iamtypes.Tag{{Key: sdkaws.String(libtags.ManagedBy), Value: sdkaws.String("spawn")}}
 	old := sdkaws.Time(time.Now().Add(-30 * 24 * time.Hour))
 	switch service + "." + op {
+	case "EC2.DescribeInstances":
+		for _, f := range in.(*ec2.DescribeInstancesInput).Filters {
+			if sdkaws.ToString(f.Name) == "tag:"+deploy.ProxyTag && a.proxyErr != nil {
+				return nil, a.proxyErr
+			}
+		}
 	case "EC2.DescribeSecurityGroups":
+		name := a.group
+		if name == "" {
+			name = "spawn-mpi-x"
+		}
 		return &ec2.DescribeSecurityGroupsOutput{SecurityGroups: []ec2types.SecurityGroup{{GroupId: sdkaws.String("sg-1"),
-			GroupName: sdkaws.String("spawn-mpi-x"), VpcId: sdkaws.String("vpc-1"),
+			GroupName: sdkaws.String(name), VpcId: sdkaws.String("vpc-1"),
 			Tags: []ec2types.Tag{{Key: sdkaws.String(libtags.ManagedBy), Value: sdkaws.String("spawn")}}}}}, nil
 	case "EC2.DescribeNetworkInterfaces":
 		if a.eni {
@@ -362,6 +377,36 @@ func TestTeardownKeepsWhatCameIntoUseSinceThePlan(t *testing.T) {
 			}
 			if !strings.Contains(js.String(), `"outcome":"refused","reason":"in use at the re-check: attached to a live instance"`) {
 				t.Errorf("the JSON does not say why the profile was kept:\n%s", js.String())
+			}
+		})
+	}
+}
+
+// An egress proxy's group whose proxy cannot be read is not deleted, in
+// either mode, and the teardown fails, saying why: not knowing whether the
+// proxy runs is not the same as knowing it does (spawn#1731 review, round 1,
+// 3). Before, a denied or throttled read was reported refused, in use, and
+// the teardown exited 0.
+func TestTeardownFailsWhenTheEgressProxyCannotBeRead(t *testing.T) {
+	denied := errors.New("UnauthorizedOperation: ec2:DescribeInstances is not allowed (fake)")
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			rs := tdResources()[3:] // the security group
+			rs[0].Name = deploy.ClientsGroupName("vpc-1")
+			plan := planFile(t, rs, nil)
+			a := &tdAccount{group: deploy.ClientsGroupName("vpc-1"), proxyErr: denied}
+			res, err := executeTeardown(context.Background(), plan, tdAcct, mode, tdDeleter(t, a), localLease)
+			if res == nil {
+				t.Fatalf("execute: %v", err)
+			}
+			if act := res.Actions[0]; act.Outcome != footprint.OutcomeFailed {
+				t.Errorf("the group: %s (%s), want failed", act.Outcome, act.Reason)
+			}
+			if err := teardownExitError(res, err); !errors.Is(err, denied) {
+				t.Errorf("the exit error: %v, want the inventory's", err)
+			}
+			if m := a.mutations(); len(m) != 0 {
+				t.Errorf("changed the account: %v", m)
 			}
 		})
 	}
