@@ -47,17 +47,22 @@
 //   - active: in use now (an instance pending through stopped, an instance
 //     profile on a live instance, a security group on a network interface, a
 //     pool queue with workers, an FSx filesystem a live instance references,
-//     an attached policy, a stack mid-operation, an enabled schedule);
+//     a policy attached to, or the boundary of, anything but the roles the
+//     footprint lists with it, a stack mid-operation, an enabled schedule);
 //   - residue: spawn's own machinery, removable once spawn is idle (a deployed
 //     stack, the shared spored role and profile);
 //   - litter: anything else (Facts.Litter says why, when there is a why).
 //
 // # Deletable
 //
-// footprint.Deletable with Patterns: tagged, managed-by=spawn, not service,
-// not permanent, class litter/residue/active, and a name Patterns registers
-// for its type. Patterns lists only the types pkg/teardown has a deleter for
-// (a test holds the two equal), so a type spawn only reports can never be
+// Deletable: footprint.Deletable with Patterns (tagged, managed-by=spawn, not
+// service, not permanent, not user data, and a name Patterns registers for its
+// type), and not active (spawn#1720). footprint.Deletable lets an active
+// resource through, for the idle backstop, which plans only once nothing is
+// active; spawn never deletes one, on any path, and footprint.Execute then
+// keeps everything it depends on. So the deletable classes are litter and
+// residue. Patterns lists only the types pkg/teardown has a deleter for (a
+// test holds the two equal), so a type spawn only reports can never be
 // planned for deletion.
 package footprintspawn
 
@@ -251,14 +256,32 @@ func Classify(r footprint.Resource, f Facts) (footprint.Class, string) {
 	return footprint.ClassLitter, f.Litter
 }
 
+// ActiveKept is Deletable's reason for an active resource.
+const ActiveKept = "class active is never deleted by teardown: what is in use is kept, and so is everything it depends on"
+
+// Deletable is spawn's delete guard: footprint.Deletable with Patterns, and
+// one rule more, that an active resource is never deleted (ActiveKept). It
+// reports the first rule that refuses r, as footprint.Deletable does.
+//
+// footprint.Execute re-applies footprint.Deletable alone, so the rule is
+// enforced again where a plan is carried out: pkg/teardown's re-check refuses
+// what the plan classes active, and what it finds in use, before any delete.
+func Deletable(r footprint.Resource) (bool, string) {
+	ok, why := footprint.Deletable(r, Tool, Patterns)
+	if ok && r.Class == footprint.ClassActive {
+		return false, ActiveKept
+	}
+	return ok, why
+}
+
 // Finish fills r's Ownership, Class, Deletable and Reason from its name, tags
-// and f. Reason is footprint.Deletable's (empty when deletable), followed by
-// why the class applies when there is a why.
+// and f. Reason is Deletable's (empty when deletable), followed by why the
+// class applies when there is a why.
 func Finish(r *footprint.Resource, f Facts) {
 	r.Ownership = OwnershipOf(r.Name, r.Tags)
 	var why string
 	r.Class, why = Classify(*r, f)
-	r.Deletable, r.Reason = footprint.Deletable(*r, Tool, Patterns)
+	r.Deletable, r.Reason = Deletable(*r)
 	switch {
 	case why == "":
 	case r.Reason == "":

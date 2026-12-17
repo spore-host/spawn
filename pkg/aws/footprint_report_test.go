@@ -231,7 +231,9 @@ func TestFootprintReportNewSources(t *testing.T) {
 
 	wantRes(t, by, fs.TypeManagedPolicy+" spawn-instance-boundary", footprint.OwnershipTagged, footprint.ClassPermanent, false)
 	wantRes(t, by, fs.TypeManagedPolicy+" spored-policy-v3", footprint.OwnershipTagged, footprint.ClassLitter, true)
-	wantRes(t, by, fs.TypeManagedPolicy+" spored-baseline-policy-v2", footprint.OwnershipTagged, footprint.ClassActive, true)
+	// Attached twice, once to a role listed here: the other holder is
+	// outside the footprint, so it is active, and kept (spawn#1720).
+	wantRes(t, by, fs.TypeManagedPolicy+" spored-baseline-policy-v2", footprint.OwnershipTagged, footprint.ClassActive, false)
 
 	wantRes(t, by, fs.TypeStack+" spawn-bot", footprint.OwnershipLegacyName, footprint.ClassPermanent, false)
 	wantRes(t, by, fs.TypeStack+" spawn-reaper-crossaccount", footprint.OwnershipLegacyName, footprint.ClassResidue, false)
@@ -257,15 +259,16 @@ func TestFootprintReportNewSources(t *testing.T) {
 func TestFootprintReportClassifiesAndLinks(t *testing.T) {
 	_, by := fpReport(t)
 
-	inst := wantRes(t, by, fs.TypeInstance+" i-0123456789abcdef0", footprint.OwnershipTagged, footprint.ClassActive, true)
+	// Active is never deletable (spawn#1720).
+	inst := wantRes(t, by, fs.TypeInstance+" i-0123456789abcdef0", footprint.OwnershipTagged, footprint.ClassActive, false)
 	wantRes(t, by, fs.TypeVolume+" vol-0123456789abcdef0", footprint.OwnershipTagged, footprint.ClassLitter, true)
-	wantRes(t, by, fs.TypeSecurityGroup+" spawn-dcv", footprint.OwnershipTagged, footprint.ClassActive, true)
+	wantRes(t, by, fs.TypeSecurityGroup+" spawn-dcv", footprint.OwnershipTagged, footprint.ClassActive, false)
 	wantRes(t, by, fs.TypeSecurityGroup+" spawn-mpi-x", footprint.OwnershipTagged, footprint.ClassLitter, true)
 	wantRes(t, by, fs.TypeImage+" ami-mine", footprint.OwnershipTagged, footprint.ClassUserData, false)
-	prof := wantRes(t, by, fs.TypeInstanceProfile+" spawn-instance-busy", footprint.OwnershipTagged, footprint.ClassActive, true)
-	role := wantRes(t, by, fs.TypeRole+" spawn-instance-busy", footprint.OwnershipTagged, footprint.ClassActive, true)
+	prof := wantRes(t, by, fs.TypeInstanceProfile+" spawn-instance-busy", footprint.OwnershipTagged, footprint.ClassActive, false)
+	role := wantRes(t, by, fs.TypeRole+" spawn-instance-busy", footprint.OwnershipTagged, footprint.ClassActive, false)
 	wantRes(t, by, fs.TypeRole+" spawn-instance-idle", footprint.OwnershipTagged, footprint.ClassLitter, true)
-	wantRes(t, by, fs.TypeQueue+" spawn-pool-run1", footprint.OwnershipTagged, footprint.ClassActive, true)
+	wantRes(t, by, fs.TypeQueue+" spawn-pool-run1", footprint.OwnershipTagged, footprint.ClassActive, false)
 	wantRes(t, by, fs.TypeBucket+" spawn-results-"+fpAcct+"-us-east-1", footprint.OwnershipTagged, footprint.ClassUserData, false)
 	wantRes(t, by, fs.TypeBucket+" spawn-staging-"+fpAcct+"-us-east-1", footprint.OwnershipTagged, footprint.ClassLitter, true)
 
@@ -414,8 +417,8 @@ func TestFootprintStackKeepsWhatItMade(t *testing.T) {
 		t.Errorf("bot stack depends_on %v, want the volume its tag names and not the other stack's key", deps(botStack))
 	}
 	// What the stack deleted, and the other type, are not its.
-	if busy := by["arn:aws:iam::"+fpAcct+":role/spawn-instance-busy"]; busy.Class != footprint.ClassActive || !busy.Deletable {
-		t.Errorf("a role the stack deleted: %s %v (%s), want it judged as before", busy.Class, busy.Deletable, busy.Reason)
+	if busy := by["arn:aws:iam::"+fpAcct+":role/spawn-instance-busy"]; busy.Class != footprint.ClassActive || busy.Deletable {
+		t.Errorf("a role the stack deleted: %s %v (%s), want it judged as before: active, and kept", busy.Class, busy.Deletable, busy.Reason)
 	}
 	// One scope at a time, as the reaper plans: the global plan holds the
 	// role, though the stack is not in it.
@@ -660,5 +663,83 @@ func TestFootprintStackTagWithTheStacksUnlisted(t *testing.T) {
 	}
 	if len(gaps) == 0 || gaps[0].Region != "us-east-1" {
 		t.Errorf("gaps %+v, want the stacks listing's", gaps)
+	}
+}
+
+// spawn#1720: a policy attached only to roles the footprint lists with it is
+// not in use of its own (residue, deletable: footprint.Execute deletes it
+// after them, and skips it if one is kept); one held by anything else, or
+// the boundary of anything, is active, so never deletable. Classing every
+// attached policy active, as before, kept spawn's spored policies through
+// every idle teardown once active was kept.
+func TestFootprintClassesAPolicyByWhatHoldsIt(t *testing.T) {
+	pol := func(name string) string { return "arn:aws:iam::" + fpAcct + ":policy/spore-host/" + name }
+	base := fpAccount(t)
+	c := NewClientFromConfig(sdkanswer.Config("us-east-1", func(service, op string, in any) (any, error) {
+		switch service + "." + op {
+		case "IAM.ListPolicies":
+			return &iam.ListPoliciesOutput{Policies: []iamtypes.Policy{
+				{Arn: aws.String(pol("spored-policy-v3")), PolicyName: aws.String("spored-policy-v3"), AttachmentCount: aws.Int32(1)},
+				{Arn: aws.String(pol("spored-policy-v4")), PolicyName: aws.String("spored-policy-v4"), AttachmentCount: aws.Int32(2)},
+				{Arn: aws.String(pol("spored-policy-v5")), PolicyName: aws.String("spored-policy-v5"), AttachmentCount: aws.Int32(2)},
+				{Arn: aws.String(pol("spored-policy-v6")), PolicyName: aws.String("spored-policy-v6"), PermissionsBoundaryUsageCount: aws.Int32(1)},
+			}}, nil
+		case "IAM.ListAttachedRolePolicies":
+			var ap []iamtypes.AttachedPolicy
+			switch aws.ToString(in.(*iam.ListAttachedRolePoliciesInput).RoleName) {
+			case "spawn-instance-idle":
+				for _, n := range []string{"spored-policy-v3", "spored-policy-v4", "spored-policy-v5"} {
+					ap = append(ap, iamtypes.AttachedPolicy{PolicyArn: aws.String(pol(n))})
+				}
+			case "calque-worker":
+				ap = []iamtypes.AttachedPolicy{{PolicyArn: aws.String(pol("spored-policy-v4"))}}
+			}
+			return &iam.ListAttachedRolePoliciesOutput{AttachedPolicies: ap}, nil
+		}
+		return base(service, op, in)
+	}))
+	rep, gaps := c.FootprintReportWithGaps(context.Background(), fpInput())
+	if len(gaps) != 0 {
+		t.Fatalf("gaps %+v", gaps)
+	}
+	by := map[string]footprint.Resource{}
+	for _, r := range rep.Resources {
+		by[r.Type+" "+r.Name] = r
+	}
+	// Only on spawn-instance-idle; and on it and on calque's role, which
+	// teardown keeps, and footprint.Execute then skips the policy.
+	wantRes(t, by, fs.TypeManagedPolicy+" spored-policy-v3", footprint.OwnershipTagged, footprint.ClassResidue, true)
+	wantRes(t, by, fs.TypeManagedPolicy+" spored-policy-v4", footprint.OwnershipTagged, footprint.ClassResidue, true)
+	// On one listed role, and one role (or user, or group) not listed.
+	r := wantRes(t, by, fs.TypeManagedPolicy+" spored-policy-v5", footprint.OwnershipTagged, footprint.ClassActive, false)
+	if !strings.Contains(r.Reason, "attached to 1 user(s), group(s) or role(s) this footprint does not list") {
+		t.Errorf("spored-policy-v5: %s", r.Reason)
+	}
+	// A boundary, whatever lists it.
+	wantRes(t, by, fs.TypeManagedPolicy+" spored-policy-v6", footprint.OwnershipTagged, footprint.ClassActive, false)
+
+	// Planned alone, as the reaper plans the global scope: the policy on
+	// calque's role is skipped behind it; the one only spawn's idle role
+	// holds goes after it.
+	var global []footprint.Resource
+	for _, r := range rep.Resources {
+		if r.Region == fs.RegionGlobal {
+			global = append(global, r)
+		}
+	}
+	plan, err := footprint.NewPlan(fs.Tool, fs.Patterns, global)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := footprint.Execute(context.Background(), plan, footprint.ModeReport, passDeleter{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]footprint.Outcome{}
+	for _, a := range res.Actions {
+		got[a.Name] = a.Outcome
+	}
+	if got["spored-policy-v3"] != footprint.OutcomeWouldDelete || got["spored-policy-v4"] != footprint.OutcomeSkipped {
+		t.Errorf("spored-policy-v3 %s, spored-policy-v4 %s: want would-delete, and skipped behind calque's role", got["spored-policy-v3"], got["spored-policy-v4"])
 	}
 }

@@ -30,17 +30,26 @@
 //
 // footprint.Deletable lets an active resource through: the idle backstop
 // (spawn#1654) only plans a teardown once nothing is active. This is also
-// the human path, run on demand, so Describe re-derives "in use" from the
-// live account for every resource, with the same checks the footprint uses,
-// and Delete refuses one Describe found in use, with an error wrapping
-// ErrInUse. A step refused that way is never deleted, and footprint.Execute
-// skips everything it depends on.
+// the human path, run on demand, so spawn keeps what is in use itself
+// (spawn#1720), at the re-check, in report mode as in reap mode:
+//
+//   - Describe refuses a resource the plan classes active, without reading
+//     it: a plan that kept it keeps it (footprintspawn.Deletable);
+//   - Describe re-derives "in use" from the live account for every other
+//     resource, with the same checks the footprint uses, and refuses one in
+//     use now: what became active since the plan was made is kept too.
+//
+// Each refusal is an error wrapping ErrInUse, so footprint.Execute records
+// the step failed, never deletes it, and skips everything it depends on;
+// Settle then labels it kept or refused, with why. Delete still refuses one
+// Describe found in use, as a backstop.
 package teardown
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -64,8 +73,82 @@ import (
 	"github.com/spore-host/spawn/pkg/taskproto"
 )
 
-// ErrInUse is wrapped by Delete for a resource its Describe found in use.
+// ErrInUse is wrapped by Describe's refusal of a resource that is in use, or
+// that the plan classes active, and by Delete's of one found in use.
 var ErrInUse = errors.New("in use")
+
+// inUseError is Describe's refusal: planned when the plan classes the
+// resource active, else found in use at the re-check. It wraps ErrInUse.
+type inUseError struct {
+	name, why string
+	planned   bool
+}
+
+func (e *inUseError) Error() string {
+	if e.planned {
+		return fmt.Sprintf("kept %s: %v: the plan classes it active (%s)", e.name, ErrInUse, e.why)
+	}
+	return fmt.Sprintf("kept %s: %v: %s", e.name, ErrInUse, e.why)
+}
+
+func (e *inUseError) Unwrap() error { return ErrInUse }
+
+// Settle relabels the steps of res that were kept because they are in use.
+// footprint.Execute records a refusal wrapping ErrInUse as failed, with the
+// reason "re-check failed" and the why only in Err, which the JSON result
+// leaves out. Settle makes one the plan classed active kept, with the plan's
+// reason, as footprint.Execute labels whatever else the plan keeps; one found
+// in use refused, with why; and clears its Err. A step skipped because it
+// waited on one says it waited on a kept or refused step. Nothing else
+// changes: what Execute deleted, kept or skipped stays as it was.
+func Settle(res *footprint.Result) {
+	// footprint.Execute's reason for a step whose Describe failed.
+	const reCheckFailed = "re-check failed"
+	if res == nil {
+		return
+	}
+	relabeled := map[string]footprint.Outcome{}
+	for i := range res.Actions {
+		a := &res.Actions[i]
+		if a.Outcome != footprint.OutcomeFailed || !errors.Is(a.Err, ErrInUse) {
+			continue
+		}
+		var iu *inUseError
+		switch {
+		case errors.As(a.Err, &iu) && iu.planned:
+			a.Outcome, a.Reason = footprint.OutcomeKept, iu.why
+		case errors.As(a.Err, &iu):
+			a.Outcome, a.Reason = footprint.OutcomeRefused, "in use at the re-check: "+iu.why
+		default:
+			// Another Deleter's refusal (pkg/lastmilespawn's), or Delete's:
+			// the error Execute wrapped it in names the step.
+			at, why := "the delete", a.Err
+			if a.Reason == reCheckFailed {
+				at = "the re-check"
+			}
+			if u := errors.Unwrap(a.Err); u != nil {
+				why = u
+			}
+			a.Outcome, a.Reason = footprint.OutcomeRefused, "in use at "+at+": "+why.Error()
+		}
+		a.Err = nil
+		relabeled[a.ARN] = a.Outcome
+	}
+	// footprint.Execute's reason for a skipped step: "<ARN> depends on it
+	// and was <outcome>", naming the first step it waited on.
+	const waited = " depends on it and was "
+	for i := range res.Actions {
+		a := &res.Actions[i]
+		if a.Outcome != footprint.OutcomeSkipped {
+			continue
+		}
+		if arn, ok := strings.CutSuffix(a.Reason, waited+string(footprint.OutcomeFailed)); ok {
+			if o, ok := relabeled[arn]; ok {
+				a.Reason = arn + waited + string(o)
+			}
+		}
+	}
+}
 
 // Options configures New.
 type Options struct {
@@ -145,7 +228,7 @@ func buildDeleter(cfg aws.Config, opts Options) *deleter {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	d := &deleter{cfg: cfg, opts: opts, client: spawnaws.NewClientFromConfig(cfg), seen: map[string]seen{}}
+	d := &deleter{cfg: cfg, opts: opts, client: spawnaws.NewClientFromConfig(cfg), seen: map[string]seen{}, releasing: map[string][]string{}}
 	if d.opts.Workers == nil {
 		d.opts.Workers = d.defaultWorkers
 	}
@@ -169,6 +252,13 @@ type deleter struct {
 
 	mu   sync.Mutex
 	seen map[string]seen
+	// releasing are the roles the last re-check found not in use and that
+	// no Delete has been called for since: each one's planned attached
+	// policies (its DependsOn). Only report mode leaves one here when its
+	// policies are re-checked, footprint.Execute ordering every role before
+	// the policies it depends on and skipping them unless it is removed
+	// (describePolicy).
+	releasing map[string][]string
 
 	// The workers, read once per teardown. A mutex rather than a sync.Once:
 	// the IAM inventory's call graph (internal/iamcoverage) cannot tell one
@@ -181,8 +271,9 @@ type deleter struct {
 }
 
 // typed adapts one type's describe and delete to footprint.Deleter. describe
-// returns the live resource and what Delete needs; typed records it, and sets
-// the live class to active when it is in use.
+// returns the live resource and what Delete needs; typed records it, sets the
+// live class to active when it is in use, and refuses it then (the package
+// documentation's "Nothing in use is deleted").
 type typed struct {
 	d        *deleter
 	describe func(ctx context.Context, r footprint.Resource) (footprint.Resource, seen, error)
@@ -193,12 +284,33 @@ func (t typed) Describe(ctx context.Context, r footprint.Resource) (footprint.Re
 	if err := t.d.checkAccount(r); err != nil {
 		return footprint.Resource{}, err
 	}
+	if r.Class == footprint.ClassActive {
+		// Kept as planned, unread: footprint.Deletable passed it, which
+		// footprintspawn.Deletable does not.
+		why := r.Reason
+		if why == "" {
+			why = fs.ActiveKept
+		}
+		return footprint.Resource{}, &inUseError{name: r.Name, why: why, planned: true}
+	}
 	live, s, err := t.describe(ctx, r)
 	if err != nil {
 		return footprint.Resource{}, err
 	}
-	if s.inUse != "" && live.Class == "" {
-		live.Class = footprint.ClassActive
+	if r.Type == fs.TypeRole {
+		t.d.mu.Lock()
+		if s.inUse == "" {
+			t.d.releasing[r.ARN] = r.DependsOn
+		} else {
+			delete(t.d.releasing, r.ARN)
+		}
+		t.d.mu.Unlock()
+	}
+	if s.inUse != "" {
+		if live.Class == "" {
+			live.Class = footprint.ClassActive
+		}
+		return live, &inUseError{name: r.Name, why: s.inUse}
 	}
 	// Ownership from what the account says now, by the footprint's own
 	// rule: a resource that has since gained another tool's tag, or that
@@ -218,6 +330,9 @@ func (t typed) Delete(ctx context.Context, r footprint.Resource) error {
 	t.d.mu.Lock()
 	s, ok := t.d.seen[r.ARN]
 	delete(t.d.seen, r.ARN)
+	// Deleted, or failed and so keeping its policies (they are skipped):
+	// either way none of them is re-checked as released by it.
+	delete(t.d.releasing, r.ARN)
 	t.d.mu.Unlock()
 	switch {
 	case !ok:
@@ -398,7 +513,33 @@ func (d *deleter) describeSecurityGroup(ctx context.Context, r footprint.Resourc
 	if aws.ToString(g.GroupName) == "default" {
 		s.inUse = "a VPC's default group"
 	}
+	if s.inUse == "" && isEgressGroup(aws.ToString(g.GroupName)) {
+		// Delete's own refusal, made at the re-check: the proxy's group
+		// names the clients group, which no network interface need carry
+		// while the proxy runs.
+		s.inUse = egressProxyThere(ctx, ec, s.vpcID)
+	}
 	return footprint.Resource{Name: aws.ToString(g.GroupName), Tags: tagMap(g.Tags)}, s, nil
+}
+
+// egressProxyThere is why vpcID's egress proxy keeps its groups, or "": an
+// instance tagged as its proxy that the egress proxy's own teardown would
+// have to end, wait for or refuse (deploy.PlanDelete), as deleteSecurityGroup
+// refuses at the delete.
+func egressProxyThere(ctx context.Context, ec *ec2.Client, vpcID string) string {
+	inv, err := deploy.Inventory(ctx, ec, vpcID, deploy.Want{})
+	if err != nil {
+		return "the VPC's egress proxy could not be read: " + err.Error()
+	}
+	for _, v := range inv {
+		if v.VPCID != vpcID {
+			continue
+		}
+		if p := deploy.PlanDelete(v); len(p.Terminate)+len(p.Await)+len(p.Refused) > 0 {
+			return "the VPC's egress proxy is still there"
+		}
+	}
+	return ""
 }
 
 func (d *deleter) deleteSecurityGroup(ctx context.Context, r footprint.Resource, s seen) error {
@@ -640,10 +781,32 @@ func (d *deleter) describePolicy(ctx context.Context, r footprint.Resource) (foo
 		tags[aws.ToString(t.Key)] = aws.ToString(t.Value)
 	}
 	var s seen
-	if n := aws.ToInt32(got.Policy.AttachmentCount) + aws.ToInt32(got.Policy.PermissionsBoundaryUsageCount); n > 0 {
-		s.inUse = fmt.Sprintf("attached to, or the boundary of, %d role(s)", n)
+	attached, boundary := aws.ToInt32(got.Policy.AttachmentCount), aws.ToInt32(got.Policy.PermissionsBoundaryUsageCount)
+	switch outside := attached - min(d.released(r.ARN), attached); {
+	case boundary > 0:
+		s.inUse = fmt.Sprintf("the permissions boundary of %d user(s) or role(s)", boundary)
+	case outside > 0:
+		s.inUse = fmt.Sprintf("attached to %d user(s), group(s) or role(s) this teardown does not remove first", outside)
 	}
 	return footprint.Resource{Name: aws.ToString(got.Policy.PolicyName), Tags: tags}, s, nil
+}
+
+// released is how many of the roles in releasing list policy attached: in
+// report mode, the attachments the roles it depends on would take with them
+// (footprint.Execute re-checks a policy only once every role that depends on
+// it is removed, or would be). In reap mode there are none by then: each of
+// those roles has been deleted (and Delete forgets it), and IAM no longer
+// counts its attachment.
+func (d *deleter) released(policy string) int32 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var n int32
+	for _, deps := range d.releasing {
+		if slices.Contains(deps, policy) {
+			n++
+		}
+	}
+	return n
 }
 
 func (d *deleter) deletePolicy(ctx context.Context, r footprint.Resource, _ seen) error {

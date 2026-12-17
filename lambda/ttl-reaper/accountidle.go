@@ -29,6 +29,7 @@ import (
 	"github.com/spore-host/spawn/pkg/reaperconfig"
 	"github.com/spore-host/spawn/pkg/scheduler"
 	"github.com/spore-host/spawn/pkg/tagprefix"
+	"github.com/spore-host/spawn/pkg/teardown"
 )
 
 // The account-idle sweep (spawn#1654, part of the leave-no-trace epic
@@ -972,6 +973,8 @@ func (r *reaper) reportScope(ctx context.Context, acct account, scope string, fp
 	}
 	// Report mode, always: reap is spawn#1657.
 	res, err := footprint.Execute(ctx, plan, footprint.ModeReport, fp.deleter, lease)
+	// What the re-check kept as in use, labelled kept or refused, with why.
+	teardown.Settle(res)
 	if res == nil {
 		log.Printf("account-idle: account=%s region=%s: execute: %v", acct.accountID, scope, err)
 		return false

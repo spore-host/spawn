@@ -59,11 +59,13 @@ type FootprintInput struct {
 // keep a resource from being deleted (spawn#1684): a resource that is kept and
 // so keeps what it depends on (footprint.Execute skips those), the dependency
 // links themselves, the owner of what it made (a CloudFormation stack), or the
-// evidence that something is in use. An in-use row is no protection on its
-// own: footprint.Deletable lets an active resource through, because the idle
-// backstop plans only once nothing is active. A plan built without the listing
-// has a blind spot, so the account-idle sweep holds the scope instead of
-// planning it.
+// evidence that something is in use. spawn keeps an active row
+// (footprintspawn.Deletable, spawn#1720), and so classes in use whatever it
+// could not show unused; but footprint.Deletable alone lets an active
+// resource through, because the idle backstop plans only once nothing is
+// active, so the evidence stays a gap. A plan built without the listing has a
+// blind spot, so the account-idle sweep holds the scope instead of planning
+// it.
 //
 // Every gap is also one of the report's Warnings. A warning that is not a gap
 // leaves out only rows that keep nothing (a kind the plan never deletes and
@@ -141,6 +143,7 @@ func (c *Client) footprintReport(ctx context.Context, in FootprintInput) (*footp
 
 	b.enrichEC2(ctx, in.Regions)
 	b.enrichIAM(ctx)
+	b.markPolicies()
 	b.enrichBuckets(ctx)
 	b.enrichControlPlaneTags(ctx)
 	b.markInUse(ctx, in.Regions)
@@ -243,7 +246,13 @@ type fpBuilder struct {
 	// What the IAM and bucket passes need beyond the resource itself.
 	profileRoles map[string][]string // profile ARN -> role ARNs
 	bucketRegion map[string]string
+	// policyUse is each listed policy's attachments, by ARN (markPolicies).
+	policyUse map[string]policyUse
 }
+
+// policyUse is what IAM counts of a managed policy's use: the users, groups
+// and roles it is attached to, and the roles it is the boundary of.
+type policyUse struct{ attached, boundary int32 }
 
 // warn records a failure that leaves no blind spot in a plan: see
 // FootprintGap for which those are.
@@ -482,11 +491,54 @@ func (b *fpBuilder) scanPolicies(ctx context.Context) {
 				tags = map[string]string{}
 				b.warn(fmt.Sprintf("iam policy %s: tags: %v (reading them needs iam:ListPolicyTags)", arn, err))
 			}
-			f := b.add(footprint.Resource{ARN: arn, Type: fs.TypeManagedPolicy, Region: fs.RegionGlobal,
+			b.add(footprint.Resource{ARN: arn, Type: fs.TypeManagedPolicy, Region: fs.RegionGlobal,
 				Name: aws.ToString(pol.PolicyName), Tags: tags})
-			if n := aws.ToInt32(pol.AttachmentCount) + aws.ToInt32(pol.PermissionsBoundaryUsageCount); n > 0 {
-				f.InUse = fmt.Sprintf("attached to, or the boundary of, %d role(s)", n)
+			if b.policyUse == nil {
+				b.policyUse = map[string]policyUse{}
 			}
+			b.policyUse[arn] = policyUse{attached: aws.ToInt32(pol.AttachmentCount), boundary: aws.ToInt32(pol.PermissionsBoundaryUsageCount)}
+		}
+	}
+}
+
+// markPolicies classes each listed policy by what holds it (spawn#1720),
+// once enrichIAM has read every role's attached policies into its DependsOn.
+//
+// A policy that is the boundary of anything, or is attached to more than the
+// roles this footprint lists with it attached (a user, a group, a role it
+// does not list), is in use by something teardown cannot see or remove:
+// active, so kept. One attached only to roles listed here is not in use of
+// its own: each of those roles depends on it, so footprint.Execute deletes
+// it only after every one of them is gone, and skips it when one is kept.
+// Classing it active would keep it even then, and leave every spored policy
+// behind an idle teardown.
+//
+// A role whose attached policies could not be listed is a gap (enrichIAM),
+// and counts here as not listing the policy: more of it is outside, never
+// less.
+func (b *fpBuilder) markPolicies() {
+	listed := map[string]int32{}
+	for _, i := range b.ofType(fs.TypeRole, "") {
+		seen := map[string]bool{}
+		for _, p := range b.res[i].DependsOn {
+			if !seen[p] {
+				seen[p] = true
+				listed[p]++
+			}
+		}
+	}
+	for arn, u := range b.policyUse {
+		f := b.facts[arn]
+		if f == nil {
+			continue
+		}
+		switch outside := u.attached - listed[arn]; {
+		case u.boundary > 0:
+			f.InUse = fmt.Sprintf("the permissions boundary of %d user(s) or role(s)", u.boundary)
+		case outside > 0:
+			f.InUse = fmt.Sprintf("attached to %d user(s), group(s) or role(s) this footprint does not list", outside)
+		case u.attached > 0:
+			f.Residue = fmt.Sprintf("attached only to %d role(s) listed here, which teardown removes first", u.attached)
 		}
 	}
 }
@@ -979,8 +1031,8 @@ func (b *fpBuilder) enrichEC2(ctx context.Context, regions []string) {
 				}
 			}
 			if err != nil {
-				// A gap: the groups are classed active, which
-				// footprint.Deletable does not keep.
+				// A gap: the groups are classed active, which spawn's
+				// teardown keeps but footprint.Deletable alone does not.
 				b.gap(region, fmt.Sprintf("%s: network interfaces: %v (reading them needs ec2:DescribeNetworkInterfaces)", region, err))
 			}
 		}
@@ -1329,8 +1381,9 @@ func (b *fpBuilder) markInUse(ctx context.Context, scanned []string) {
 	}
 	if err != nil {
 		// A gap: the profiles, roles and pool queues are classed active,
-		// which footprint.Deletable does not keep. In the global plan, and
-		// the plan of each region holding one of the queues.
+		// which spawn's teardown keeps but footprint.Deletable alone does
+		// not. In the global plan, and the plan of each region holding one
+		// of the queues.
 		why := "the instances that may use it could not all be read: " + err.Error()
 		w := "instances in every enabled region: " + err.Error()
 		b.gap(fs.RegionGlobal, w)
