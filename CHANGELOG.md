@@ -21,6 +21,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   changes. To deploy, update the reaper's Lambda code: the operated
   reaper's SAM stack, and `spawn reaper deploy` for a self-hosted one.
 
+### Fixed
+
+- **`spawn sweep resume --detach` (and `spawn resume --detach`) now marks
+  spawn active in the lifecycle lease before it restarts the sweep**
+  (#1675). A detached launch already marked every region its members
+  launch in, and global, before invoking the sweep orchestrator. The resume
+  didn't. It resumes a `FAILED` or `CANCELLED` sweep, which the TTL
+  reaper's account-idle sweep counts as finished, so an idle teardown of a
+  region could run while the orchestrator relaunched members there. Now the
+  resume marks, in the compute account, the sweep's region, each region it
+  had members or queued members in, each egress proxy's region, every
+  region its uploaded params name when they can be read, and global.
+  - **Order:** first the checks that only read. A resume in an account
+    `SpawnSweepCrossAccountRole` may never be in is refused, as a detached
+    launch is, and so is one whose instance profile is gone and can't be
+    re-created. Neither writes anything, not even the lease. Then the
+    mark. Then the role and the profile are checked again and re-created
+    if they're gone, because the mark can wait for a teardown. Then the
+    orchestrator is invoked.
+  - A resume that stops after the mark (the role or profile is gone after
+    the wait and can't be re-created) leaves spawn marked active for up to
+    an hour, as a launch that fails after its mark does. That only delays
+    an idle teardown of those regions.
+  - **What you'll notice:** usually nothing. If a teardown holds the lease
+    in one of those regions, the resume waits for it, up to 10 minutes,
+    and says so on stderr after 30 seconds, as a launch does.
+  - A mark that fails (most often, your IAM lacks the lease actions) is
+    logged to `~/.spawn/spawn.log` and the resume goes on, as a launch
+    does.
+  - With credentials for another account than the sweep's, the resume
+    marks nothing, logs why, and goes on as before.
+  - If the role is missing and spawn can't create it, the resume now says
+    to run `spawn sweep setup` with credentials that may create the role,
+    then `spawn resume --sweep-id <id> --detach`. It no longer points at
+    `--no-detach`, which a detached sweep can't resume with.
+  - No IAM changes: the resume needs the lease actions the
+    `spore-host/spawn-user-lifecycle` policy already grants, and
+    `spawn sweep resume` could already call them.
+  - `spawn schedule pause` and `spawn schedule resume` work as before.
+    Internally they now make separate EventBridge writes, so a test can
+    tell a write that makes a schedule fire from one that stops it.
+    `spawn schedule resume` and `spawn pipeline launch` don't mark the
+    lease yet either: #1722 and #1721.
+
 ## [0.173.0] - 2026-12-16
 
 ### Changed

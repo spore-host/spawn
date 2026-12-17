@@ -167,6 +167,16 @@ func (t resumeProfileTarget) spawnCreated() bool {
 //
 // Every check runs before any IAM write, so a refusal changes nothing.
 func ensureResumeProfiles(ctx context.Context, e resumeProfileEnsurer, rec *SweepIAMRole, paramFile string, configs []*aws.LaunchConfig) error {
+	recreate, err := checkResumeProfiles(ctx, e, rec, paramFile, configs)
+	if err != nil {
+		return err
+	}
+	return recreateResumeProfiles(ctx, e, recreate)
+}
+
+// checkResumeProfiles is ensureResumeProfiles's checks, which only read: the
+// profiles that are gone and are to be re-created, or the refusal.
+func checkResumeProfiles(ctx context.Context, e resumeProfileEnsurer, rec *SweepIAMRole, paramFile string, configs []*aws.LaunchConfig) ([]resumeProfileTarget, error) {
 	byName := map[string]resumeProfileTarget{}
 	for _, cfg := range configs {
 		name := cfg.IamInstanceProfile
@@ -200,17 +210,22 @@ func ensureResumeProfiles(ctx context.Context, e resumeProfileEnsurer, rec *Swee
 		}
 		ready, err := e.InstanceProfileReady(ctx, n)
 		if err != nil {
-			return fmt.Errorf("check instance profile %s before resuming: %w", n, err)
+			return nil, fmt.Errorf("check instance profile %s before resuming: %w", n, err)
 		}
 		if ready {
 			continue
 		}
 		if err := canRecreate(t); err != nil {
-			return err
+			return nil, err
 		}
 		recreate = append(recreate, t)
 	}
+	return recreate, nil
+}
 
+// recreateResumeProfiles re-creates the profiles checkResumeProfiles found
+// gone.
+func recreateResumeProfiles(ctx context.Context, e resumeProfileEnsurer, recreate []resumeProfileTarget) error {
 	for _, t := range recreate {
 		var got string
 		var err error
@@ -352,25 +367,52 @@ type resumeProfileError struct{ err error }
 func (e *resumeProfileError) Error() string { return e.err.Error() }
 func (e *resumeProfileError) Unwrap() error { return e.err }
 
-// ensureDetachedResumeProfile re-creates a detached sweep's CLI IAM profile, from
-// the record launchSweepDetached wrote, if it has been deleted since (#1385).
-// The orchestrator launches with the profile named in the uploaded params, which
-// it cannot create; without a record (a sweep launched before #1385, or from
-// another machine) the profile cannot be checked, and that is said.
-func ensureDetachedResumeProfile(ctx context.Context, sweepID string, client func(context.Context) (resumeProfileEnsurer, error)) error {
+// detachedResumeProfile is a detached sweep's CLI IAM profile, from the
+// record launchSweepDetached wrote (#1385), as checkDetachedResumeProfile
+// found it. The orchestrator launches with the profile named in the uploaded
+// params, which it cannot create.
+type detachedResumeProfile struct {
+	e   resumeProfileEnsurer
+	rec *SweepIAMRole
+}
+
+// checkDetachedResumeProfile is ensureDetachedResumeProfile's checks, which
+// only read: it refuses a resume whose profile is gone and cannot be rebuilt
+// from the record. Without a record (a sweep launched before #1385, or from
+// another machine) the profile cannot be checked, that is said, and the
+// profile is nil, and nil to ensure.
+func checkDetachedResumeProfile(ctx context.Context, sweepID string, client func(context.Context) (resumeProfileEnsurer, error)) (*detachedResumeProfile, error) {
 	rec, err := loadDetachedIAMRecord(sweepID)
 	if err != nil {
-		return fmt.Errorf("read the sweep's IAM record: %w", err)
+		return nil, fmt.Errorf("read the sweep's IAM record: %w", err)
 	}
 	if rec == nil {
 		fmt.Fprintf(os.Stderr, "ℹ️  No local IAM record for this sweep (launched before spawn recorded one, or from another machine).\n"+
 			"   If it used a spawn-instance-* profile that has since been deleted, its launches will fail.\n\n")
-		return nil
+		return nil, nil
 	}
 	e, err := client(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to initialize AWS client: %w", err)
+		return nil, fmt.Errorf("failed to initialize AWS client: %w", err)
 	}
-	cfg := &aws.LaunchConfig{IamInstanceProfile: rec.Profile}
-	return ensureResumeProfiles(ctx, e, rec, "the sweep's uploaded parameters", []*aws.LaunchConfig{cfg})
+	p := &detachedResumeProfile{e: e, rec: rec}
+	if _, err := checkResumeProfiles(ctx, e, rec, p.source(), p.configs()); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func (p *detachedResumeProfile) source() string { return "the sweep's uploaded parameters" }
+func (p *detachedResumeProfile) configs() []*aws.LaunchConfig {
+	return []*aws.LaunchConfig{{IamInstanceProfile: p.rec.Profile}}
+}
+
+// ensureDetachedResumeProfile re-creates the profile p, if it has been deleted
+// since the sweep launched, or since checkDetachedResumeProfile looked: it
+// checks again first.
+func ensureDetachedResumeProfile(ctx context.Context, p *detachedResumeProfile) error {
+	if p == nil {
+		return nil
+	}
+	return ensureResumeProfiles(ctx, p.e, p.rec, p.source(), p.configs())
 }

@@ -4,14 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"slices"
 	"sort"
 	"time"
 
+	sdkaws "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/spf13/cobra"
 	"github.com/spore-host/spawn/pkg/aws"
 	spawnconfig "github.com/spore-host/spawn/pkg/config"
+	"github.com/spore-host/spawn/pkg/lifecyclemark"
 	"github.com/spore-host/spawn/pkg/platform"
 	"github.com/spore-host/spawn/pkg/progress"
 	"github.com/spore-host/spawn/pkg/sweep"
@@ -593,22 +596,52 @@ func resumeSweepDetached(ctx context.Context, sweepID string) error {
 	// re-invoked. The params are read (best-effort), not rewritten.
 	// In the compute account, where the members launch (#1538).
 	computeClient := func(ctx context.Context) (*aws.Client, error) { return newComputeClient(ctx, "") }
-	if err := detachedResumeRecheck(ctx, cfg, state, resumeAllowMissingEndpoints, computeClient, os.Stderr); err != nil {
+	params, err := detachedResumeRecheck(ctx, cfg, state, resumeAllowMissingEndpoints, computeClient, os.Stderr)
+	if err != nil {
 		return err
 	}
 
+	// Every refusal that can be decided before the lease's mark is decided
+	// before it, with reads only (spawn#1675 review). A mark has no undo: a
+	// resume that stops after it leaves spawn marked active, holding off an
+	// idle teardown for the hour a pulse lasts, while nothing runs.
+	//
 	// The orchestrator relaunches through SpawnSweepCrossAccountRole: the same
-	// check a detached launch makes, before anything is re-created or
-	// re-invoked (#1535).
-	if err := requireDetachedSweepRole(ctx, state.AWSAccountID); err != nil {
+	// account-boundary check a detached launch makes first (#1535, #1583). A
+	// resume with credentials for an account the role may never be in, or
+	// trust, writes nothing there, not even the lease.
+	role, err := checkResumedSweepRole(ctx, state.AWSAccountID, sweepID)
+	if err != nil {
+		return err
+	}
+	// The CLI IAM flags' profile may have been deleted as idle since the sweep
+	// last ran (#1385). One that is gone and cannot be rebuilt refuses here.
+	profileClient := func(ctx context.Context) (resumeProfileEnsurer, error) { return computeClient(ctx) }
+	profile, err := checkDetachedResumeProfile(ctx, sweepID, profileClient)
+	if err != nil {
 		return err
 	}
 
-	// The CLI IAM flags' profile may have been deleted as idle since the sweep
-	// last ran (#1385): re-create it before the orchestrator launches with it.
-	if err := ensureDetachedResumeProfile(ctx, sweepID, func(ctx context.Context) (resumeProfileEnsurer, error) {
-		return computeClient(ctx)
-	}); err != nil {
+	// Leave no trace (spawn#1675): mark spawn active in the compute account,
+	// in every region the orchestrator may launch in and globally, before
+	// anything is re-created or it is re-invoked. A sweep resumed here may be
+	// FAILED or CANCELLED, which the reaper's account-idle sweep counts as
+	// finished, so without the mark nothing would make the relaunches wait
+	// for a teardown of those regions, or a teardown wait for them.
+	if markCfg, scopes := detachedResumeLeaseScopes(ctx, state, params, computeClient); len(scopes) > 0 {
+		lifecyclemark.Mark(ctx, markCfg, scopes...)
+	}
+
+	// After the mark, not before: a mark waits (up to lifecycle's 10 minutes)
+	// for a teardown that holds the lease, and the role or the profile may be
+	// gone after that wait: a teardown reaps idle spawn-instance-* profiles
+	// (the role is not in its footprint today, but the order holds if it
+	// joins). Each is re-created if it is gone. A failure here is the one kind
+	// that leaves the pulse, as a launch that fails after its mark does.
+	if err := ensureResumedSweepRole(ctx, role, sweepID); err != nil {
+		return err
+	}
+	if err := ensureDetachedResumeProfile(ctx, profile); err != nil {
 		return err
 	}
 
@@ -623,6 +656,83 @@ func resumeSweepDetached(ctx context.Context, sweepID string) error {
 	fmt.Fprintf(os.Stderr, "   Check status: spawn status --sweep-id %s\n\n", sweepID)
 
 	return nil
+}
+
+// detachedResumeLeaseScopes is what resuming the detached sweep rec marks in
+// the lifecycle lease (spawn#1675), and the compute config to mark it with:
+// detachedResumeRegions and ScopeGlobal, as launchSweepDetached marks its
+// regions and global before the orchestrator first launches. params are the
+// sweep's uploaded params, nil when they could not be read.
+//
+// The members launch in the record's account. Credentials for another
+// account cannot mark that account's lease (checkResumedSweepRole has
+// already said whose they are), so then nothing is marked, and spawn's
+// diagnostic log says so, as it does for a failed mark: the lease never
+// stops a launch, and never prints to the user.
+func detachedResumeLeaseScopes(ctx context.Context, rec *sweep.SweepRecord, params *ParamFileFormat,
+	computeClient func(context.Context) (*aws.Client, error)) (sdkaws.Config, []string) {
+	client, err := computeClient(ctx)
+	if err != nil {
+		log.Printf("lifecyclemark: not marking spawn active for resumed sweep %s: no compute credentials (%v). "+
+			"The orchestrator relaunches unmarked, not fenced from an idle teardown.", rec.SweepID, err)
+		return sdkaws.Config{}, nil
+	}
+	if rec.AWSAccountID != "" {
+		account, err := client.GetAccountID(ctx)
+		if err != nil || account != rec.AWSAccountID {
+			why := fmt.Sprintf("these credentials are for account %s", account)
+			if err != nil {
+				why = fmt.Sprintf("their account could not be read (%v)", err)
+			}
+			log.Printf("lifecyclemark: not marking spawn active for resumed sweep %s: its members launch in account %s, "+
+				"and %s. The orchestrator relaunches there unmarked, not fenced from an idle teardown.", rec.SweepID, rec.AWSAccountID, why)
+			return sdkaws.Config{}, nil
+		}
+	}
+	return client.Config(), append(detachedResumeRegions(rec, params), lifecyclemark.ScopeGlobal)
+}
+
+// detachedResumeRegions is every region the orchestrator may launch in when
+// the detached sweep rec is resumed: the record's own region (where a
+// single-region sweep's members go), each multi-region queue's, each
+// recorded member's, each egress proxy's (the orchestrator ensures the proxy
+// before it launches), and, when its uploaded params could be read, every
+// region they name (sweepRegions, which the launch marked). Sorted, without
+// duplicates.
+//
+// It is a superset of where the pending members go, as resolveResumeRegions
+// is for a foreground resume: the params are read best-effort, so the
+// record's regions must stand without them, and marking a region nothing
+// relaunches in only keeps it in use for the hour a mark lasts.
+func detachedResumeRegions(rec *sweep.SweepRecord, params *ParamFileFormat) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(r string) {
+		if r != "" && !seen[r] {
+			seen[r] = true
+			out = append(out, r)
+		}
+	}
+	add(rec.Region)
+	for r := range rec.RegionStatus {
+		add(r)
+	}
+	for _, inst := range rec.Instances {
+		add(inst.Region)
+	}
+	for _, p := range rec.EgressProxies {
+		add(p.Region)
+	}
+	if params != nil {
+		for _, r := range sweepRegions(params, "") {
+			add(r)
+		}
+		if r, ok := params.Defaults["region"].(string); ok {
+			add(r)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // resumeRegionSet is where a resumed sweep's instances live: the region of

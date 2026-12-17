@@ -523,7 +523,7 @@ func TestDetachedResumeWarnsOfBPAWhenParamsUnreadable(t *testing.T) {
 
 	var out bytes.Buffer
 	rec := &sweep.SweepRecord{TotalParams: 5, NextToLaunch: 2, Region: "us-east-1", S3ParamsKey: "s3://k"}
-	if err := detachedResumeRecheck(context.Background(), awssdk.Config{}, rec, false, c.newClient, &out); err != nil {
+	if _, err := detachedResumeRecheck(context.Background(), awssdk.Config{}, rec, false, c.newClient, &out); err != nil {
 		t.Fatalf("refused: %v", err)
 	}
 	for _, w := range []string{"skipped re-checking", "VPC Block Public Access is block-ingress in us-east-1", "retires at boot", "Resuming anyway"} {
@@ -538,7 +538,7 @@ func TestDetachedResumeWarnsOfBPAWhenParamsUnreadable(t *testing.T) {
 		"us-west-2": {NextToLaunch: []int{1}}, "eu-west-1": {NextToLaunch: []int{2}}, "ap-south-1": {NextToLaunch: []int{3}},
 		"sa-east-1": {}, // nothing left to launch: not read
 	}}
-	if err := detachedResumeRecheck(context.Background(), awssdk.Config{}, rec, false, c.newClient, &out); err != nil {
+	if _, err := detachedResumeRecheck(context.Background(), awssdk.Config{}, rec, false, c.newClient, &out); err != nil {
 		t.Fatalf("refused: %v", err)
 	}
 	if got := strings.Join(read, ","); got != "ap-south-1,eu-west-1,us-west-2" {
@@ -551,7 +551,7 @@ func TestDetachedResumeWarnsOfBPAWhenParamsUnreadable(t *testing.T) {
 
 	// A sweep with nothing left names no region and makes no client.
 	c.clients = 0
-	if err := detachedResumeRecheck(context.Background(), awssdk.Config{}, &sweep.SweepRecord{TotalParams: 5, NextToLaunch: 5, Region: "us-east-1"}, false, c.newClient, io.Discard); err != nil || c.clients != 0 {
+	if _, err := detachedResumeRecheck(context.Background(), awssdk.Config{}, &sweep.SweepRecord{TotalParams: 5, NextToLaunch: 5, Region: "us-east-1"}, false, c.newClient, io.Discard); err != nil || c.clients != 0 {
 		t.Errorf("nothing pending: err %v, %d clients; want none", err, c.clients)
 	}
 }

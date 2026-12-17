@@ -534,48 +534,57 @@ func runSchedulePause(cmd *cobra.Command, args []string) error {
 	ctx := cmd.Context()
 	scheduleID := args[0]
 
-	return updateScheduleStatusCmd(ctx, scheduleID, scheduler.ScheduleStatusPaused)
+	schedulerClient, err := scheduleStatusClient(ctx, scheduleID, "Pausing")
+	if err != nil {
+		return err
+	}
+	if err := schedulerClient.PauseSchedule(ctx, scheduleID); err != nil {
+		return fmt.Errorf("failed to update schedule status: %w", err)
+	}
+	fmt.Fprintf(os.Stderr, "✅ Schedule %s successfully!\n\n", scheduler.ScheduleStatusPaused)
+	return nil
 }
 
+// runScheduleResume re-enables a paused schedule, which then fires again.
+// Its own path, not the pause's: a write that makes a schedule fire is held
+// to the lifecycle lease (TestEveryOrchestratorHandoffMarksTheLease in
+// internal/iamcoverage), and one that stops it is not.
 func runScheduleResume(cmd *cobra.Command, args []string) error {
 	ctx := cmd.Context()
 	scheduleID := args[0]
 
-	return updateScheduleStatusCmd(ctx, scheduleID, scheduler.ScheduleStatusActive)
+	schedulerClient, err := scheduleStatusClient(ctx, scheduleID, "Resuming")
+	if err != nil {
+		return err
+	}
+	if err := schedulerClient.ResumeSchedule(ctx, scheduleID); err != nil {
+		return fmt.Errorf("failed to update schedule status: %w", err)
+	}
+	fmt.Fprintf(os.Stderr, "✅ Schedule %s successfully!\n\n", scheduler.ScheduleStatusActive)
+	return nil
 }
 
-func updateScheduleStatusCmd(ctx context.Context, scheduleID string, status scheduler.ScheduleStatus) error {
-	action := "Pausing"
-	if status == scheduler.ScheduleStatusActive {
-		action = "Resuming"
-	}
-
+// scheduleStatusClient says what is being done to the schedule and returns
+// the client that pauses or resumes it.
+func scheduleStatusClient(ctx context.Context, scheduleID, action string) (*scheduler.Client, error) {
 	fmt.Fprintf(os.Stderr, "\n⏸️  %s Schedule\n", action)
 	fmt.Fprintf(os.Stderr, "   Schedule ID: %s\n\n", scheduleID)
 
 	// Load AWS config for spore-host-infra
 	cfg, err := spawnconfig.LoadInfraAWSConfig(ctx, "us-east-1")
 	if err != nil {
-		return fmt.Errorf("failed to load AWS config: %w", err)
+		return nil, fmt.Errorf("failed to load AWS config: %w", err)
 	}
 
 	// Get account ID
 	accountID, err := aws.NewClientFromConfig(cfg).GetAccountID(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to get caller identity: %w", err)
+		return nil, fmt.Errorf("failed to get caller identity: %w", err)
 	}
 
 	// UpdateSchedule replaces the whole schedule, target included, so it
 	// needs the same target CreateSchedule set.
-	schedulerClient := scheduleTargetClient(cfg, accountID)
-
-	// Update schedule status
-	if err := schedulerClient.UpdateScheduleStatus(ctx, scheduleID, status); err != nil {
-		return fmt.Errorf("failed to update schedule status: %w", err)
-	}
-
-	fmt.Fprintf(os.Stderr, "✅ Schedule %s successfully!\n\n", strings.ToLower(string(status)))
-	return nil
+	return scheduleTargetClient(cfg, accountID), nil
 }
 
 // scheduleTargetClient is the scheduler client for calls that set a
