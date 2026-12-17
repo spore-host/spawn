@@ -100,7 +100,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     rather than making a second. If that fails too, the error says a volume
     may exist, and how to find it.
   - **A volume EC2 doesn't list yet** (it was just created) is waited for,
-    not taken for gone.
+    not taken for gone. If EC2 refuses to delete it because it doesn't know
+    the volume yet, spawn waits for it to show up and deletes it then.
+  - **A delete that EC2 refuses is never reported as a deleted volume.**
+    spawn tries again, or sets the volume to be deleted with the instance,
+    or names it in the error as left behind.
+  - **An attachment EC2 shows as `busy`** (attached, with the device in
+    use) now counts as attached. The mount goes on, and the volume is set
+    to be deleted with the instance. Before, spawn waited for the attach
+    until the wait ran out, then left the volume behind.
 
 ### Added
 

@@ -71,6 +71,22 @@ type snapshotMountEC2 struct {
 	creates      int // CreateVolume calls
 	volumes      int // volumes made
 
+	// listed, when set, overrides hiddenFor: describes list the volume only
+	// when it says so (it runs under the fake's lock, so it may read the
+	// fake). deleteSeesListing: DeleteVolume of a volume describes do not
+	// list answers InvalidVolume.NotFound, as EC2 can just after a create.
+	// onDeleteRefused runs, under the lock, when DeleteVolume refuses.
+	// attachBusy: the attach ends busy, not attached; attachedAtOnce: it
+	// has ended by the first describe.
+	listed             func() bool
+	deleteSeesListing  bool
+	onDeleteRefused    func()
+	attachBusy         bool
+	attachedAtOnce     bool
+	describes          int // DescribeVolumes calls
+	describesAtRefusal int // describes when DeleteVolume last refused
+	refusals           int // DeleteVolume calls refused
+
 	createdAt   time.Time
 	state       ec2types.VolumeState
 	attachState ec2types.VolumeAttachmentState // "" while not attached
@@ -124,6 +140,12 @@ func (f *snapshotMountEC2) answer(ctx context.Context, service, op string, in an
 	case *ec2.AttachVolumeInput:
 		if f.attachErr == nil || f.attachStarts {
 			f.state, f.attachState = ec2types.VolumeStateInUse, ec2types.VolumeAttachmentStateAttaching
+			switch {
+			case f.attachedAtOnce && f.attachBusy:
+				f.attachState = ec2types.VolumeAttachmentStateBusy
+			case f.attachedAtOnce:
+				f.attachState = ec2types.VolumeAttachmentStateAttached
+			}
 		}
 		if f.attachErr != nil {
 			return nil, f.attachErr
@@ -141,15 +163,26 @@ func (f *snapshotMountEC2) answer(ctx context.Context, service, op string, in an
 		if f.deleteErr != nil {
 			return nil, f.deleteErr
 		}
+		refuse := func(code string) (any, error) {
+			f.refusals++
+			f.describesAtRefusal = f.describes
+			if f.onDeleteRefused != nil {
+				f.onDeleteRefused()
+			}
+			return nil, sdkanswer.Err(code)
+		}
+		if f.deleteSeesListing && f.listed != nil && !f.listed() {
+			return refuse("InvalidVolume.NotFound")
+		}
 		f.settleCreate()
 		if f.state == ec2types.VolumeStateInUse {
 			if f.attachHidden < 0 {
 				f.attachHidden = 0
 			}
-			return nil, sdkanswer.Err("VolumeInUse")
+			return refuse("VolumeInUse")
 		}
 		if f.state != ec2types.VolumeStateAvailable && f.state != ec2types.VolumeStateError {
-			return nil, sdkanswer.Err("IncorrectState")
+			return refuse("IncorrectState")
 		}
 		f.state = ec2types.VolumeStateDeleted
 		f.deleted = append(f.deleted, aws.ToString(in.VolumeId))
@@ -170,7 +203,12 @@ func (f *snapshotMountEC2) describe() (any, error) {
 	if f.state == ec2types.VolumeStateDeleted || f.state == "" {
 		return nil, sdkanswer.Err("InvalidVolume.NotFound")
 	}
-	if f.hiddenFor != 0 {
+	f.describes++
+	if f.listed != nil {
+		if !f.listed() {
+			return nil, sdkanswer.Err("InvalidVolume.NotFound")
+		}
+	} else if f.hiddenFor != 0 {
 		if f.hiddenFor > 0 {
 			f.hiddenFor--
 		}
@@ -191,12 +229,14 @@ func (f *snapshotMountEC2) describe() (any, error) {
 		case f.attachFails:
 			// Reported attaching once, then the attach fails.
 			f.state, f.attachState = ec2types.VolumeStateAvailable, ""
+		case f.attaching == 0 && f.attachBusy:
+			f.attachState = ec2types.VolumeAttachmentStateBusy
 		case f.attaching == 0:
 			f.attachState = ec2types.VolumeAttachmentStateAttached
 		case f.attaching > 0:
 			f.attaching--
 		}
-		if v.Attachments[0].State == ec2types.VolumeAttachmentStateAttached {
+		if st := v.Attachments[0].State; st == ec2types.VolumeAttachmentStateAttached || st == ec2types.VolumeAttachmentStateBusy {
 			f.reportedAttached = true
 		}
 	}
@@ -394,6 +434,8 @@ func TestVolumeAttachedTo(t *testing.T) {
 		{"in-use, attaching", vol(ec2types.VolumeStateInUse, "i-self", ec2types.VolumeAttachmentStateAttaching), true, false},
 		{"in-use, attached to another", vol(ec2types.VolumeStateInUse, "i-other", ec2types.VolumeAttachmentStateAttached), true, false},
 		{"attached", vol(ec2types.VolumeStateInUse, "i-self", ec2types.VolumeAttachmentStateAttached), false, false},
+		{"busy (attached, device in use)", vol(ec2types.VolumeStateInUse, "i-self", ec2types.VolumeAttachmentStateBusy), false, false},
+		{"busy on another", vol(ec2types.VolumeStateInUse, "i-other", ec2types.VolumeAttachmentStateBusy), true, false},
 		{"deleted", vol(ec2types.VolumeStateDeleted, "", ""), false, true},
 		{"error", vol(ec2types.VolumeStateError, "", ""), false, true},
 		{"no volume yet", &ec2.DescribeVolumesOutput{}, true, false},
@@ -728,5 +770,88 @@ func TestSnapshotMountDeletesAVolumeOnceItCanBe(t *testing.T) {
 	}
 	if len(f.deleted) != 1 {
 		t.Errorf("deleted %v after %d deletes: the volume is left behind (%v)", f.deleted, f.deletes, err)
+	}
+}
+
+// DeleteVolume can answer InvalidVolume.NotFound for a volume just made,
+// as DescribeVolumes can: EC2 is eventually consistent. For a volume never
+// seen listed, that is not "gone": the mount settles it and deletes it again.
+func TestSnapshotMountDeletesAVolumeEC2DidNotKnowYet(t *testing.T) {
+	f := &snapshotMountEC2{deleteSeesListing: true}
+	f.listed = func() bool { return f.refusals > 0 }
+	_, err := mountSnapshotWith(t, f, SnapshotMountOptions{}, mountRun{mountWait: 10 * time.Millisecond, settleWait: 30 * time.Millisecond})
+	if err == nil {
+		t.Fatal("the mount succeeded")
+	}
+	if f.refusals != 1 {
+		t.Fatalf("%d DeleteVolume refusals: the test wants the first delete answered NotFound", f.refusals)
+	}
+	if len(f.deleted) != 1 || f.deleted[0] != "vol-0snap" {
+		t.Errorf("deleted %v after %d deletes: a NotFound from DeleteVolume left a volume never seen listed behind (%v)",
+			f.deleted, f.deletes, err)
+	}
+}
+
+// A refused delete is not a deleted volume: after DeleteVolume refuses one
+// still creating, a describe that lags (NotFound for a volume never seen
+// listed) is read as not listed yet, not as gone. The volume is settled and
+// deleted once it can be, and never reported "deleted" while it exists.
+func TestSnapshotMountARefusedDeleteIsNotADeletedVolume(t *testing.T) {
+	f := &snapshotMountEC2{creatingFor: -1}
+	f.onDeleteRefused = func() { f.creatingFor = 0 }
+	f.listed = func() bool { return f.refusals > 0 && f.describes > f.describesAtRefusal+2 }
+	_, err := mountSnapshotWith(t, f, SnapshotMountOptions{}, mountRun{mountWait: 10 * time.Millisecond, settleWait: 30 * time.Millisecond})
+	if err == nil {
+		t.Fatal("the mount succeeded")
+	}
+	if len(f.deleted) != 1 || f.deleted[0] != "vol-0snap" {
+		t.Errorf("deleted %v after %d deletes: a refused delete was taken for a deleted volume (%v)", f.deleted, f.deletes, err)
+	}
+	if strings.Contains(err.Error(), "left behind, deleted") || strings.Contains(err.Error(), "is gone") {
+		t.Errorf("error %q reports a volume that still existed as deleted", err)
+	}
+}
+
+// "busy" is an attached volume whose device is in use: the attach wait ends
+// on it at once, rather than running out, and the volume is set to die with
+// the instance.
+func TestSnapshotMountABusyAttachmentIsAttached(t *testing.T) {
+	f := &snapshotMountEC2{attachBusy: true, attaching: 1}
+	start := time.Now()
+	res, err := mountSnapshotWith(t, f, SnapshotMountOptions{}, mountRun{mountWait: 3 * time.Second})
+	if err != nil {
+		t.Fatalf("a busy attachment failed the mount: %v (deletes %d)", err, f.deletes)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("the mount took %v: the attach wait did not end on the busy attachment", d)
+	}
+	if !res.DeleteOnTermination || f.modify == nil || f.deletes != 0 {
+		t.Errorf("result %+v, modify %+v, %d deletes: want the busy volume set to die with the instance", res, f.modify, f.deletes)
+	}
+}
+
+// An attach wait that runs out while the attach is still attaching, and the
+// attachment then busy: it is the mount's, set to die with the instance.
+func TestSnapshotMountABusyAttachmentAfterTheWaitIsTheMounts(t *testing.T) {
+	f := &snapshotMountEC2{attachBusy: true, attaching: 30}
+	res, err := mountSnapshotWith(t, f, SnapshotMountOptions{}, mountRun{mountWait: 10 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("a busy attachment after the wait failed the mount: %v (deletes %d)", err, f.deletes)
+	}
+	if !res.DeleteOnTermination || f.deletes != 0 {
+		t.Errorf("result %+v, %d deletes", res, f.deletes)
+	}
+}
+
+// The same when the attach is found after AttachVolume failed: a busy
+// attachment here is the mount's, not a volume to delete.
+func TestSnapshotMountFindsABusyAttachAfterAFailedAttachVolume(t *testing.T) {
+	f := &snapshotMountEC2{attachErr: errConnectionReset, attachStarts: true, attachBusy: true, attachedAtOnce: true}
+	res, err := mountSnapshotWith(t, f, SnapshotMountOptions{}, mountRun{settleWait: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("a busy attachment, after a failed AttachVolume, failed the mount: %v (deletes %d)", err, f.deletes)
+	}
+	if !res.DeleteOnTermination || f.deletes != 0 {
+		t.Errorf("result %+v, %d deletes", res, f.deletes)
 	}
 }

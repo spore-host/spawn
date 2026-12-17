@@ -196,7 +196,7 @@ func attachSnapshot(ctx context.Context, ec2Client *ec2.Client, snapshotID, inst
 		if ctx.Err() != nil {
 			return nil, v.giveUp(ctx, werr)
 		}
-		if a := v.settledHere(ctx); a == nil || a.State != ec2types.VolumeAttachmentStateAttached {
+		if a := v.settledHere(ctx); a == nil || !attachedHere(a.State) {
 			return nil, v.giveUp(ctx, werr)
 		}
 	}
@@ -354,14 +354,21 @@ func (v *mountVolume) becameAvailable(_ context.Context, _ *ec2.DescribeVolumesI
 	return true, nil
 }
 
+// attachedHere reports whether an attachment in state s is attached: EC2's
+// "busy" is an attached volume whose device is in use (mounted, say), and is
+// as attached as "attached".
+func attachedHere(s ec2types.VolumeAttachmentState) bool {
+	return s == ec2types.VolumeAttachmentStateAttached || s == ec2types.VolumeAttachmentStateBusy
+}
+
 // attachment is vol's attachment to the mount's instance, attaching or
-// attached; nil if it has none.
+// attached (busy included); nil if it has none.
 func (v *mountVolume) attachment(vol ec2types.Volume) *ec2types.VolumeAttachment {
 	for i, a := range vol.Attachments {
 		if aws.ToString(a.InstanceId) != v.instance {
 			continue
 		}
-		if a.State == ec2types.VolumeAttachmentStateAttaching || a.State == ec2types.VolumeAttachmentStateAttached {
+		if a.State == ec2types.VolumeAttachmentStateAttaching || attachedHere(a.State) {
 			if d := aws.ToString(a.Device); d != "" {
 				v.device = d
 			}
@@ -440,6 +447,8 @@ func (v *mountVolume) settled(vol ec2types.Volume) bool {
 	if vol.State == ec2types.VolumeStateCreating || vol.State == "" {
 		return false
 	}
+	// Attaching and detaching are on their way; attached and busy
+	// (attachedHere) are settled.
 	for _, a := range vol.Attachments {
 		if aws.ToString(a.InstanceId) == v.instance &&
 			(a.State == ec2types.VolumeAttachmentStateAttaching || a.State == ec2types.VolumeAttachmentStateDetaching) {
@@ -513,34 +522,39 @@ func (v *mountVolume) giveUp(ctx context.Context, err error) error {
 		return fmt.Errorf("%w (volume %s is kept, as --keep asked: delete it with `aws ec2 delete-volume --volume-id %s` if you don't need it)",
 			err, v.id, v.id)
 	}
-	dctx, dcancel := cleanupContext(ctx, snapshotCleanupCall)
-	_, derr := v.c.DeleteVolume(dctx, &ec2.DeleteVolumeInput{VolumeId: aws.String(v.id)})
-	dcancel()
-	v.deleteAsked = true
+	derr := v.deleteVolume(ctx)
 	if derr == nil {
 		return fmt.Errorf("%w (volume %s was deleted again)", err, v.id)
 	}
-	// Refused as in use, or not yet deletable: an attach here that the
-	// describes did not show yet, or a volume still creating. Once it has
-	// settled, one attached here is set to die with the instance, and one
-	// available is deleted.
-	if code := apiErrorCode(derr); code == "VolumeInUse" || code == "IncorrectState" {
-		sctx, scancel := cleanupContext(ctx, snapshotSettleWait)
-		now, nerr := v.settle(sctx)
-		scancel()
-		switch {
-		case nerr == nil && v.attachment(now) != nil:
-			return v.dieWithInstance(ctx, err, now)
-		case nerr == nil && now.State == ec2types.VolumeStateAvailable:
-			dctx, dcancel := cleanupContext(ctx, snapshotCleanupCall)
-			_, derr = v.c.DeleteVolume(dctx, &ec2.DeleteVolumeInput{VolumeId: aws.String(v.id)})
-			dcancel()
-			if derr == nil {
-				return fmt.Errorf("%w (volume %s was deleted again)", err, v.id)
-			}
-		}
-		if now.State != "" {
+	// EC2 may refuse a volume that has not settled: one still creating
+	// (IncorrectState), one attached here after all (VolumeInUse: an attach
+	// the describes did not show), or one never seen listed, which EC2 may
+	// not know yet anywhere (InvalidVolume.NotFound). Within one more
+	// snapshotSettleWait, it is settled again and dealt with as it then is:
+	// attached here, it is set to die with the instance; gone, it is gone;
+	// otherwise the delete is tried again.
+	rctx, rcancel := cleanupContext(ctx, snapshotSettleWait)
+	defer rcancel()
+	delay := snapshotPollDelays[0]
+	for v.deleteMayYetSucceed(derr) {
+		now, nerr := v.settle(rctx)
+		if now.State != "" || vol.State == "" {
 			vol = now
+		}
+		if now.State == ec2types.VolumeStateDeleted || now.State == ec2types.VolumeStateDeleting {
+			return fmt.Errorf("%w (volume %s is gone)", err, v.id)
+		}
+		if v.attachment(now) != nil {
+			return v.dieWithInstance(ctx, err, now)
+		}
+		if nerr != nil || !pause(rctx, &delay) {
+			if nerr != nil {
+				serr = nerr
+			}
+			break
+		}
+		if derr = v.deleteVolume(ctx); derr == nil {
+			return fmt.Errorf("%w (volume %s was deleted again)", err, v.id)
 		}
 	}
 	why := derr.Error()
@@ -550,6 +564,48 @@ func (v *mountVolume) giveUp(ctx context.Context, err error) error {
 	return fmt.Errorf("%w; volume %s is left behind, %s, and spawn could not delete it (%s): delete it with "+
 		"`aws ec2 delete-volume --volume-id %s` once it is available, or run `spawn cleanup`",
 		err, v.id, v.stateOf(vol), why, v.id)
+}
+
+// deleteVolume asks EC2 to delete the volume, on a cleanup context.
+// deleteAsked is set only when EC2 took the request: after a refusal (a
+// volume still creating, say), a describe that lags is not read as the
+// volume being gone.
+func (v *mountVolume) deleteVolume(ctx context.Context) error {
+	dctx, cancel := cleanupContext(ctx, snapshotCleanupCall)
+	defer cancel()
+	_, err := v.c.DeleteVolume(dctx, &ec2.DeleteVolumeInput{VolumeId: aws.String(v.id)})
+	if err == nil {
+		v.deleteAsked = true
+	}
+	return err
+}
+
+// deleteMayYetSucceed reports whether a DeleteVolume refused with err may
+// succeed once the volume has settled.
+func (v *mountVolume) deleteMayYetSucceed(err error) bool {
+	switch apiErrorCode(err) {
+	case "VolumeInUse", "IncorrectState":
+		return true
+	case "InvalidVolume.NotFound":
+		return !v.seen
+	}
+	return false
+}
+
+// pause waits *delay, then doubles it up to snapshotPollDelays[1]; false if
+// ctx is done first.
+func pause(ctx context.Context, delay *time.Duration) bool {
+	t := time.NewTimer(*delay)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+	}
+	if *delay *= 2; *delay > snapshotPollDelays[1] {
+		*delay = snapshotPollDelays[1]
+	}
+	return true
 }
 
 // dieWithInstance is err once the volume, attached (or attaching) to the
@@ -566,9 +622,9 @@ func (v *mountVolume) dieWithInstance(ctx context.Context, err error, vol ec2typ
 }
 
 // volumeAttachedTo is a VolumeInUse waiter's Retryable that waits for the
-// volume's attachment to instanceID to be attached. A volume that is gone or
-// failed ends the wait with an error, as does one whose attachment, once
-// seen, is gone again (the attach failed).
+// volume's attachment to instanceID to be attached, or busy (attachedHere).
+// A volume that is gone or failed ends the wait with an error, as does one
+// whose attachment, once seen, is gone again (the attach failed).
 func volumeAttachedTo(instanceID string) func(context.Context, *ec2.DescribeVolumesInput, *ec2.DescribeVolumesOutput, error) (bool, error) {
 	seen := false
 	return func(_ context.Context, _ *ec2.DescribeVolumesInput, out *ec2.DescribeVolumesOutput, err error) (bool, error) {
@@ -589,7 +645,7 @@ func volumeAttachedTo(instanceID string) func(context.Context, *ec2.DescribeVolu
 					continue
 				}
 				here = true
-				if a.State == ec2types.VolumeAttachmentStateAttached {
+				if attachedHere(a.State) {
 					return false, nil
 				}
 			}
