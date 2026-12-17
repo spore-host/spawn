@@ -3,6 +3,7 @@ package teardown
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 	libtags "github.com/spore-host/libs/tags"
 
 	"github.com/spore-host/spawn/internal/sdkanswer"
+	"github.com/spore-host/spawn/pkg/egressproxy/deploy"
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
 	"github.com/spore-host/spawn/pkg/instancerole"
 	"github.com/spore-host/spawn/pkg/poolqueue"
@@ -68,11 +70,71 @@ type account struct {
 	tags    map[string]map[string]string // live tags by name, when a test overrides them
 	eniOn   map[string]bool              // security groups a network interface carries
 	extraSG map[string]string            // id -> name
+	// instances are the instances there, by id: their state.
+	instances map[string]string
+	// proxies are the VPCs with a live egress proxy instance.
+	proxies map[string]bool
+	// attached are the roles each policy is attached to, by policy ARN;
+	// DetachRolePolicy and DeleteRole take a role off.
+	attached map[string]map[string]bool
+	// lag is how many reads of a policy's attachment count (GetPolicy, and
+	// the check DeletePolicy makes) still count a role after it is taken
+	// off: IAM's eventual consistency. lagging are those left, by policy.
+	lag     int
+	lagging map[string][]int
+	// proxyErr fails the egress proxy inventory (deploy.Inventory), and
+	// listErr the read of a role's attached policies.
+	proxyErr, listErr error
+	// workers are what poolqueue.WorkersInUse finds.
+	workers poolqueue.InUse
+	// slept are the deleter's waits.
+	slept []time.Duration
 }
 
 func newAccount() *account {
 	return &account{gone: map[string]bool{}, tags: map[string]map[string]string{}, eniOn: map[string]bool{},
-		extraSG: map[string]string{"sg-idle": "spawn-mpi-x"}}
+		extraSG: map[string]string{"sg-idle": "spawn-mpi-x"}, instances: map[string]string{}, proxies: map[string]bool{},
+		attached: map[string]map[string]bool{}, lagging: map[string][]int{},
+		workers: poolqueue.InUse{Profiles: map[string]bool{}, RunIDs: map[string]bool{}}}
+}
+
+// attach attaches policy to role.
+func (a *account) attach(policy, role string) {
+	if a.attached[policy] == nil {
+		a.attached[policy] = map[string]bool{}
+	}
+	a.attached[policy][role] = true
+}
+
+// detach takes role off every policy attached to it.
+func (a *account) detach(role string) {
+	for arn := range a.attached {
+		a.detachFrom(arn, role)
+	}
+}
+
+// detachFrom takes role off policy, which IAM goes on counting for a.lag
+// reads.
+func (a *account) detachFrom(policy, role string) {
+	if !a.attached[policy][role] {
+		return
+	}
+	delete(a.attached[policy], role)
+	if a.lag > 0 {
+		a.lagging[policy] = append(a.lagging[policy], a.lag)
+	}
+}
+
+// count is policy's attachment count as IAM reports it now: a read.
+func (a *account) count(policy string) int32 {
+	n := int32(len(a.attached[policy]))
+	for i, left := range a.lagging[policy] {
+		if left > 0 {
+			n++
+			a.lagging[policy][i]--
+		}
+	}
+	return n
 }
 
 func (a *account) liveTags(name string) map[string]string {
@@ -110,8 +172,25 @@ func (a *account) answer(service, op string, in any) (any, error) {
 		return &iam.ListInstanceProfilesForRoleOutput{InstanceProfiles: []iamtypes.InstanceProfile{{InstanceProfileName: aws.String(n)}}}, nil
 	case "IAM.DeleteInstanceProfile":
 		a.gone["profile/"+aws.ToString(in.(*iam.DeleteInstanceProfileInput).InstanceProfileName)] = true
+	case "IAM.ListAttachedRolePolicies":
+		if a.listErr != nil {
+			return nil, a.listErr
+		}
+		n := aws.ToString(in.(*iam.ListAttachedRolePoliciesInput).RoleName)
+		out := &iam.ListAttachedRolePoliciesOutput{}
+		for arn, roles := range a.attached {
+			if roles[n] {
+				out.AttachedPolicies = append(out.AttachedPolicies, iamtypes.AttachedPolicy{PolicyArn: aws.String(arn)})
+			}
+		}
+		return out, nil
+	case "IAM.DetachRolePolicy":
+		d := in.(*iam.DetachRolePolicyInput)
+		a.detachFrom(aws.ToString(d.PolicyArn), aws.ToString(d.RoleName))
 	case "IAM.DeleteRole":
-		a.gone["role/"+aws.ToString(in.(*iam.DeleteRoleInput).RoleName)] = true
+		n := aws.ToString(in.(*iam.DeleteRoleInput).RoleName)
+		a.gone["role/"+n] = true
+		a.detach(n)
 	case "IAM.GetPolicy":
 		arn := aws.ToString(in.(*iam.GetPolicyInput).PolicyArn)
 		if a.gone[arn] {
@@ -119,9 +198,13 @@ func (a *account) answer(service, op string, in any) (any, error) {
 		}
 		name := arn[strings.LastIndex(arn, "/")+1:]
 		return &iam.GetPolicyOutput{Policy: &iamtypes.Policy{Arn: aws.String(arn), PolicyName: aws.String(name),
-			AttachmentCount: aws.Int32(0), Tags: iamT(a.liveTags(name))}}, nil
+			AttachmentCount: aws.Int32(a.count(arn)), Tags: iamT(a.liveTags(name))}}, nil
 	case "IAM.DeletePolicy":
-		a.gone[aws.ToString(in.(*iam.DeletePolicyInput).PolicyArn)] = true
+		arn := aws.ToString(in.(*iam.DeletePolicyInput).PolicyArn)
+		if a.count(arn) > 0 {
+			return nil, &iamtypes.DeleteConflictException{Message: aws.String("attached (fake)")}
+		}
+		a.gone[arn] = true
 	case "EC2.DescribeSecurityGroups":
 		id := in.(*ec2.DescribeSecurityGroupsInput).Filters[0].Values[0]
 		name, ok := a.extraSG[id]
@@ -137,6 +220,37 @@ func (a *account) answer(service, op string, in any) (any, error) {
 		}
 	case "EC2.DeleteSecurityGroup":
 		a.gone[aws.ToString(in.(*ec2.DeleteSecurityGroupInput).GroupId)] = true
+	case "EC2.DescribeInstances":
+		out := &ec2.DescribeInstancesOutput{}
+		for _, f := range in.(*ec2.DescribeInstancesInput).Filters {
+			switch aws.ToString(f.Name) {
+			case "instance-id":
+				for _, id := range f.Values {
+					if st, ok := a.instances[id]; ok {
+						out.Reservations = append(out.Reservations, ec2types.Reservation{Instances: []ec2types.Instance{{InstanceId: aws.String(id),
+							State: &ec2types.InstanceState{Name: ec2types.InstanceStateName(st)}, Tags: ec2T(spawnTags())}}})
+					}
+				}
+			case "tag:" + deploy.ProxyTag:
+				// The egress proxy inventory, by VPC (deploy.Inventory).
+				if a.proxyErr != nil {
+					return nil, a.proxyErr
+				}
+				for _, vpc := range f.Values {
+					if a.proxies[vpc] {
+						out.Reservations = append(out.Reservations, ec2types.Reservation{Instances: []ec2types.Instance{{
+							InstanceId: aws.String("i-0proxy0000000000"), VpcId: aws.String(vpc),
+							State: &ec2types.InstanceState{Name: ec2types.InstanceStateNameRunning},
+							Tags:  ec2T(spawnTags(deploy.ProxyTag, vpc))}}})
+					}
+				}
+			}
+		}
+		return out, nil
+	case "EC2.TerminateInstances":
+		for _, id := range in.(*ec2.TerminateInstancesInput).InstanceIds {
+			a.instances[id] = "shutting-down"
+		}
 	case "EC2.DescribeVolumes":
 		id := in.(*ec2.DescribeVolumesInput).Filters[0].Values[0]
 		if a.gone[id] {
@@ -196,8 +310,12 @@ func newDeleter(t *testing.T, a *account) footprint.ByType {
 	t.Helper()
 	return New(sdkanswer.Config("us-east-1", a.answer), Options{
 		Account: acct, Now: func() time.Time { return now }, RoleReferences: collected(t),
-		Workers: func(context.Context) (poolqueue.InUse, error) {
-			return poolqueue.InUse{Profiles: map[string]bool{}, RunIDs: map[string]bool{}}, nil
+		Workers: func(context.Context) (poolqueue.InUse, error) { return a.workers, nil },
+		sleep: func(_ context.Context, d time.Duration) error {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			a.slept = append(a.slept, d)
+			return nil
 		},
 	})
 }
@@ -315,22 +433,27 @@ func TestReapDeletesInDependencyOrder(t *testing.T) {
 	}
 }
 
-// Something in use is kept, and so is everything it depends on.
+// Something in use is kept, and so is everything it depends on. To
+// footprint.Execute, before Settle, the re-check's refusal is a failed step
+// wrapping ErrInUse, in report mode as in reap mode (spawn#1720: report mode
+// said would-delete), and what the step depends on is skipped.
 func TestInUseIsKeptWithWhatItDependsOn(t *testing.T) {
-	a := newAccount()
-	a.eniOn["sg-idle"] = true
-	vol := planned(volARN, fs.TypeVolume, "us-east-1", "vol-0123456789abcdef0", spawnTags(), fs.Facts{})
-	vol.DependsOn = []string{sgARN} // contrived, to see the skip
-	sg := planned(sgARN, fs.TypeSecurityGroup, "us-east-1", "spawn-mpi-x", spawnTags(), fs.Facts{})
-	res := run(t, a, footprint.ModeReap, []footprint.Resource{sg, vol})
-	o := outcomes(res)
-	if o[sgARN].Outcome != footprint.OutcomeFailed || !errors.Is(o[sgARN].Err, ErrInUse) {
-		t.Errorf("security group on an interface: %s %v, want failed with ErrInUse", o[sgARN].Outcome, o[sgARN].Err)
-	}
-	for _, d := range a.deletes() {
-		if d == "EC2.DeleteSecurityGroup" {
-			t.Error("deleted a security group a network interface carries")
-		}
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			a := newAccount()
+			a.eniOn["sg-idle"] = true
+			vol := planned(volARN, fs.TypeVolume, "us-east-1", "vol-0123456789abcdef0", spawnTags(), fs.Facts{})
+			sg := planned(sgARN, fs.TypeSecurityGroup, "us-east-1", "spawn-mpi-x", spawnTags(), fs.Facts{})
+			sg.DependsOn = []string{volARN} // contrived, to see the skip
+			o := outcomes(run(t, a, mode, []footprint.Resource{vol, sg}))
+			if o[sgARN].Outcome != footprint.OutcomeFailed || !errors.Is(o[sgARN].Err, ErrInUse) {
+				t.Errorf("security group on an interface: %s %v, want failed with ErrInUse", o[sgARN].Outcome, o[sgARN].Err)
+			}
+			if o[volARN].Outcome != footprint.OutcomeSkipped {
+				t.Errorf("what it depends on: %s (%s), want skipped", o[volARN].Outcome, o[volARN].Reason)
+			}
+			noDeletes(t, a)
+		})
 	}
 }
 
@@ -496,5 +619,401 @@ func TestReportOnlyCoversEveryType(t *testing.T) {
 		if _, ok := ro[typ]; !ok {
 			t.Errorf("NewReportOnly has no describer for %s", typ)
 		}
+	}
+}
+
+// --- spawn#1720: nothing in use is deleted, nor anything it depends on ----
+
+const instID = "i-0123456789abcdef0"
+
+var instARN = "arn:aws:ec2:us-east-1:" + acct + ":instance/" + instID
+
+// settled is run, then Settle, as `spawn teardown` and the reaper do.
+func settled(t *testing.T, a *account, mode footprint.Mode, rs []footprint.Resource) map[string]footprint.Action {
+	t.Helper()
+	res := run(t, a, mode, rs)
+	Settle(res)
+	return outcomes(res)
+}
+
+// wantOutcome fails unless act is o, with a reason containing why.
+func wantOutcome(t *testing.T, what string, act footprint.Action, o footprint.Outcome, why string) {
+	t.Helper()
+	if act.Outcome != o || !strings.Contains(act.Reason, why) {
+		t.Errorf("%s: %s (%q, %v), want %s naming %q", what, act.Outcome, act.Reason, act.Err, o, why)
+	}
+}
+
+func noDeletes(t *testing.T, a *account) {
+	t.Helper()
+	if d := a.deletes(); len(d) != 0 {
+		t.Errorf("delete calls reached the account: %v", d)
+	}
+}
+
+// running is a running instance, its security group, profile, role and the
+// role's policy, as `spawn footprint` classes them (pkg/aws: the instance,
+// the group on its interface, the profile on it and the profile's role are
+// active; the policy is attached only to the role listed with it), in an
+// account where all of that is true.
+func running(a *account) []footprint.Resource {
+	a.instances[instID] = "running"
+	a.eniOn["sg-idle"] = true
+	a.workers.Profiles["spawn-instance-abc"] = true
+	a.attach(policyARN, "spawn-instance-abc")
+	pol := planned(policyARN, fs.TypeManagedPolicy, fs.RegionGlobal, "spored-policy-v3", spawnTags(),
+		fs.Facts{Residue: "attached only to 1 role(s) listed here, which teardown removes first"})
+	role := planned(roleARN, fs.TypeRole, fs.RegionGlobal, "spawn-instance-abc", spawnTags(),
+		fs.Facts{InUse: "its instance profile spawn-instance-abc is attached to a live instance"})
+	role.DependsOn = []string{policyARN}
+	prof := planned(profileARN, fs.TypeInstanceProfile, fs.RegionGlobal, "spawn-instance-abc", spawnTags(), fs.Facts{InUse: "attached to a live instance"})
+	prof.DependsOn = []string{roleARN}
+	sg := planned(sgARN, fs.TypeSecurityGroup, "us-east-1", "spawn-mpi-x", spawnTags(), fs.Facts{InUse: "on 1 network interface(s)"})
+	inst := planned(instARN, fs.TypeInstance, "us-east-1", instID, spawnTags(), fs.Facts{InUse: "instance is running"})
+	inst.DependsOn = []string{sgARN, profileARN}
+	return []footprint.Resource{pol, role, prof, sg, inst}
+}
+
+// A running instance is kept, in either mode, and so is everything it
+// depends on: its security group and profile, the profile's role, and the
+// role's policy (the issue's footprint). The instance is kept as planned, so
+// the rest are skipped behind it.
+func TestARunningInstanceIsKeptWithEverythingItDependsOn(t *testing.T) {
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			a := newAccount()
+			o := settled(t, a, mode, running(a))
+			wantOutcome(t, "the running instance", o[instARN], footprint.OutcomeKept, "instance is running")
+			for _, arn := range []string{sgARN, profileARN, roleARN, policyARN} {
+				wantOutcome(t, arn, o[arn], footprint.OutcomeSkipped, "depends on it")
+			}
+			wantOutcome(t, "the security group", o[sgARN], footprint.OutcomeSkipped, instARN+" depends on it and was kept")
+			noDeletes(t, a)
+		})
+	}
+}
+
+// A resource the plan classes active is kept as planned, without being read
+// again: even when the account would now say it is free, a plan that kept it
+// keeps it. Only a new footprint can plan it.
+func TestWhatThePlanClassesActiveIsKeptUnread(t *testing.T) {
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			a := newAccount() // the group is on no interface now
+			sg := planned(sgARN, fs.TypeSecurityGroup, "us-east-1", "spawn-mpi-x", spawnTags(), fs.Facts{InUse: "on 1 network interface(s)"})
+			if sg.Deletable || sg.Class != footprint.ClassActive {
+				t.Fatalf("the footprint's verdict: class %s deletable %v (%s), want active and not deletable", sg.Class, sg.Deletable, sg.Reason)
+			}
+			o := settled(t, a, mode, []footprint.Resource{sg})
+			wantOutcome(t, "an active group", o[sgARN], footprint.OutcomeKept, "on 1 network interface(s)")
+			noDeletes(t, a)
+			for _, c := range a.calls {
+				if strings.HasPrefix(c, "EC2.") {
+					t.Errorf("re-read a resource the plan keeps: %s", c)
+				}
+			}
+		})
+	}
+}
+
+// A security group on a network interface is kept, in either mode, though
+// the plan was made while it was on none; and so is what depends on it.
+func TestASecurityGroupOnANetworkInterfaceIsKept(t *testing.T) {
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			a := newAccount()
+			a.eniOn["sg-idle"] = true
+			sg := planned(sgARN, fs.TypeSecurityGroup, "us-east-1", "spawn-mpi-x", spawnTags(), fs.Facts{})
+			sg.DependsOn = []string{volARN} // contrived, to see the skip
+			vol := planned(volARN, fs.TypeVolume, "us-east-1", "vol-0123456789abcdef0", spawnTags(), fs.Facts{})
+			o := settled(t, a, mode, []footprint.Resource{vol, sg})
+			wantOutcome(t, "the group", o[sgARN], footprint.OutcomeRefused, "in use at the re-check: on 1 network interface(s)")
+			wantOutcome(t, "what it depends on", o[volARN], footprint.OutcomeSkipped, sgARN+" depends on it and was refused")
+			noDeletes(t, a)
+		})
+	}
+}
+
+// An instance profile on a running instance is kept, in either mode, with
+// its role and the role's policy, though the plan was made while no
+// instance had it.
+func TestAnInstanceProfileOnARunningInstanceIsKept(t *testing.T) {
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			a := newAccount()
+			a.workers.Profiles["spawn-instance-abc"] = true
+			o := settled(t, a, mode, iamPlan()[:3])
+			wantOutcome(t, "the profile", o[profileARN], footprint.OutcomeRefused, "attached to a live instance")
+			wantOutcome(t, "its role", o[roleARN], footprint.OutcomeSkipped, profileARN+" depends on it and was refused")
+			wantOutcome(t, "the role's policy", o[policyARN], footprint.OutcomeSkipped, roleARN+" depends on it and was skipped")
+			noDeletes(t, a)
+		})
+	}
+}
+
+// A pool queue with workers is kept, in either mode, whether the footprint
+// saw them (active, kept as planned) or they started since (refused).
+func TestAPoolWithWorkersIsKept(t *testing.T) {
+	const qARN = "arn:aws:sqs:us-east-1:" + acct + ":spawn-pool-run1"
+	for _, c := range []struct {
+		what string
+		f    fs.Facts
+		want footprint.Outcome
+	}{
+		{"seen by the footprint", fs.Facts{InUse: "the pool has live workers"}, footprint.OutcomeKept},
+		{"started since the plan", fs.Facts{}, footprint.OutcomeRefused},
+	} {
+		for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+			t.Run(c.what+"/"+string(mode), func(t *testing.T) {
+				a := newAccount()
+				a.workers.RunIDs["run1"] = true
+				a.tags["spawn-pool-run1"] = spawnTags(poolqueue.RunIDTagKey, "run1")
+				q := planned(qARN, fs.TypeQueue, "us-east-1", "spawn-pool-run1", spawnTags(poolqueue.RunIDTagKey, "run1"), c.f)
+				o := settled(t, a, mode, []footprint.Resource{q})
+				wantOutcome(t, "the queue", o[qARN], c.want, "worker")
+				noDeletes(t, a)
+			})
+		}
+	}
+}
+
+// An egress proxy's groups are kept while the proxy runs, in either mode:
+// the clients group need be on no interface, but the proxy's group names it
+// (deleteSecurityGroup's refusal, made at the re-check).
+func TestAnEgressProxysGroupsAreKeptWhileItRuns(t *testing.T) {
+	const cliARN = "arn:aws:ec2:us-east-1:" + acct + ":security-group/sg-cli"
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			a := newAccount()
+			a.extraSG["sg-cli"] = deploy.ClientsGroupName("vpc-1")
+			a.proxies["vpc-1"] = true
+			g := planned(cliARN, fs.TypeSecurityGroup, "us-east-1", deploy.ClientsGroupName("vpc-1"), spawnTags(), fs.Facts{})
+			o := settled(t, a, mode, []footprint.Resource{g})
+			wantOutcome(t, "the clients group", o[cliARN], footprint.OutcomeRefused, "egress proxy is still there")
+			noDeletes(t, a)
+		})
+	}
+}
+
+// What an idle teardown is for still goes: a role and the policy attached
+// only to it. Report mode says the policy would go, as reap then deletes it
+// once the role is gone: the role's attachment is the one it takes with it.
+func TestAnIdleRoleAndItsPolicyGoInReportAndReap(t *testing.T) {
+	idle := func(a *account) []footprint.Resource {
+		a.attach(policyARN, "spawn-instance-abc")
+		return iamPlan()[:3]
+	}
+	t.Run("report", func(t *testing.T) {
+		a := newAccount()
+		o := settled(t, a, footprint.ModeReport, idle(a))
+		for _, arn := range []string{profileARN, roleARN, policyARN} {
+			wantOutcome(t, arn, o[arn], footprint.OutcomeWouldDelete, "")
+		}
+		noDeletes(t, a)
+	})
+	t.Run("reap", func(t *testing.T) {
+		a := newAccount()
+		o := settled(t, a, footprint.ModeReap, idle(a))
+		for _, arn := range []string{profileARN, roleARN, policyARN} {
+			wantOutcome(t, arn, o[arn], footprint.OutcomeDeleted, "")
+		}
+	})
+}
+
+// A policy attached to a role the plan does not remove first is kept, in
+// either mode: report mode excuses only the attachments of the roles it
+// would remove, and reap mode none, whether or not IAM still counts the role
+// it removed.
+func TestAPolicyAttachedElsewhereIsKept(t *testing.T) {
+	for _, lag := range []int{0, 2} {
+		for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+			t.Run(fmt.Sprintf("lag %d/%s", lag, mode), func(t *testing.T) {
+				a := newAccount()
+				a.lag = lag
+				a.attach(policyARN, "spawn-instance-abc")
+				a.attach(policyARN, "someone-elses-role")
+				o := settled(t, a, mode, iamPlan()[:3])
+				wantOutcome(t, "the policy", o[policyARN], footprint.OutcomeRefused, "attached to 1 user(s), group(s) or role(s)")
+				for _, d := range a.deletes() {
+					if d == "IAM.DeletePolicy" {
+						t.Error("deleted a policy another role has attached")
+					}
+				}
+			})
+		}
+	}
+}
+
+// A policy whose only role this teardown removed goes, though IAM goes on
+// counting the role's attachment for a few reads after it is deleted
+// (eventual consistency): its re-check waits, a bounded while, until the
+// count drops by the roles removed (spawn#1731 review, round 1, 1).
+func TestAPolicyGoesWhileIAMStillCountsTheRoleTeardownRemoved(t *testing.T) {
+	a := newAccount()
+	a.lag = 3
+	a.attach(policyARN, "spawn-instance-abc")
+	o := settled(t, a, footprint.ModeReap, iamPlan()[:3])
+	for _, arn := range []string{profileARN, roleARN, policyARN} {
+		wantOutcome(t, arn, o[arn], footprint.OutcomeDeleted, "")
+	}
+	if len(a.slept) == 0 || len(a.slept) > len(policySettle) {
+		t.Errorf("waited %v, want between one and %d waits", a.slept, len(policySettle))
+	}
+}
+
+// When IAM's count has not dropped by the roles this teardown removed once
+// the waits are up, the policy's step is failed, not refused: IAM's count
+// cannot tell a lagging attachment from a new one, so the teardown says it
+// does not know, and the policy is not deleted.
+func TestAPolicyIAMNeverStopsCountingFailsAfterTheWaits(t *testing.T) {
+	a := newAccount()
+	a.lag = 100
+	a.attach(policyARN, "spawn-instance-abc")
+	o := settled(t, a, footprint.ModeReap, iamPlan()[:3])
+	got := o[policyARN]
+	wantOutcome(t, "the policy", got, footprint.OutcomeFailed, "re-check failed")
+	if got.Err == nil || errors.Is(got.Err, ErrInUse) || !strings.Contains(got.Err.Error(), "IAM still counts 1 attachment(s)") {
+		t.Errorf("the policy's error: %v, want IAM's count, and not an in-use refusal", got.Err)
+	}
+	if len(a.slept) != len(policySettle) {
+		t.Errorf("waited %v, want each of %v", a.slept, policySettle)
+	}
+	for _, d := range a.deletes() {
+		if d == "IAM.DeletePolicy" {
+			t.Error("tried to delete a policy IAM still counts attached")
+		}
+	}
+}
+
+// Report mode excuses a policy's attachment to a role it would remove only
+// when that role has it attached now, not because the plan says it did: a
+// policy moved since the plan from the plan's role to another is kept in
+// report mode as in reap mode (spawn#1731 review, round 1, 2).
+func TestReportAndReapReadARolesPoliciesFromTheAccount(t *testing.T) {
+	results := map[footprint.Mode]map[string]footprint.Action{}
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			a := newAccount()
+			// The plan: the policy attached only to the role (iamPlan).
+			// Now: moved to a role outside the plan.
+			a.attach(policyARN, "someone-elses-role")
+			o := settled(t, a, mode, iamPlan()[:3])
+			wantOutcome(t, "the moved policy", o[policyARN], footprint.OutcomeRefused, "attached to 1 user(s), group(s) or role(s)")
+			results[mode] = o
+		})
+	}
+	rep, reap := results[footprint.ModeReport], results[footprint.ModeReap]
+	for _, arn := range []string{profileARN, roleARN} {
+		if rep[arn].Outcome != footprint.OutcomeWouldDelete || reap[arn].Outcome != footprint.OutcomeDeleted {
+			t.Errorf("%s: report %s, reap %s; want would-delete and deleted", arn, rep[arn].Outcome, reap[arn].Outcome)
+		}
+	}
+	if rep[policyARN].Outcome != reap[policyARN].Outcome || rep[policyARN].Reason != reap[policyARN].Reason {
+		t.Errorf("the policy: report %s (%s), reap %s (%s); want the same", rep[policyARN].Outcome, rep[policyARN].Reason,
+			reap[policyARN].Outcome, reap[policyARN].Reason)
+	}
+}
+
+// A role whose attached policies cannot be read fails its re-check, in
+// either mode, and its policy is skipped: which of them it would release is
+// not known.
+func TestARoleWhosePoliciesCannotBeReadFails(t *testing.T) {
+	denied := errors.New("AccessDenied: iam:ListAttachedRolePolicies (fake)")
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			a := newAccount()
+			a.attach(policyARN, "spawn-instance-abc")
+			a.listErr = denied
+			o := settled(t, a, mode, iamPlan()[:3])
+			wantOutcome(t, "the role", o[roleARN], footprint.OutcomeFailed, "re-check failed")
+			if !errors.Is(o[roleARN].Err, denied) {
+				t.Errorf("the role's error: %v, want the read's", o[roleARN].Err)
+			}
+			wantOutcome(t, "its policy", o[policyARN], footprint.OutcomeSkipped, roleARN+" depends on it and was failed")
+			for _, d := range a.deletes() {
+				if d == "IAM.DeleteRole" || d == "IAM.DeletePolicy" {
+					t.Errorf("deleted after a failed read: %s", d)
+				}
+			}
+		})
+	}
+}
+
+// An egress proxy that cannot be read fails its groups' re-check, in either
+// mode: the groups are not deleted, and the step is failed with the read's
+// error, not refused as in use (spawn#1731 review, round 1, 3).
+func TestAnEgressProxyThatCannotBeReadFailsItsGroups(t *testing.T) {
+	const cliARN = "arn:aws:ec2:us-east-1:" + acct + ":security-group/sg-cli"
+	denied := errors.New("UnauthorizedOperation: not allowed (fake)")
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			a := newAccount()
+			a.extraSG["sg-cli"] = deploy.ClientsGroupName("vpc-1")
+			a.proxyErr = denied
+			g := planned(cliARN, fs.TypeSecurityGroup, "us-east-1", deploy.ClientsGroupName("vpc-1"), spawnTags(), fs.Facts{})
+			o := settled(t, a, mode, []footprint.Resource{g})
+			got := o[cliARN]
+			wantOutcome(t, "the clients group", got, footprint.OutcomeFailed, "re-check failed")
+			if !errors.Is(got.Err, denied) || errors.Is(got.Err, ErrInUse) {
+				t.Errorf("the group's error: %v, want the inventory's, and not an in-use refusal", got.Err)
+			}
+			noDeletes(t, a)
+		})
+	}
+}
+
+// Settle labels in-use refusals kept (as planned) or refused (found in use),
+// clears their error, and says so in the reason of each step skipped behind
+// one; anything else, a real failure included, is left as it was. It also
+// pins footprint.Execute's wording for a skipped step, which it rewrites.
+func TestSettleLabelsInUseRefusals(t *testing.T) {
+	boom := errors.New("boom")
+	res := &footprint.Result{Actions: []footprint.Action{
+		{ARN: "a", Outcome: footprint.OutcomeFailed, Reason: "re-check failed", Err: &inUseError{name: "a", why: "instance is running", planned: true}},
+		{ARN: "b", Outcome: footprint.OutcomeFailed, Reason: "re-check failed", Err: &inUseError{name: "b", why: "on 1 network interface(s)"}},
+		{ARN: "c", Outcome: footprint.OutcomeFailed, Reason: "delete failed", Err: errors.Join(boom, ErrInUse)},
+		{ARN: "g", Outcome: footprint.OutcomeFailed, Reason: "re-check failed", Err: fmt.Errorf("footprint: describe g: %w", fmt.Errorf("kept g: %w: a job", ErrInUse))},
+		{ARN: "d", Outcome: footprint.OutcomeFailed, Reason: "delete failed", Err: boom},
+		{ARN: "e", Outcome: footprint.OutcomeSkipped, Reason: "a depends on it and was failed"},
+		{ARN: "f", Outcome: footprint.OutcomeSkipped, Reason: "d depends on it and was failed"},
+	}}
+	Settle(res)
+	o := outcomes(res)
+	for _, c := range []struct {
+		arn  string
+		want footprint.Outcome
+		why  string
+	}{
+		{"a", footprint.OutcomeKept, "instance is running"},
+		{"b", footprint.OutcomeRefused, "in use at the re-check: on 1 network interface(s)"},
+		{"c", footprint.OutcomeRefused, "in use at the delete"},
+		{"g", footprint.OutcomeRefused, "in use at the re-check: kept g: in use: a job"},
+		{"d", footprint.OutcomeFailed, "delete failed"},
+		{"e", footprint.OutcomeSkipped, "a depends on it and was kept"},
+		{"f", footprint.OutcomeSkipped, "d depends on it and was failed"},
+	} {
+		wantOutcome(t, c.arn, o[c.arn], c.want, c.why)
+	}
+	for _, arn := range []string{"a", "b", "c", "g"} {
+		if o[arn].Err != nil {
+			t.Errorf("%s keeps its error %v", arn, o[arn].Err)
+		}
+	}
+	if o["d"].Err != boom {
+		t.Errorf("a real failure lost its error: %v", o["d"].Err)
+	}
+
+	// footprint.Execute's own wording, which Settle matches.
+	a := newAccount()
+	a.eniOn["sg-idle"] = true
+	sg := planned(sgARN, fs.TypeSecurityGroup, "us-east-1", "spawn-mpi-x", spawnTags(), fs.Facts{})
+	sg.DependsOn = []string{volARN}
+	raw := outcomes(run(t, a, footprint.ModeReport, []footprint.Resource{
+		planned(volARN, fs.TypeVolume, "us-east-1", "vol-0123456789abcdef0", spawnTags(), fs.Facts{}), sg}))
+	if got, want := raw[volARN].Reason, sgARN+" depends on it and was failed"; got != want {
+		t.Errorf("footprint.Execute's reason for a skipped step is %q, want %q: Settle no longer matches it", got, want)
+	}
+	if got, want := raw[sgARN].Reason, "re-check failed"; got != want {
+		t.Errorf("footprint.Execute's reason for a failed re-check is %q, want %q: Settle no longer matches it", got, want)
 	}
 }

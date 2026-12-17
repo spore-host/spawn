@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`spawn teardown` now keeps anything in use, and everything it depends
+  on, as its help says** (#1720). `spawn footprint -o json` marked in-use
+  resources deletable, and `spawn teardown --plan` in report mode listed
+  them as `would-delete`: a running instance, its volume and security
+  groups, and the role and instance profile it runs under. Reap mode
+  refused each one at the delete itself and counted it `failed`, so the
+  report did not say what reap would do. Now:
+  - `spawn footprint` marks every active resource not deletable.
+  - `spawn teardown`, in either mode, keeps whatever the plan marks active
+    without reading it again. It re-checks everything else just before the
+    delete, and refuses anything in use by then: an instance from pending
+    through stopped, an instance profile on a live instance, a security
+    group on a network interface, a pool with workers, a policy attached to
+    something it does not remove first, or an egress proxy's security
+    groups while the proxy runs. A plan written while something was idle
+    no longer reports it `would-delete` once it is in use.
+  - Everything a kept resource depends on is skipped.
+  - These rows now read `kept` or `refused`, with the reason, in the table
+    and in `-o json`. They no longer read `would-delete` or `failed`.
+  - A spored managed policy attached only to spawn's own roles is no longer
+    counted as in use. Teardown deletes it after those roles, and keeps it
+    while one of them is kept. A policy attached to anything else, or used
+    as a permissions boundary, is kept. Which roles have it attached is read
+    from the account at the re-check, not taken from the plan, so report
+    mode and reap mode agree. IAM can take a few seconds to stop counting a
+    role teardown has just deleted, so teardown re-reads the policy for up
+    to 30 seconds. If IAM still counts the role after that, the policy's row
+    reads `failed`, the policy is not deleted, and teardown exits non-zero.
+  - If teardown cannot read whether a VPC's egress proxy is running, it
+    keeps the proxy's security groups, their rows read `failed`, and
+    teardown exits non-zero. It does not report them as in use.
+  - `spawn teardown --help` now says which attached policies are kept.
+
+  The TTL reaper's account-idle report labels its rows the same way. To
+  deploy, update the reaper's Lambda code: the operated reaper's SAM stack,
+  and `spawn reaper deploy` for a self-hosted one. There are no IAM
+  changes.
+
 ## [0.174.0] - 2026-12-16
 
 ### Changed

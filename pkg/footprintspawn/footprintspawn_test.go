@@ -92,7 +92,7 @@ func TestTaggedLitterIsDeletable(t *testing.T) {
 }
 
 // The never-deletable kinds: user data, the boundary, role=service, foreign
-// (calque, lagotto), and legacy-name. Each is built to look as deletable as
+// (calque, lagotto), legacy-name, and active. Each is built to look as deletable as
 // possible otherwise, so only the rule under test can refuse it.
 func TestNeverDeletable(t *testing.T) {
 	for _, c := range []struct {
@@ -128,6 +128,19 @@ func TestNeverDeletable(t *testing.T) {
 		{"a type spawn only reports",
 			footprint.Resource{ARN: "arn:aws:sns:us-east-1:" + account + ":spawn-pipeline-x", Type: TypeTopic, Name: "spawn-pipeline-x", Tags: spawnTags()},
 			Facts{}, "matches none"},
+		// Active (spawn#1720): footprint.Deletable alone lets these through.
+		{"a running instance",
+			footprint.Resource{ARN: "arn:aws:ec2:us-east-1:" + account + ":instance/i-0123456789abcdef0", Type: TypeInstance, Name: "i-0123456789abcdef0", Tags: spawnTags()},
+			Facts{InUse: "instance is running"}, "class active is never deleted"},
+		{"a security group on a network interface",
+			footprint.Resource{ARN: "arn:aws:ec2:us-east-1:" + account + ":security-group/sg-1", Type: TypeSecurityGroup, Name: "spawn-dcv", Tags: spawnTags()},
+			Facts{InUse: "on 1 network interface(s)"}, "class active is never deleted"},
+		{"an instance profile on a live instance",
+			footprint.Resource{ARN: "arn:aws:iam::" + account + ":instance-profile/spored-instance-profile", Type: TypeInstanceProfile, Name: "spored-instance-profile", Tags: spawnTags()},
+			Facts{InUse: "attached to a live instance", Residue: "spawn's shared spored instance profile"}, "class active is never deleted"},
+		{"a pool queue with workers",
+			footprint.Resource{ARN: "arn:aws:sqs:us-east-1:" + account + ":spawn-pool-x", Type: TypeQueue, Name: "spawn-pool-x", Tags: spawnTags()},
+			Facts{InUse: "the pool has live workers"}, "class active is never deleted"},
 	} {
 		r := finished(c.r, c.f)
 		if r.Deletable {

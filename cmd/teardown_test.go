@@ -4,16 +4,28 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	sdkaws "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/aws-sdk-go-v2/service/iam"
+	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/spore-host/libs/footprint"
 	"github.com/spore-host/libs/lifecycle"
 	libtags "github.com/spore-host/libs/tags"
 
+	"github.com/spore-host/spawn/internal/sdkanswer"
 	"github.com/spore-host/spawn/pkg/aws"
+	"github.com/spore-host/spawn/pkg/egressproxy/deploy"
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
+	"github.com/spore-host/spawn/pkg/instancerole"
+	"github.com/spore-host/spawn/pkg/poolqueue"
+	"github.com/spore-host/spawn/pkg/teardown"
 )
 
 // spawn#1653: `spawn teardown --plan`.
@@ -184,5 +196,290 @@ func TestTeardownRefusesAnIncompletePlan(t *testing.T) {
 	}
 	if got, err := readTeardownPlan(&buf, "-"); err != nil || got.Account != tdAcct {
 		t.Errorf("a complete plan: %+v, %v", got, err)
+	}
+}
+
+// --- spawn#1720: teardown keeps what is in use, and what it depends on ----
+
+// tdAccount answers the reads spawn's deleter (pkg/teardown) makes of a
+// security group, an instance profile, its role and the role's policy, and
+// records every call. eni puts the group on a network interface; attached
+// is the policy's attachment count; group names the group (default
+// spawn-mpi-x); proxyErr fails the egress proxy inventory.
+type tdAccount struct {
+	mu       sync.Mutex
+	calls    []string
+	eni      bool
+	attached int32
+	group    string
+	proxyErr error
+}
+
+func (a *tdAccount) answer(service, op string, in any) (any, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.calls = append(a.calls, service+"."+op)
+	tags := []iamtypes.Tag{{Key: sdkaws.String(libtags.ManagedBy), Value: sdkaws.String("spawn")}}
+	old := sdkaws.Time(time.Now().Add(-30 * 24 * time.Hour))
+	switch service + "." + op {
+	case "EC2.DescribeInstances":
+		for _, f := range in.(*ec2.DescribeInstancesInput).Filters {
+			if sdkaws.ToString(f.Name) == "tag:"+deploy.ProxyTag && a.proxyErr != nil {
+				return nil, a.proxyErr
+			}
+		}
+	case "EC2.DescribeSecurityGroups":
+		name := a.group
+		if name == "" {
+			name = "spawn-mpi-x"
+		}
+		return &ec2.DescribeSecurityGroupsOutput{SecurityGroups: []ec2types.SecurityGroup{{GroupId: sdkaws.String("sg-1"),
+			GroupName: sdkaws.String(name), VpcId: sdkaws.String("vpc-1"),
+			Tags: []ec2types.Tag{{Key: sdkaws.String(libtags.ManagedBy), Value: sdkaws.String("spawn")}}}}}, nil
+	case "EC2.DescribeNetworkInterfaces":
+		if a.eni {
+			return &ec2.DescribeNetworkInterfacesOutput{NetworkInterfaces: []ec2types.NetworkInterface{{}}}, nil
+		}
+	case "IAM.GetInstanceProfile":
+		return &iam.GetInstanceProfileOutput{InstanceProfile: &iamtypes.InstanceProfile{InstanceProfileName: sdkaws.String("spawn-instance-abc"),
+			CreateDate: old, Tags: tags, Roles: []iamtypes.Role{{RoleName: sdkaws.String("spawn-instance-abc")}}}}, nil
+	case "IAM.GetRole":
+		return &iam.GetRoleOutput{Role: &iamtypes.Role{RoleName: sdkaws.String("spawn-instance-abc"), CreateDate: old,
+			RoleLastUsed: &iamtypes.RoleLastUsed{LastUsedDate: old}, Tags: tags}}, nil
+	case "IAM.GetPolicy":
+		return &iam.GetPolicyOutput{Policy: &iamtypes.Policy{Arn: in.(*iam.GetPolicyInput).PolicyArn, PolicyName: sdkaws.String("spored-policy-v3"),
+			AttachmentCount: sdkaws.Int32(a.attached), Tags: tags}}, nil
+	}
+	return nil, nil
+}
+
+// mutations are the calls that change the account.
+func (a *tdAccount) mutations() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var out []string
+	for _, c := range a.calls {
+		op := c[strings.Index(c, ".")+1:]
+		for _, p := range []string{"Delete", "Terminate", "Release", "Remove", "Detach", "Revoke", "Disassociate", "Cancel"} {
+			if strings.HasPrefix(op, p) {
+				out = append(out, c)
+			}
+		}
+	}
+	return out
+}
+
+// tdDeleter is spawn's own deleter over a, with liveProfiles on live
+// instances.
+func tdDeleter(t *testing.T, a *tdAccount, liveProfiles ...string) footprint.Deleter {
+	t.Helper()
+	refs, err := instancerole.CollectReferences(context.Background(), noScheduleRefs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := poolqueue.InUse{Profiles: map[string]bool{}, RunIDs: map[string]bool{}}
+	for _, p := range liveProfiles {
+		u.Profiles[p] = true
+	}
+	return teardown.New(sdkanswer.Config("us-east-1", a.answer), teardown.Options{Account: tdAcct, RoleReferences: refs,
+		Workers: func(context.Context) (poolqueue.InUse, error) { return u, nil }})
+}
+
+// planFile is rs, finished by the footprint's rules from facts, written as
+// `spawn footprint -o json` writes a plan and read back as `spawn teardown
+// --plan` reads it.
+func planFile(t *testing.T, rs []footprint.Resource, facts map[string]fs.Facts) *footprint.Report {
+	t.Helper()
+	rep := footprint.NewReport(fs.Tool, tdAcct, time.Now())
+	for i := range rs {
+		f := facts[rs[i].ARN]
+		f.Account = tdAcct
+		fs.Finish(&rs[i], f)
+	}
+	rep.Resources = rs
+	var buf bytes.Buffer
+	if err := writeFootprintJSON(&buf, rep, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readTeardownPlan(&buf, "-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+const (
+	tdSG      = "arn:aws:ec2:us-east-1:" + tdAcct + ":security-group/sg-1"
+	tdProfile = "arn:aws:iam::" + tdAcct + ":instance-profile/spawn-instance-abc"
+	tdRole    = "arn:aws:iam::" + tdAcct + ":role/spawn-instance-abc"
+	tdPolicy  = "arn:aws:iam::" + tdAcct + ":policy/spore-host/spored-policy-v3"
+	tdInst    = "arn:aws:ec2:us-east-1:" + tdAcct + ":instance/i-0123456789abcdef0"
+	tdQueue   = "arn:aws:sqs:us-east-1:" + tdAcct + ":spawn-pool-run1"
+)
+
+func tdResources() []footprint.Resource {
+	tags := func() map[string]string {
+		return map[string]string{libtags.ManagedBy: "spawn", "spawn:managed": "true"}
+	}
+	return []footprint.Resource{
+		{ARN: tdPolicy, Type: fs.TypeManagedPolicy, Region: fs.RegionGlobal, Name: "spored-policy-v3", Tags: tags()},
+		{ARN: tdRole, Type: fs.TypeRole, Region: fs.RegionGlobal, Name: "spawn-instance-abc", Tags: tags(), DependsOn: []string{tdPolicy}},
+		{ARN: tdProfile, Type: fs.TypeInstanceProfile, Region: fs.RegionGlobal, Name: "spawn-instance-abc", Tags: tags(), DependsOn: []string{tdRole}},
+		{ARN: tdSG, Type: fs.TypeSecurityGroup, Region: "us-east-1", Name: "spawn-mpi-x", Tags: tags()},
+	}
+}
+
+// A plan file written while everything in it was idle, carried out after a
+// network interface took the security group and a running instance the
+// profile: the re-check refuses both, in either mode, keeps the role and
+// policy behind the profile, and deletes nothing. The result says so, in
+// the table and in the JSON.
+func TestTeardownKeepsWhatCameIntoUseSinceThePlan(t *testing.T) {
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			idle := map[string]fs.Facts{tdPolicy: {Residue: "attached only to 1 role(s) listed here, which teardown removes first"}}
+			plan := planFile(t, tdResources(), idle)
+			for _, r := range plan.Resources {
+				if !r.Deletable {
+					t.Fatalf("the idle plan: %s is not deletable (%s)", r.Name, r.Reason)
+				}
+			}
+			a := &tdAccount{eni: true, attached: 1}
+			res, err := executeTeardown(context.Background(), plan, tdAcct, mode, tdDeleter(t, a, "spawn-instance-abc"), localLease)
+			if res == nil {
+				t.Fatalf("execute: %v", err)
+			}
+			if err := teardownExitError(res, err); err != nil {
+				t.Errorf("keeping what is in use is an error: %v", err)
+			}
+			got := map[string]footprint.Action{}
+			for _, act := range res.Actions {
+				got[act.ARN] = act
+			}
+			for arn, want := range map[string]footprint.Outcome{
+				tdSG: footprint.OutcomeRefused, tdProfile: footprint.OutcomeRefused,
+				tdRole: footprint.OutcomeSkipped, tdPolicy: footprint.OutcomeSkipped,
+			} {
+				if got[arn].Outcome != want {
+					t.Errorf("%s: %s (%s), want %s", arn, got[arn].Outcome, got[arn].Reason, want)
+				}
+			}
+			if m := a.mutations(); len(m) != 0 {
+				t.Errorf("changed the account: %v", m)
+			}
+			var table, js bytes.Buffer
+			renderTeardown(&table, res)
+			if !strings.Contains(table.String(), "refused 2, skipped 2") || !strings.Contains(table.String(), "on 1 network interface(s)") {
+				t.Errorf("the table:\n%s", table.String())
+			}
+			if err := json.NewEncoder(&js).Encode(res); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(js.String(), `"outcome":"refused","reason":"in use at the re-check: attached to a live instance"`) {
+				t.Errorf("the JSON does not say why the profile was kept:\n%s", js.String())
+			}
+		})
+	}
+}
+
+// An egress proxy's group whose proxy cannot be read is not deleted, in
+// either mode, and the teardown fails, saying why: not knowing whether the
+// proxy runs is not the same as knowing it does (spawn#1731 review, round 1,
+// 3). Before, a denied or throttled read was reported refused, in use, and
+// the teardown exited 0.
+func TestTeardownFailsWhenTheEgressProxyCannotBeRead(t *testing.T) {
+	denied := errors.New("UnauthorizedOperation: ec2:DescribeInstances is not allowed (fake)")
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			rs := tdResources()[3:] // the security group
+			rs[0].Name = deploy.ClientsGroupName("vpc-1")
+			plan := planFile(t, rs, nil)
+			a := &tdAccount{group: deploy.ClientsGroupName("vpc-1"), proxyErr: denied}
+			res, err := executeTeardown(context.Background(), plan, tdAcct, mode, tdDeleter(t, a), localLease)
+			if res == nil {
+				t.Fatalf("execute: %v", err)
+			}
+			if act := res.Actions[0]; act.Outcome != footprint.OutcomeFailed {
+				t.Errorf("the group: %s (%s), want failed", act.Outcome, act.Reason)
+			}
+			if err := teardownExitError(res, err); !errors.Is(err, denied) {
+				t.Errorf("the exit error: %v, want the inventory's", err)
+			}
+			if m := a.mutations(); len(m) != 0 {
+				t.Errorf("changed the account: %v", m)
+			}
+		})
+	}
+}
+
+// The help's list of what is in use (cmd/teardown.go, spawn#1720), held to
+// the behaviour: each kind it names, as the footprint classes it, is kept in
+// either mode, and so is what it depends on; nothing is read for it, nothing
+// deleted. A kind added to the help without a case here fails, and so does a
+// case the help no longer names.
+func TestTeardownHelpsInUseListIsKept(t *testing.T) {
+	long := strings.Join(strings.Fields(teardownCmd.Long), " ")
+	_, rest, ok := strings.Cut(long, "Anything in use (")
+	list, tail, ok2 := strings.Cut(rest, ")")
+	if !ok || !ok2 || !strings.HasPrefix(tail, " is kept, and so is everything it depends on.") {
+		t.Fatalf("the help no longer says what is in use is kept, with what it depends on:\n%s", teardownCmd.Long)
+	}
+	type kind struct {
+		r     footprint.Resource
+		inUse string
+	}
+	all := tdResources()
+	byARN := map[string]footprint.Resource{}
+	for _, r := range all {
+		byARN[r.ARN] = r
+	}
+	tags := byARN[tdSG].Tags
+	kinds := map[string]kind{
+		"a live instance": {footprint.Resource{ARN: tdInst, Type: fs.TypeInstance, Region: "us-east-1", Name: "i-0123456789abcdef0", Tags: tags,
+			DependsOn: []string{tdSG}}, "instance is running"},
+		"an instance profile on one":              {byARN[tdProfile], "attached to a live instance"},
+		"a security group on a network interface": {byARN[tdSG], "on 1 network interface(s)"},
+		"a pool with workers": {footprint.Resource{ARN: tdQueue, Type: fs.TypeQueue, Region: "us-east-1", Name: "spawn-pool-run1", Tags: tags},
+			"the pool has live workers"},
+		"a policy attached to anything teardown does not remove first": {byARN[tdPolicy],
+			"attached to 1 user(s), group(s) or role(s) this footprint does not list"},
+	}
+	named := map[string]bool{}
+	for _, item := range strings.Split(list, ", ") {
+		named[item] = true
+		k, ok := kinds[item]
+		if !ok {
+			t.Errorf("the help says %q is kept, and no case here shows it", item)
+			continue
+		}
+		for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+			rs := []footprint.Resource{k.r}
+			for _, d := range k.r.DependsOn {
+				rs = append(rs, byARN[d])
+			}
+			plan := planFile(t, rs, map[string]fs.Facts{k.r.ARN: {InUse: k.inUse}})
+			a := &tdAccount{}
+			res, err := executeTeardown(context.Background(), plan, tdAcct, mode, tdDeleter(t, a), localLease)
+			if res == nil {
+				t.Fatalf("%s: %v", item, err)
+			}
+			for _, act := range res.Actions {
+				want := footprint.OutcomeSkipped
+				if act.ARN == k.r.ARN {
+					want = footprint.OutcomeKept
+				}
+				if act.Outcome != want {
+					t.Errorf("%s, %s mode: %s %s (%s), want %s", item, mode, act.Outcome, act.Name, act.Reason, want)
+				}
+			}
+			if len(a.calls) != 0 {
+				t.Errorf("%s, %s mode: the account was read or changed for what the plan keeps: %v", item, mode, a.calls)
+			}
+		}
+	}
+	for item := range kinds {
+		if !named[item] {
+			t.Errorf("the help no longer names %q among what is kept", item)
+		}
 	}
 }

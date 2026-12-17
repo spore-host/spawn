@@ -51,9 +51,10 @@ not user data. A resource that only spawn's
 name or the old spawn:managed tag matched (ownership legacy-name), and anything
 another tool owns (calque, lagotto), is never deleted. Anything in use (a live
 instance, an instance profile on one, a security group on a network interface,
-a pool with workers, an attached policy) is kept, and so is everything it
-depends on. Dependents go first: an instance before its security group and
-profile, a profile before its role, a role before its policies.
+a pool with workers, a policy attached to anything teardown does not remove
+first) is kept, and so is everything it depends on. Dependents go first: an
+instance before its security group and profile, a profile before its role, a
+role before its policies.
 
 --mode report (the default) re-checks everything and deletes nothing: it says
 what reap would do. --mode reap deletes, and needs --yes.
@@ -226,7 +227,8 @@ func teardownRoleReferences(ctx context.Context) (instancerole.References, strin
 type leaseFunc func(ctx context.Context) (*lifecycle.Lease, error)
 
 // executeTeardown checks rep against the account it is carried out in, and
-// runs it: footprint.NewPlan with spawn's patterns, then footprint.Execute.
+// runs it: footprint.NewPlan with spawn's patterns, then footprint.Execute,
+// whose steps kept because they are in use teardown.Settle labels.
 func executeTeardown(ctx context.Context, rep *footprint.Report, account string, mode footprint.Mode, deleter footprint.Deleter, lease leaseFunc) (*footprint.Result, error) {
 	switch {
 	case rep.Tool != fs.Tool:
@@ -247,7 +249,9 @@ func executeTeardown(ctx context.Context, rep *footprint.Report, account string,
 			return nil, fmt.Errorf("take the teardown lease: %w", err)
 		}
 	}
-	return footprint.Execute(ctx, plan, mode, deleter, l)
+	res, err := footprint.Execute(ctx, plan, mode, deleter, l)
+	teardown.Settle(res)
+	return res, err
 }
 
 // noLeaseScope is the scope of the stand-in lease.

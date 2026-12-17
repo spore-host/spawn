@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"strings"
 	"sync"
@@ -32,6 +33,7 @@ import (
 	"github.com/spore-host/spawn/pkg/lifecyclemark"
 	"github.com/spore-host/spawn/pkg/pipeline"
 	spawnsweep "github.com/spore-host/spawn/pkg/sweep"
+	"github.com/spore-host/spawn/pkg/teardown"
 )
 
 const idleAcct = "111122223333"
@@ -176,6 +178,8 @@ type recordingDeleter struct {
 	// describedARNs are the resources re-read, in order.
 	describedARNs []string
 	deleted       []string
+	// inUse are the resources the re-check finds in use, by ARN: why.
+	inUse map[string]string
 }
 
 func (d *recordingDeleter) Describe(_ context.Context, r footprint.Resource) (footprint.Resource, error) {
@@ -183,6 +187,10 @@ func (d *recordingDeleter) Describe(_ context.Context, r footprint.Resource) (fo
 	defer d.mu.Unlock()
 	d.described++
 	d.describedARNs = append(d.describedARNs, r.ARN)
+	if why, ok := d.inUse[r.ARN]; ok {
+		// As pkg/teardown's Describe refuses one (spawn#1720).
+		return footprint.Resource{}, fmt.Errorf("kept %s: %w: %s", r.Name, teardown.ErrInUse, why)
+	}
 	return footprint.Resource{Tags: r.Tags}, nil
 }
 
@@ -658,5 +666,32 @@ func TestAccountIdleConstantsAgree(t *testing.T) {
 		if pipelineFinished(string(st)) != st.IsTerminal() {
 			t.Errorf("pipeline status %s: finished=%t, IsTerminal=%t", st, pipelineFinished(string(st)), st.IsTerminal())
 		}
+	}
+}
+
+// spawn#1720: what the plan's re-check finds in use is logged kept, with
+// why (teardown.Settle), not would-delete, nor failed with its why only in
+// an error; and what depends on it stays out of would_delete.
+func TestAccountIdleLogsWhatTheReCheckFindsInUseAsRefused(t *testing.T) {
+	w := newIdleWorld(t)
+	sg := "arn:aws:ec2:us-east-1:" + idleAcct + ":security-group/sg-0123456789abcdef0"
+	w.deleter.inUse = map[string]string{sg: "on 1 network interface(s)"}
+	w.markActive("us-east-1", lifecycle.ScopeGlobal)
+	w.run()
+	w.clock.add(leasejudge.MarkBound + 25*time.Hour)
+	if sum := w.run(); sum.AccountIdleReported != 2 || sum.AccountIdleWouldDelete != 1 {
+		t.Fatalf("%+v: want both scopes reported, and only the role would-delete", sum)
+	}
+	logs := w.logs.String()
+	for _, want := range []string{
+		`outcome=refused type=AWS::EC2::SecurityGroup name=spawn-mpi-x arn=` + sg + ` reason="in use at the re-check: `,
+		"account-idle REPORT account=" + idleAcct + " region=us-east-1 would_delete=0 kept=2",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("logs lack %q:\n%s", want, logs)
+		}
+	}
+	if len(w.deleter.deleted) != 0 {
+		t.Errorf("report mode deleted %v", w.deleter.deleted)
 	}
 }
