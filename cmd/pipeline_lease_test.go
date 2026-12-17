@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
@@ -92,11 +94,13 @@ func (f *pipelineAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // pipelineLeaseRun is one `spawn pipeline launch` against pipelineAWS and a
 // lifecycle lease of lifecycletest fakes: what it returned, the order of its
-// lease and AWS calls, and the fakes by table region.
+// lease and AWS calls, the fakes by table region, and what lifecyclemark
+// told the user.
 type pipelineLeaseRun struct {
-	err    error
-	seq    []string
-	tables map[string]*lifecycletest.Fake
+	err     error
+	seq     []string
+	tables  map[string]*lifecycletest.Fake
+	userOut string
 }
 
 // launchPipelineWithLease runs runLaunchPipeline on the definition p, with
@@ -105,6 +109,25 @@ type pipelineLeaseRun struct {
 // regionFlag.
 func launchPipelineWithLease(t *testing.T, p *pipeline.Pipeline, regionFlag string, activeRun bool) pipelineLeaseRun {
 	t.Helper()
+	return launchPipeline(t, p, pipelineLease{regionFlag: regionFlag, activeRun: activeRun})
+}
+
+// pipelineLease is what launchPipeline runs a launch with.
+type pipelineLease struct {
+	regionFlag string
+	activeRun  bool
+	// createDelay is how many polls each new lease table answers CREATING
+	// (lifecycletest.Fake.CreateDelay); held, the scopes whose lease a
+	// teardown holds.
+	createDelay int
+	held        []string
+}
+
+// launchPipeline is launchPipelineWithLease with the lease's tables in the
+// test's hands. A mark's waits take no time.
+func launchPipeline(t *testing.T, p *pipeline.Pipeline, o pipelineLease) pipelineLeaseRun {
+	t.Helper()
+	regionFlag, activeRun := o.regionFlag, o.activeRun
 	dir := isolateAWSEnv(t)
 	withLogDir(t, false)
 	t.Setenv("HOME", dir)
@@ -141,17 +164,24 @@ func launchPipelineWithLease(t *testing.T, p *pipeline.Pipeline, regionFlag stri
 	})
 
 	run := pipelineLeaseRun{tables: map[string]*lifecycletest.Fake{}}
-	var debug bytes.Buffer
+	var debug, userOut bytes.Buffer
 	restore := lifecyclemark.Override(func(_ awssdk.Config, region string) (lifecycle.API, error) {
 		f.add("lease " + region)
 		fk, ok := run.tables[region]
 		if !ok {
 			fk = lifecycletest.New()
+			fk.CreateDelay = o.createDelay
+			for _, s := range o.held {
+				if leaseTableRegion(s) == region {
+					holdSpawnLease(t, fk, s)
+				}
+			}
 			run.tables[region] = fk
 		}
 		return fk, nil
-	}, io.Discard, func(format string, args ...any) { fmt.Fprintf(&debug, format+"\n", args...) })
+	}, &userOut, func(format string, args ...any) { fmt.Fprintf(&debug, format+"\n", args...) })
 	t.Cleanup(restore)
+	t.Cleanup(lifecyclemark.OverrideSleep(func(context.Context, time.Duration) error { return nil }))
 
 	_ = captureStderr(t, func() {
 		_ = captureStdout(t, func() { run.err = runLaunchPipeline(launchPipelineCmd, []string{file}) })
@@ -159,6 +189,7 @@ func launchPipelineWithLease(t *testing.T, p *pipeline.Pipeline, regionFlag stri
 	f.mu.Lock()
 	run.seq = append([]string(nil), f.seq...)
 	f.mu.Unlock()
+	run.userOut = userOut.String()
 	if debug.Len() > 0 {
 		t.Logf("lifecyclemark: %s", debug.String())
 	}
@@ -233,6 +264,47 @@ func TestPipelineLaunchMarksTheStageRegionsBeforeCreating(t *testing.T) {
 	}
 	if len(run.tables) != 3 {
 		t.Errorf("lease tables touched in %d regions (%v), want the 3 the stages launch in", len(run.tables), run.leaseCalls())
+	}
+}
+
+// A first launch in a self-hosted account creates the lease's table in each
+// stage region, a few seconds each. Those waits are no teardown's: however
+// long they take together, the launch says nothing of a teardown (the
+// review of #1732; lifecyclemark counts only a teardown's waits, per
+// scope), and marks every region.
+func TestPipelineLaunchSaysNothingOfATeardownWhileTablesAreMade(t *testing.T) {
+	p := leasePipeline()
+	for i, r := range []string{"ap-south-1", "ca-central-1", "eu-central-1"} {
+		p.Stages = append(p.Stages, pipeline.Stage{StageID: fmt.Sprintf("more%d", i), InstanceType: "t3.micro", InstanceCount: 1,
+			Region: r, Command: "true", DependsOn: []string{"report"}})
+	}
+	run := launchPipeline(t, p, pipelineLease{createDelay: 4})
+	if strings.Contains(run.userOut, "teardown") {
+		t.Errorf("the tables being made printed %q: no teardown holds any lease", run.userOut)
+	}
+	for _, scope := range []string{"ap-south-1", "ca-central-1", "eu-central-1", "eu-west-1", "us-east-1", "us-west-2", lifecyclemark.ScopeGlobal} {
+		if !run.marked(scope) {
+			t.Errorf("%s is not marked ACTIVE (calls: %v)", scope, run.seq)
+		}
+	}
+}
+
+// A teardown still holding a stage region's lease after the mark's wait
+// stops the launch before anything is created (spawn#1726): no IAM, S3,
+// record or orchestrator call, and the error says a teardown is running
+// there. The user was told about the wait.
+func TestPipelineLaunchStopsWhileATeardownRuns(t *testing.T) {
+	run := launchPipeline(t, leasePipeline(), pipelineLease{held: []string{"eu-west-1"}})
+	if !errors.Is(run.err, lifecyclemark.ErrTeardownRunning) || !strings.Contains(run.err.Error(), "eu-west-1") {
+		t.Fatalf("launch: %v, want ErrTeardownRunning naming eu-west-1 (calls: %v)", run.err, run.seq)
+	}
+	for _, s := range run.seq {
+		if strings.HasPrefix(s, "iam:") || strings.HasPrefix(s, "s3:") || strings.HasPrefix(s, "lambda:") || s == "dynamodb:PutItem" {
+			t.Errorf("the launch went on to %q while a teardown runs: %v", s, run.seq)
+		}
+	}
+	if !strings.Contains(run.userOut, "waiting for spawn's teardown lease in eu-west-1") {
+		t.Errorf("the user was not told about the wait: %q", run.userOut)
 	}
 }
 

@@ -417,8 +417,11 @@ func runLaunchPipeline(cmd *cobra.Command, args []string) error {
 	// self-hosted or single-account deployment) a teardown can claim the
 	// account, and the mark fences it. After the read-only refusals above
 	// (an active run, a stage type without EFA), so a launch they refuse
-	// writes nothing.
-	lifecyclemark.Mark(ctx, cfg, pipelineLeaseScopes(p, region)...)
+	// writes nothing. A teardown still running in one of the scopes after
+	// the mark's wait refuses the launch (spawn#1726): nothing is created.
+	if err := lifecyclemark.Mark(ctx, cfg, pipelineLeaseScopes(p, region)...); err != nil {
+		return err
+	}
 
 	// The stages' instance profile, scoped to the pipeline's bucket and prefix.
 	// The shared default spored profile has no access to pipeline data, so the

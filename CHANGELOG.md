@@ -92,9 +92,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     no EFA. Neither writes anything, not even the lease. Then the mark.
     Then the stage instance profile, the upload, the run's record and the
     orchestrator.
-  - **What you'll notice:** usually nothing. If a teardown holds the lease
-    in one of those regions, the launch waits for it, up to 10 minutes,
-    and says so on stderr after 30 seconds, as `spawn launch` does.
+  - **What you'll notice:** usually nothing. If a teardown is running in
+    one of those regions, the launch waits for it, up to 10 minutes, and
+    says so on stderr after 30 seconds, as `spawn launch` does. If the
+    teardown is still running then, the launch stops and creates nothing.
   - In spore.host's own infra account nothing is marked, as before: no
     idle teardown runs there.
   - A mark that fails (most often, your IAM lacks the lease actions) is
