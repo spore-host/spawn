@@ -4,7 +4,8 @@
 //
 // The answer runs at the end of the Initialize step, after every other
 // Initialize middleware and before serialization, so nothing is sent: a call
-// returns what the test's Func returns. A Func that returns a nil output and
+// returns what the test's Func returns, or its context's error when the
+// context is already done. A Func that returns a nil output and
 // no error gets the operation's zero output (for the services in clientTypes).
 package sdkanswer
 
@@ -43,13 +44,30 @@ type Func func(service, op string, in any) (out any, err error)
 // MiddlewareID is the ID the answerer registers in the Initialize step.
 const MiddlewareID = "spawn/sdkanswer"
 
+// FuncContext is a Func that is also given the call's context: an answer
+// that has its effect and then fails because the caller has given up, as a
+// call cut off by a Ctrl-C or a deadline can (the service acted, the caller
+// never learns what it did).
+type FuncContext func(ctx context.Context, service, op string, in any) (out any, err error)
+
 // Install makes every client built from cfg answer through f.
 func Install(cfg *aws.Config, f Func) {
+	InstallContext(cfg, func(_ context.Context, service, op string, in any) (any, error) { return f(service, op, in) })
+}
+
+// InstallContext is Install for a FuncContext.
+func InstallContext(cfg *aws.Config, f FuncContext) {
 	cfg.APIOptions = append(cfg.APIOptions, func(stack *middleware.Stack) error {
 		return stack.Initialize.Add(middleware.InitializeMiddlewareFunc(MiddlewareID,
 			func(ctx context.Context, in middleware.InitializeInput, _ middleware.InitializeHandler) (middleware.InitializeOutput, middleware.Metadata, error) {
+				// A call on a context already done fails, as it would before
+				// it reached the network, so a test sees a call a cancelled
+				// caller could not have made.
+				if err := ctx.Err(); err != nil {
+					return middleware.InitializeOutput{}, middleware.Metadata{}, err
+				}
 				service, op := awsmiddleware.GetServiceID(ctx), awsmiddleware.GetOperationName(ctx)
-				out, err := f(service, op, in.Parameters)
+				out, err := f(ctx, service, op, in.Parameters)
 				if err != nil {
 					return middleware.InitializeOutput{}, middleware.Metadata{}, err
 				}
@@ -67,13 +85,18 @@ func Install(cfg *aws.Config, f Func) {
 // static credentials, no retries, and an HTTP client that refuses every
 // request (nothing reaches it while f answers).
 func Config(region string, f Func) aws.Config {
+	return ConfigContext(region, func(_ context.Context, service, op string, in any) (any, error) { return f(service, op, in) })
+}
+
+// ConfigContext is Config for a FuncContext.
+func ConfigContext(region string, f FuncContext) aws.Config {
 	cfg := aws.Config{
 		Region:      region,
 		Credentials: aws.AnonymousCredentials{},
 		HTTPClient:  refuse{},
 		Retryer:     func() aws.Retryer { return aws.NopRetryer{} },
 	}
-	Install(&cfg, f)
+	InstallContext(&cfg, f)
 	return cfg
 }
 

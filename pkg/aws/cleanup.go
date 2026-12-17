@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	rgt "github.com/aws/aws-sdk-go-v2/service/resourcegroupstaggingapi"
 	rgttypes "github.com/aws/aws-sdk-go-v2/service/resourcegroupstaggingapi/types"
+	libtags "github.com/spore-host/libs/tags"
 )
 
 // ManagedResource is one spawn-created AWS resource discovered by tag.
@@ -537,9 +538,11 @@ func parseARN(arn string) (service, resourceType, id string) {
 // hasRunningInstance is whether any spawn-managed instance is running/pending in
 // the same region: shared infra (security group, key pair, IAM role/profile) is
 // only an orphan once nothing is running. EBS volumes in 'available' state are
-// orphans regardless (nothing is attached to them).
+// orphans regardless (nothing is attached to them), unless kept (IsKeptByTag).
 func IsLikelyOrphan(r ManagedResource, hasRunningInstance bool) bool {
 	switch {
+	case IsKeptByTag(r):
+		return false // kept on purpose; never an orphan (spawn#1686)
 	case r.ResourceType == "instance":
 		return false // instances aren't orphans; they're the thing infra serves
 	case r.ResourceType == "volume":
@@ -772,6 +775,15 @@ func ignoreNotFound(err error, notFoundCode string) error {
 // spawn-instance-<hash>.
 func isSharedSporedIdentity(id string) bool {
 	return id == SporedRoleName || id == SporedInstanceProfileName
+}
+
+// IsKeptByTag reports whether a resource is tagged to be kept:
+// spore-host:permanent=true (a `spawn snapshot mount --keep` volume, spawn#1686,
+// or anything its owner marked so), or spore-host:role=service (spore.host's own
+// service). The footprint classes both permanent, so no teardown deletes them,
+// and `spawn cleanup` and `spawn orphans` must keep them too.
+func IsKeptByTag(r ManagedResource) bool {
+	return libtags.IsPermanent(r.Tags) || libtags.IsService(r.Tags)
 }
 
 // IsSharedSporedIdentity reports whether a resource is spawn's shared, reused

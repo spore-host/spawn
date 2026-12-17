@@ -145,6 +145,13 @@ func TestIsLikelyOrphan(t *testing.T) {
 		{"iam role with instances", ManagedResource{Service: "iam", ResourceType: "role"}, true, false},
 		{"instance never orphan", ManagedResource{ResourceType: "instance", State: "stopped"}, false, false},
 		{"table never orphan", ManagedResource{Service: "dynamodb", ResourceType: "table"}, false, false},
+		// spawn#1686: tagged to be kept (a `snapshot mount --keep` volume) is never an orphan.
+		{"kept available volume not orphan", ManagedResource{ResourceType: "volume", State: "available",
+			Tags: map[string]string{"spore-host:permanent": "true"}}, true, false},
+		{"permanent=false volume still orphan", ManagedResource{ResourceType: "volume", State: "available",
+			Tags: map[string]string{"spore-host:permanent": "false"}}, true, true},
+		{"role=service SG not orphan", ManagedResource{ResourceType: "security-group",
+			Tags: map[string]string{"spore-host:role": "service"}}, false, false},
 	}
 	for _, c := range cases {
 		if got := IsLikelyOrphan(c.r, c.hasRunning); got != c.want {

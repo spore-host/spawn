@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/spore-host/libs/i18n"
+	libtags "github.com/spore-host/libs/tags"
 	"github.com/spore-host/spawn/pkg/aws"
 	"github.com/spore-host/spawn/pkg/bucketsweep"
 	spawnconfig "github.com/spore-host/spawn/pkg/config"
@@ -277,6 +278,8 @@ func runCleanup(cmd *cobra.Command, args []string) error {
 			// blanket sentence was wrong for one of them.
 			reason := "still in use"
 			switch {
+			case aws.IsKeptByTag(r):
+				reason = keptNotYetReason(r)
 			case aws.IsSharedSporedIdentity(r):
 				reason = "shared infrastructure reused by every launch — never removed"
 			case r.ResourceType == "placement-group":
@@ -368,8 +371,9 @@ func runCleanup(cmd *cobra.Command, args []string) error {
 //     Counting these as "removable" overstates both the dry-run preview and
 //     the real confirmation prompt (spawn#516) — they must be split out, not
 //     folded into removable just because they aren't running or an address.
-//   - notYet: resources that exist but cannot be removed yet — currently only a
-//     placement group that still has members. EC2 refuses to delete one, so
+//   - notYet: resources that exist but are not removed: one tagged to be kept
+//     (aws.IsKeptByTag, spawn#1686), and those that cannot be removed yet, such
+//     as a placement group that still has members. EC2 refuses to delete one, so
 //     offering it is a wait ending in a failure. Kept OUT of `running`, which
 //     aborts the whole cleanup: a group whose only members are stopped
 //     instances must not block cleanup from terminating those very instances
@@ -380,6 +384,11 @@ func splitCleanupResources(found []aws.ManagedResource) (running, addresses, alr
 		switch {
 		case r.IsRunningInstance():
 			running = append(running, r)
+		case r.State != "deleted" && aws.IsKeptByTag(r):
+			// Tagged to be kept (spore-host:permanent=true, as a
+			// `spawn snapshot mount --keep` volume is, or role=service): every
+			// teardown keeps it, so cleanup does too (spawn#1686).
+			notYet = append(notYet, r)
 		case aws.IsOrphanedSpawnAddress(r):
 			// An Elastic IP a multi-interface EFA launch allocated whose instance
 			// is gone (#661): spawn's, billing, and released here.
@@ -444,6 +453,14 @@ func writeCleanupLog(f *os.File, line string) {
 		return
 	}
 	_, _ = f.WriteString(strings.TrimRight(line, "\n") + "\n")
+}
+
+// keptNotYetReason is why cleanup keeps a resource aws.IsKeptByTag keeps.
+func keptNotYetReason(r aws.ManagedResource) string {
+	if libtags.IsService(r.Tags) {
+		return "spore.host's own service (" + libtags.Role + "=" + libtags.RoleService + "); never removed"
+	}
+	return "tagged " + libtags.Permanent + "=" + libtags.PermanentTrue + " to be kept (e.g. by `spawn snapshot mount --keep`); never removed here, delete it yourself when you are done"
 }
 
 func launchAddressNotYetReason(r aws.ManagedResource) string {

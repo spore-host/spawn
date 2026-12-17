@@ -65,6 +65,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `spawn schedule resume` and `spawn pipeline launch` don't mark the
     lease yet either: #1722 and #1721.
 
+- **`spawn snapshot mount` no longer leaves its volume behind when the
+  instance terminates** (#1686). The volume it creates from the snapshot is
+  now deleted with the instance, as each `spawn launch --attach-volume` copy
+  is. The snapshot stays. Before, the volume outlived the instance and kept
+  billing until you deleted it or ran `spawn cleanup`.
+  - **What you'll notice:** the mount prints whether the volume is deleted
+    with the instance.
+  - **If EC2 refuses** to set the volume to be deleted with the instance
+    (`ec2:ModifyInstanceAttribute`), the mount still works. spawn warns
+    that the volume will outlive the instance, and that `spawn cleanup`
+    removes it once the instance is gone. No instance role spawn provides
+    can make that call yet, or create and attach the volume: #1728.
+  - **When the mount fails or is cancelled:** the volume it created
+    doesn't outlive the instance. This covers Ctrl-C, a wait that runs out
+    and an attach that fails.
+    - If the volume is attached or attaching to the instance, it's set to be
+      deleted with the instance.
+    - Otherwise it's deleted (`ec2:DeleteVolume`), after spawn waits for it
+      to finish creating if it hasn't yet.
+    - If spawn can't do either, the error names the volume, says what state
+      it's in, and gives the command that removes it.
+    - `--keep` keeps the volume in every one of these cases.
+  - **An attach that reports an error but started anyway** (a retried
+    request, or a lost response) is now used: the mount goes on with that
+    volume, instead of trying to delete a volume that's in use. spawn looks
+    for the attach for up to 20 seconds, as EC2 may not show it at once. A
+    volume whose delete EC2 refuses as in use is set to be deleted with the
+    instance.
+  - **A Ctrl-C while the volume is being created** no longer leaves a
+    volume spawn doesn't know about. The request runs to its end, and the
+    volume is then cleaned up. A request whose answer is lost is sent
+    again with the same `ClientToken`, so EC2 returns the volume it made
+    rather than making a second. If that fails too, the error says a volume
+    may exist, and how to find it.
+  - **A volume EC2 doesn't list yet** (it was just created) is waited for,
+    not taken for gone. If EC2 refuses to delete it because it doesn't know
+    the volume yet, spawn waits for it to show up and deletes it then.
+  - **A delete that EC2 refuses is never reported as a deleted volume.**
+    spawn tries again, or sets the volume to be deleted with the instance,
+    or names it in the error as left behind.
+  - **An attachment EC2 shows as `busy`** (attached, with the device in
+    use) now counts as attached. The mount goes on, and the volume is set
+    to be deleted with the instance. Before, spawn waited for the attach
+    until the wait ran out, then left the volume behind.
+  - **A volume still attaching when the mount fails** is set to be deleted
+    with the instance once the attach is done. EC2 may refuse that while
+    the attach is in progress, so spawn tries again for up to 2 minutes.
+    Before, it tried once and could leave the volume attached for good. A
+    refusal for lack of permission isn't retried.
+  - **A mount that succeeds also tries again** if EC2 briefly refuses to
+    set the volume to be deleted with the instance just after the attach,
+    instead of warning at once that the volume will outlive the instance.
+  - **After a Ctrl-C, spawn says it's cleaning up.** It names the volume,
+    says this can take a few minutes, and that a second Ctrl-C stops at
+    once and leaves the volume behind. When the cleanup ends, it says
+    whether anything was left behind, and that `spawn cleanup` removes it
+    once the instance is gone.
+
+### Added
+
+- **`spawn snapshot mount --keep`** keeps the volume after the instance is
+  gone (#1686). The volume is tagged `spore-host:permanent=true`, and
+  deleting it is up to you.
+  - `spawn cleanup` and `spawn orphans` now leave alone anything tagged
+    `spore-host:permanent=true` or `spore-host:role=service`, as
+    `spawn teardown` and the reaper already did.
+  - Before, `spawn cleanup` offered to delete any unattached spawn volume,
+    so a volume you meant to keep was one cleanup away from deletion.
+
 ## [0.173.0] - 2026-12-16
 
 ### Changed
