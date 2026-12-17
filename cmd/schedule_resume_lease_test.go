@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -19,6 +22,7 @@ import (
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/smithy-go"
 	"github.com/spore-host/libs/lifecycle"
 	"github.com/spore-host/libs/lifecycle/lifecycletest"
 
@@ -87,22 +91,37 @@ type scheduleLeaseRun struct {
 	seq    []string
 	tables map[string]*lifecycletest.Fake
 	log    string // the standard log, spawn's diagnostic log
+	stdLog *bytes.Buffer
+}
+
+// scheduleParams is what downloadScheduleParams returns in a test: the
+// schedule's uploaded params, or err.
+type scheduleParams struct {
+	pf  *ParamFileFormat
+	err error
+}
+
+// multiRegionParams is a schedule's params whose rows launch in us-west-2
+// and ap-south-1, and, by the defaults, ca-central-1.
+func multiRegionParams() *ParamFileFormat {
+	return &ParamFileFormat{
+		Defaults: map[string]interface{}{"region": "ca-central-1", "instance_type": "t3.micro"},
+		Params:   []map[string]interface{}{{"trial": "a"}, {"trial": "b", "region": "us-west-2"}, {"trial": "c", "region": "ap-south-1"}},
+	}
 }
 
 // resumeScheduleWithLease runs runScheduleResume on rec (nil: no such
-// schedule), with the infra and compute credentials the caller's own.
+// schedule) whose uploaded params are multiRegionParams, with the infra and
+// compute credentials the caller's own.
 func resumeScheduleWithLease(t *testing.T, rec *scheduler.ScheduleRecord) scheduleLeaseRun {
 	t.Helper()
-	dir := isolateAWSEnv(t)
-	withLogDir(t, false)
-	t.Setenv("HOME", dir)
-	t.Setenv("USERPROFILE", dir)
-	t.Setenv("AWS_ACCESS_KEY_ID", "AKIDTEST")
-	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
-	t.Setenv("AWS_REGION", "us-east-1")
-	t.Setenv("AWS_MAX_ATTEMPTS", "1")
-	t.Setenv("SPAWN_INFRA_PROFILE", "")
+	return resumeScheduleWith(t, rec, scheduleParams{pf: multiRegionParams()})
+}
 
+// resumeScheduleWith is resumeScheduleWithLease with the params in the
+// test's hands.
+func resumeScheduleWith(t *testing.T, rec *scheduler.ScheduleRecord, params scheduleParams) scheduleLeaseRun {
+	t.Helper()
 	f := &scheduleAWS{}
 	id := "sched-20261216-000000"
 	if rec != nil {
@@ -116,11 +135,41 @@ func resumeScheduleWithLease(t *testing.T, rec *scheduler.ScheduleRecord) schedu
 			f.record[k] = ddbWire(t, v)
 		}
 	}
+	prev := downloadScheduleParams
+	downloadScheduleParams = func(_ context.Context, _ *scheduler.Client, r *scheduler.ScheduleRecord) (*ParamFileFormat, error) {
+		f.add("s3:GetObject " + r.S3ParamsKey)
+		return params.pf, params.err
+	}
+	t.Cleanup(func() { downloadScheduleParams = prev })
+	run := scheduleLeaseEnv(t, f)
+	// Run outside cobra, so the command's context is the test's.
+	scheduleResumeCmd.SetContext(context.Background())
+	_ = captureStderr(t, func() { run.err = runScheduleResume(scheduleResumeCmd, []string{id}) })
+	return finishScheduleRun(run, f)
+}
+
+// scheduleLeaseEnv points the AWS SDK at f, with the caller's own
+// credentials for infra and compute alike, and the lifecycle lease at
+// lifecycletest fakes. The run it returns is finished by finishScheduleRun.
+func scheduleLeaseEnv(t *testing.T, f *scheduleAWS) *scheduleLeaseRun {
+	t.Helper()
+	dir := isolateAWSEnv(t)
+	withLogDir(t, false)
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIDTEST")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_MAX_ATTEMPTS", "1")
+	t.Setenv("SPAWN_INFRA_PROFILE", "")
+	t.Setenv("SPAWN_COMPUTE_PROFILE", "")
+	_ = os.Unsetenv("SPAWN_COMPUTE_PROFILE")
+
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
 	t.Setenv("AWS_ENDPOINT_URL", srv.URL)
 
-	run := scheduleLeaseRun{tables: map[string]*lifecycletest.Fake{}}
+	run := &scheduleLeaseRun{tables: map[string]*lifecycletest.Fake{}}
 	restore := lifecyclemark.Override(func(_ awssdk.Config, region string) (lifecycle.API, error) {
 		f.add("lease " + region)
 		fk, ok := run.tables[region]
@@ -131,19 +180,20 @@ func resumeScheduleWithLease(t *testing.T, rec *scheduler.ScheduleRecord) schedu
 		return fk, nil
 	}, io.Discard, func(string, ...any) {})
 	t.Cleanup(restore)
-	var stdLog bytes.Buffer
+	run.stdLog = &bytes.Buffer{}
 	prevLog := log.Writer()
-	log.SetOutput(&stdLog)
+	log.SetOutput(run.stdLog)
 	t.Cleanup(func() { log.SetOutput(prevLog) })
-
-	// Run outside cobra, so the command's context is the test's.
-	scheduleResumeCmd.SetContext(context.Background())
-	_ = captureStderr(t, func() { run.err = runScheduleResume(scheduleResumeCmd, []string{id}) })
-	f.mu.Lock()
-	run.seq = append([]string(nil), f.seq...)
-	f.mu.Unlock()
-	run.log = stdLog.String()
 	return run
+}
+
+// finishScheduleRun records what the run r called (on f) and logged.
+func finishScheduleRun(r *scheduleLeaseRun, f *scheduleAWS) scheduleLeaseRun {
+	f.mu.Lock()
+	r.seq = append([]string(nil), f.seq...)
+	f.mu.Unlock()
+	r.log = r.stdLog.String()
+	return *r
 }
 
 // marked reports whether the lease records spawn ACTIVE in scope.
@@ -184,13 +234,15 @@ func pausedSchedule() *scheduler.ScheduleRecord {
 	}
 }
 
-// `spawn schedule resume` marks spawn active in the record's region and
-// globally, in the record's account, before it writes anything: before the
-// record goes active and before the EventBridge schedule is ENABLED
-// (spawn#1722). A paused schedule is not pending to the reaper, so its
-// account may be idle and a teardown running; once ENABLED it fires, and
-// its sweep launches into eu-west-1.
-func TestScheduleResumeMarksTheRecordsRegionBeforeEnabling(t *testing.T) {
+// `spawn schedule resume` marks spawn active, in the record's account, in
+// every region the schedule's sweeps launch in and globally, before it
+// writes anything: before the record goes active and before the EventBridge
+// schedule is ENABLED (spawn#1722). A paused schedule is not pending to the
+// reaper, so its account may be idle and a teardown running; once ENABLED
+// it fires, and the sweep orchestrator launches each row in its own region
+// (the review of #1734): eu-west-1 (the record's), ca-central-1 (the
+// defaults'), us-west-2 and ap-south-1 (two rows').
+func TestScheduleResumeMarksEveryRegionItsParamsName(t *testing.T) {
 	run := resumeScheduleWithLease(t, pausedSchedule())
 	if run.err != nil {
 		t.Fatalf("resume: %v (calls: %v)", run.err, run.seq)
@@ -199,7 +251,8 @@ func TestScheduleResumeMarksTheRecordsRegionBeforeEnabling(t *testing.T) {
 	if enabled < 0 {
 		t.Fatalf("the schedule was not ENABLED: %v", run.seq)
 	}
-	for _, scope := range []string{"eu-west-1", lifecyclemark.ScopeGlobal} {
+	want := []string{"ap-south-1", "ca-central-1", "eu-west-1", "us-west-2", lifecyclemark.ScopeGlobal}
+	for _, scope := range want {
 		if !run.marked(scope) {
 			t.Errorf("%s is not marked ACTIVE in the lease; the schedule's sweeps launch there (calls: %v)", scope, run.seq)
 		}
@@ -210,8 +263,93 @@ func TestScheduleResumeMarksTheRecordsRegionBeforeEnabling(t *testing.T) {
 			t.Errorf("the lease was marked (%s) after the resume's first write: %v", s, run.seq)
 		}
 	}
-	if len(run.tables) != 2 {
-		t.Errorf("lease tables touched in %d regions (%v), want eu-west-1's and the control region's", len(run.tables), run.leaseCalls())
+	if len(run.tables) != len(want) {
+		t.Errorf("lease tables touched in %d regions (%v), want the %d the sweeps launch in and the control region's",
+			len(run.tables), run.leaseCalls(), len(want)-1)
+	}
+}
+
+// Params that cannot be read refuse the resume before anything is written
+// (the review of #1734): without them the regions the schedule launches in
+// are not known, and marking fewer would leave the others unfenced. A
+// refused read names the permission.
+func TestScheduleResumeRefusesWhenItsParamsCannotBeRead(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  error
+		want string
+	}{
+		"access denied": {&smithy.GenericAPIError{Code: "AccessDenied", Message: "Access Denied"}, "need s3:GetObject"},
+		"no such key":   {&smithy.GenericAPIError{Code: "NoSuchKey", Message: "The specified key does not exist."}, "could not be read"},
+		"undecodable":   {errors.New("decode params: yaml: line 1: did not find expected key"), "could not be read"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			run := resumeScheduleWith(t, pausedSchedule(), scheduleParams{err: tc.err})
+			if run.err == nil || !strings.Contains(run.err.Error(), tc.want) || !strings.Contains(run.err.Error(), "Nothing was changed") {
+				t.Fatalf("resume: %v, want a refusal saying %q and that nothing changed (calls: %v)", run.err, tc.want, run.seq)
+			}
+			if !strings.Contains(run.err.Error(), "s3://spawn-schedules-eu-west-1/schedules/x/params.json") {
+				t.Errorf("the refusal %q does not name the params' object", run.err)
+			}
+			for _, s := range run.seq {
+				if strings.HasPrefix(s, "lease ") || s == "dynamodb:UpdateItem" || strings.HasPrefix(s, "scheduler:") {
+					t.Errorf("a resume whose params could not be read wrote %q: %v", s, run.seq)
+				}
+			}
+		})
+	}
+}
+
+// `spawn schedule create` marks the same regions, every one its params
+// name, and global, before it creates anything for the schedule (the review
+// of #1734): it used to mark only --region. The create here stops at its
+// first AWS call after the mark, which the fake refuses.
+func TestScheduleCreateMarksEveryRegionItsParamsName(t *testing.T) {
+	f := &scheduleAWS{}
+	run := scheduleLeaseEnv(t, f)
+	file := filepath.Join(t.TempDir(), "params.yaml")
+	if err := os.WriteFile(file, []byte(`defaults:
+  region: ca-central-1
+  instance_type: t3.micro
+params:
+  - trial: a
+  - trial: b
+    region: us-west-2
+  - trial: c
+    region: ap-south-1
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prevAt, prevCron, prevRegion, prevName := scheduleAt, scheduleCron, scheduleRegion, scheduleName
+	scheduleAt, scheduleCron, scheduleRegion, scheduleName = "2027-01-01T00:00:00Z", "", "eu-west-1", "lease"
+	t.Cleanup(func() {
+		scheduleAt, scheduleCron, scheduleRegion, scheduleName = prevAt, prevCron, prevRegion, prevName
+	})
+	scheduleCreateCmd.SetContext(context.Background())
+	_ = captureStderr(t, func() { run.err = runScheduleCreate(scheduleCreateCmd, []string{file}) })
+	got := finishScheduleRun(run, f)
+	if got.err == nil {
+		t.Fatalf("the create went past the fake (calls: %v)", got.seq)
+	}
+	for _, scope := range []string{"ap-south-1", "ca-central-1", "eu-west-1", "us-west-2", lifecyclemark.ScopeGlobal} {
+		if !got.marked(scope) {
+			t.Errorf("%s is not marked ACTIVE in the lease; the schedule's sweeps launch there (calls: %v)", scope, got.seq)
+		}
+	}
+	firstOther := slices.IndexFunc(got.seq, func(s string) bool { return strings.HasPrefix(s, "unexpected ") })
+	for i, s := range got.seq {
+		if strings.HasPrefix(s, "lease ") && firstOther >= 0 && i > firstOther {
+			t.Errorf("the lease was marked (%s) after the create's next AWS call: %v", s, got.seq)
+		}
+	}
+}
+
+// The scopes a schedule marks: every region sweepRegions finds in its
+// params, then global.
+func TestScheduleLeaseScopes(t *testing.T) {
+	got := scheduleLeaseScopes(multiRegionParams(), "eu-west-1")
+	want := []string{"ap-south-1", "ca-central-1", "eu-west-1", "us-west-2", lifecyclemark.ScopeGlobal}
+	if !slices.Equal(got, want) {
+		t.Errorf("scheduleLeaseScopes = %v, want %v", got, want)
 	}
 }
 

@@ -1716,7 +1716,11 @@ func waitForSweepCompletion(ctx context.Context, sweepID string, timeout time.Du
 }
 
 // sweepRegions is every region a sweep's members launch in: each row's
-// region, and def for a row with none. Sorted, without duplicates.
+// region, the defaults' region, and def (the launch's or the record's
+// region) for a row with neither. Sorted, without duplicates. An egress
+// proxy the orchestrator ensures goes in its member's region, so it is one
+// of these. A detached launch, a detached resume, `spawn schedule create`
+// and `spawn schedule resume` all mark these in the lifecycle lease.
 func sweepRegions(pf *ParamFileFormat, def string) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -1728,6 +1732,9 @@ func sweepRegions(pf *ParamFileFormat, def string) []string {
 	}
 	add(def)
 	if pf != nil {
+		if r, ok := pf.Defaults["region"].(string); ok {
+			add(r)
+		}
 		for _, row := range pf.Params {
 			if r, ok := row["region"].(string); ok {
 				add(r)

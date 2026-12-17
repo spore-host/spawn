@@ -743,9 +743,6 @@ func detachedResumeRegions(rec *sweep.SweepRecord, params *ParamFileFormat) []st
 		for _, r := range sweepRegions(params, "") {
 			add(r)
 		}
-		if r, ok := params.Defaults["region"].(string); ok {
-			add(r)
-		}
 	}
 	sort.Strings(out)
 	return out
