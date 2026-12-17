@@ -76,6 +76,44 @@ func TestDecideEachConditionIsRequired(t *testing.T) {
 	}
 }
 
+// A profile whose role is gone (spawn#1735) is decided by every rule that
+// needs no role: break one, and it is kept for that reason.
+func TestDecideOrphanProfileEachConditionIsRequired(t *testing.T) {
+	orphan := func() Facts {
+		return Facts{Name: "spawn-instance-af541989", ProfileExists: true,
+			ProfileTags: map[string]string{ManagedTagKey: ManagedTagValue}, ProfileCreated: now.Add(-48 * time.Hour)}
+	}
+	if ok, why := DecideOrphanProfile(orphan(), false, now, Options{}); !ok {
+		t.Fatalf("the baseline must be deletable, kept: %s", why)
+	}
+	cases := []struct {
+		name      string
+		mutate    func(*Facts)
+		holdsRole bool
+		want      string
+	}{
+		{"attached to an instance", func(f *Facts) { f.InUse = true }, false, KeepInUse},
+		{"referenced by a schedule", func(f *Facts) { f.ReferencedBy = []string{"schedule s1"} }, false, KeepReferencedPrefix + "schedule s1"},
+		{"untagged", func(f *Facts) { f.ProfileTags = nil }, false, KeepProfileUntagged},
+		{"younger than the grace", func(f *Facts) { f.ProfileCreated = now.Add(-Grace + time.Minute) }, false, KeepProfileYoung},
+		{"creation time unknown", func(f *Facts) { f.ProfileCreated = time.Time{} }, false, KeepProfileYoung},
+		{"holding a role", func(*Facts) {}, true, KeepProfileHoldsRole},
+		{"not the per-task prefix", func(f *Facts) { f.Name = "my-own-profile" }, false, KeepNotPerTask},
+		{"the shared spored profile", func(f *Facts) { f.Name = SharedProfileName }, false, KeepShared},
+		{"tagged service", func(f *Facts) { f.ProfileTags["spore-host:role"] = "service" }, false, KeepService},
+		{"a pool worker's, unmatched", func(f *Facts) { f.Name = PoolWorkerRoleName("run1") }, false, KeepPoolUnmatched},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := orphan()
+			c.mutate(&f)
+			if ok, why := DecideOrphanProfile(f, c.holdsRole, now, Options{}); ok || why != c.want {
+				t.Errorf("delete=%t, kept for %q; want kept for %q", ok, why, c.want)
+			}
+		})
+	}
+}
+
 // A role IAM has never seen used is judged on its age alone, and a role with
 // no profile (a prior run deleted the profile and failed on the role) can
 // still be finished off.

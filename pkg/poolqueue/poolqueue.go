@@ -225,35 +225,122 @@ func WorkersInUse(ctx context.Context, regions map[string]instancerole.EC2Descri
 	if len(regions) == 0 {
 		return u, errors.New("no regions to check for pool workers")
 	}
+	for _, region := range sortedRegions(regions) {
+		if err := u.read(ctx, regions[region]); err != nil {
+			return InUse{}, fmt.Errorf("%s: describe instances: %w", region, err)
+		}
+	}
+	return u, nil
+}
+
+// WorkersInUseByRegion is WorkersInUse that reads every region, not stopping
+// at one it cannot read: what the readable regions hold, and an
+// UnreadableRegions naming each of the others, or nil when there are none
+// (spawn#1735). A caller that decides something regional, such as a pool
+// queue, can decide it from its own region while another is unreadable; one
+// that decides something global must not.
+func WorkersInUseByRegion(ctx context.Context, regions map[string]instancerole.EC2Describer) (InUse, error) {
+	u := InUse{Profiles: map[string]bool{}, RunIDs: map[string]bool{}}
+	if len(regions) == 0 {
+		return u, errors.New("no regions to check for pool workers")
+	}
+	failed := UnreadableRegions{}
+	for _, region := range sortedRegions(regions) {
+		// A region read halfway adds what it read: more in use, never less.
+		if err := u.read(ctx, regions[region]); err != nil {
+			failed[region] = err
+		}
+	}
+	if len(failed) > 0 {
+		return u, failed
+	}
+	return u, nil
+}
+
+// UnreadableRegions are the regions WorkersInUseByRegion could not read, each
+// with its error.
+type UnreadableRegions map[string]error
+
+func (e UnreadableRegions) Error() string { return "pool workers: " + e.Describe() }
+
+// Unwrap is every region's error.
+func (e UnreadableRegions) Unwrap() []error {
+	errs := make([]error, 0, len(e))
+	for _, r := range e.Regions() {
+		errs = append(errs, e[r])
+	}
+	return errs
+}
+
+// Regions are the unreadable regions, sorted.
+func (e UnreadableRegions) Regions() []string {
+	out := make([]string, 0, len(e))
+	for r := range e {
+		out = append(out, r)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Describe is the unreadable regions with why, for a reason: "ap-east-1
+// could not be read (UnauthorizedOperation)", or several joined by "and".
+func (e UnreadableRegions) Describe() string {
+	rs := e.Regions()
+	if len(rs) == 1 {
+		return rs[0] + " could not be read (" + errorCode(e[rs[0]]) + ")"
+	}
+	parts := make([]string, 0, len(rs))
+	for _, r := range rs {
+		parts = append(parts, r+" ("+errorCode(e[r])+")")
+	}
+	return strings.Join(parts, " and ") + " could not be read"
+}
+
+// errorCode is err's AWS error code, or its text when it has none.
+func errorCode(err error) string {
+	if err == nil {
+		return "no error"
+	}
+	var ae smithy.APIError
+	if errors.As(err, &ae) && ae.ErrorCode() != "" {
+		return ae.ErrorCode()
+	}
+	return err.Error()
+}
+
+func sortedRegions(regions map[string]instancerole.EC2Describer) []string {
 	names := make([]string, 0, len(regions))
 	for r := range regions {
 		names = append(names, r)
 	}
 	sort.Strings(names)
-	for _, region := range names {
-		p := ec2.NewDescribeInstancesPaginator(regions[region], &ec2.DescribeInstancesInput{
-			Filters: []ec2types.Filter{{Name: aws.String("instance-state-name"), Values: liveStates}},
-		})
-		for p.HasMorePages() {
-			page, err := p.NextPage(ctx)
-			if err != nil {
-				return InUse{}, fmt.Errorf("%s: describe instances: %w", region, err)
-			}
-			for _, res := range page.Reservations {
-				for _, inst := range res.Instances {
-					if inst.IamInstanceProfile != nil {
-						u.Profiles[instancerole.ProfileNameFromARN(aws.ToString(inst.IamInstanceProfile.Arn))] = true
-					}
-					for _, t := range inst.Tags {
-						if aws.ToString(t.Key) == RunIDTagKey && aws.ToString(t.Value) != "" {
-							u.RunIDs[aws.ToString(t.Value)] = true
-						}
+	return names
+}
+
+// read adds the live instances api lists (one region's) to u.
+func (u InUse) read(ctx context.Context, api instancerole.EC2Describer) error {
+	p := ec2.NewDescribeInstancesPaginator(api, &ec2.DescribeInstancesInput{
+		Filters: []ec2types.Filter{{Name: aws.String("instance-state-name"), Values: liveStates}},
+	})
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		if err != nil {
+			return err
+		}
+		for _, res := range page.Reservations {
+			for _, inst := range res.Instances {
+				if inst.IamInstanceProfile != nil {
+					u.Profiles[instancerole.ProfileNameFromARN(aws.ToString(inst.IamInstanceProfile.Arn))] = true
+				}
+				for _, t := range inst.Tags {
+					if aws.ToString(t.Key) == RunIDTagKey && aws.ToString(t.Value) != "" {
+						u.RunIDs[aws.ToString(t.Value)] = true
 					}
 				}
 			}
 		}
 	}
-	return u, nil
+	return nil
 }
 
 // SQSAPI is the SQS slice Sweep uses. *sqs.Client satisfies it; the reaper's

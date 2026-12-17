@@ -738,7 +738,7 @@ func TestAccountIdleLogsAReCheckThatCannotReadAsFailed(t *testing.T) {
 		`outcome=failed type=AWS::EC2::SecurityGroup name=spawn-mpi-x arn=` + sg + ` reason="footprint: describe ` + sg +
 			`: its network interfaces could not be read: operation error EC2: DescribeNetworkInterfaces, api error UnauthorizedOperation`,
 		`outcome=failed type=AWS::IAM::Role name=spawn-instance-abc arn=` + role + ` reason="footprint: describe ` + role +
-			`: the instances that may use it could not all be read: api error UnauthorizedOperation`,
+			`: the instances that may use this role could not all be read: api error UnauthorizedOperation`,
 	} {
 		if !strings.Contains(logs, want) {
 			t.Errorf("logs lack %q:\n%s", want, logs)

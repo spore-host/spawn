@@ -53,6 +53,13 @@
 // collected (Options.RoleReferences): that is kept as in use, as the command
 // that did not collect them has already said.
 //
+// The workers are read in every enabled region. A role or profile, which a
+// worker in any region may use, fails while any region cannot be read, and
+// its error names the region; a pool queue fails only when its own region
+// cannot be read. A per-task profile whose role is gone is not a failed
+// read either: it is decided by the rules that need no role
+// (instancerole.DecideOrphanProfile).
+//
 // # A policy and the roles that hold it
 //
 // A spored managed policy is in use while anything holds it that this
@@ -78,6 +85,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
+	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
@@ -181,9 +189,12 @@ type Options struct {
 	// per-task roles (instancerole.CollectReferences). When they were not
 	// collected, no per-task role or profile is deleted.
 	RoleReferences instancerole.References
-	// Workers returns what poolqueue.WorkersInUse finds across every
-	// enabled region. Default: computed once from the config. An error
-	// fails the re-check of every role, instance profile and pool queue.
+	// Workers returns what poolqueue.WorkersInUseByRegion finds across
+	// every enabled region. Default: computed once from the config. An
+	// error fails the re-check of every role and instance profile, which
+	// any region's worker may use; a poolqueue.UnreadableRegions error fails
+	// only the pool queues in those regions (a pool's workers run in its
+	// queue's region), any other error every pool queue (spawn#1735).
 	Workers func(ctx context.Context) (poolqueue.InUse, error)
 	// Egress bounds the egress-proxy group teardown's waits.
 	Egress deploy.DeleteOptions
@@ -430,8 +441,33 @@ func (d *deleter) defaultWorkers(ctx context.Context) (poolqueue.InUse, error) {
 	if err != nil {
 		return poolqueue.InUse{}, err
 	}
-	return poolqueue.WorkersInUse(ctx, clients.EC2)
+	return poolqueue.WorkersInUseByRegion(ctx, clients.EC2)
 }
+
+// workersUnread is the re-check's error when the instances that may use (or
+// work) a resource could not all be read: err from liveWorkers. It names the
+// regions that could not be read, when it knows them.
+func workersUnread(err error, what string) error {
+	var ur poolqueue.UnreadableRegions
+	if !errors.As(err, &ur) {
+		return fmt.Errorf("the instances that may %s could not all be read: %w", what, err)
+	}
+	there := "there"
+	if len(ur) > 1 {
+		there = "in one of them"
+	}
+	return &readError{msg: fmt.Sprintf("%s; a worker %s may %s", ur.Describe(), there, what), err: err}
+}
+
+// readError is a failed read the re-check reports in its own words, and
+// unwraps to the read's error.
+type readError struct {
+	msg string
+	err error
+}
+
+func (e *readError) Error() string { return e.msg }
+func (e *readError) Unwrap() error { return e.err }
 
 // liveWorkers is opts.Workers, read once per teardown.
 func (d *deleter) liveWorkers(ctx context.Context) (poolqueue.InUse, error) {
@@ -774,16 +810,34 @@ func (d *deleter) describeProfile(ctx context.Context, r footprint.Resource) (fo
 	u, err := d.liveWorkers(ctx)
 	switch {
 	case err != nil:
-		return r, seen{}, fmt.Errorf("the instances that may use it could not all be read: %w", err)
+		return r, seen{}, workersUnread(err, "use this profile")
 	case u.Profiles[r.Name]:
 		s.inUse = "attached to a live instance"
 	case instancerole.IsCandidate(r.Name):
-		// A per-task profile goes with its role, by the role's rule.
-		if s.inUse, _, err = d.perTaskInUse(ctx, r.Name, u.Profiles); err != nil {
+		// A per-task profile goes with its role, by the role's rule; a
+		// profile whose role is gone, by the rules that need no role.
+		why, _, err := d.perTaskInUse(ctx, r.Name, u.Profiles)
+		switch {
+		case errCode(err, "NoSuchEntity"):
+			why = d.orphanProfileInUse(r.Name, got.InstanceProfile, tags, u.Profiles)
+		case err != nil:
 			return r, seen{}, err
 		}
+		s.inUse = why
 	}
 	return footprint.Resource{Tags: tags}, s, nil
+}
+
+// orphanProfileInUse decides a per-task profile whose same-name role is gone
+// (instancerole.Inspect read NoSuchEntity for it), with
+// instancerole.DecideOrphanProfile: why it is kept, or "" when it may go.
+func (d *deleter) orphanProfileInUse(name string, p *iamtypes.InstanceProfile, tags map[string]string, inUse map[string]bool) string {
+	f := instancerole.Facts{Name: name, ProfileExists: true, ProfileTags: tags, ProfileCreated: aws.ToTime(p.CreateDate),
+		InUse: inUse[name], ReferencedBy: d.opts.RoleReferences.For(name)}
+	if ok, why := instancerole.DecideOrphanProfile(f, len(p.Roles) > 0, d.opts.Now(), instancerole.Options{LegacyPoolWorkers: true}); !ok {
+		return "its role is gone, and " + why
+	}
+	return ""
 }
 
 func (d *deleter) deleteProfile(ctx context.Context, _ footprint.Resource, s seen) error {
@@ -806,7 +860,7 @@ func (d *deleter) describeRole(ctx context.Context, r footprint.Resource) (footp
 	s := seen{mr: spawnaws.ManagedResource{Service: "iam", ResourceType: "role", ID: r.Name}}
 	u, err := d.liveWorkers(ctx)
 	if err != nil {
-		return r, seen{}, fmt.Errorf("the instances that may use it could not all be read: %w", err)
+		return r, seen{}, workersUnread(err, "use this role")
 	}
 	profs, err := ic.ListInstanceProfilesForRole(ctx, &iam.ListInstanceProfilesForRoleInput{RoleName: aws.String(r.Name)})
 	if err != nil {
@@ -1060,8 +1114,16 @@ func (d *deleter) describeQueue(ctx context.Context, r footprint.Resource) (foot
 		f.Created = time.Unix(int64(v), 0)
 	}
 	u, err := d.liveWorkers(ctx)
-	if err != nil {
-		return r, seen{}, fmt.Errorf("the instances that may work it could not all be read: %w", err)
+	var unread poolqueue.UnreadableRegions
+	switch {
+	case errors.As(err, &unread) && unread[r.Region] == nil:
+		// Only other regions are unreadable. A pool's workers run in its
+		// queue's region (spawn pool), so this queue is decided from what
+		// was read, which includes its region.
+	case errors.As(err, &unread):
+		return r, seen{}, workersUnread(poolqueue.UnreadableRegions{r.Region: unread[r.Region]}, "work this queue")
+	case err != nil:
+		return r, seen{}, workersUnread(err, "work this queue")
 	}
 	if id, ok := poolqueue.RunID(r.Name); ok {
 		f.InUse = u.Holds(id)
