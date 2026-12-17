@@ -37,11 +37,14 @@
 // to it (TestEveryMarkFailsItsCreate).
 //
 // A scope whose wait ran out on a teardown is not waited for again in the
-// same process. A later Mark of it, by the same credentials, tries once
-// without waiting: it fails at once with the same error while the teardown
-// still holds the lease, and marks as usual once it is gone. So one process
-// waits at most once per scope, and what its caller checked after the first
-// mark stays current through the later ones.
+// same process. A later Mark of it, by the same credentials, does not wait
+// for a teardown: it fails at once with the same error while a teardown
+// still holds the lease or is deleting the table. Anything else marks as
+// usual, waits included: a table the finished teardown deleted is created
+// again and waited for, and a write conflict is retried. Any other failure is
+// logged and returns nil, as below. So one process waits for a teardown at
+// most once per scope, and what its caller checked after the first mark
+// stays current through the later ones.
 //
 // Whatever else goes wrong (the caller's identity may not read or write the
 // table, DynamoDB is throttling, the wait ran out on something else), Mark
@@ -247,11 +250,10 @@ type marker struct {
 	logged map[string]bool
 	// loggedGlobal: the skip of an unreachable global scope was logged.
 	loggedGlobal bool
-	waiting      map[string]time.Duration
 	marked       map[string]time.Time
 	// held: the scopes (by credentials and scope, as marked) a teardown held
 	// all through a mark's wait this process, and the error that mark
-	// returned. A later mark of one tries once without waiting.
+	// returned. A later mark of one does not wait for a teardown again.
 	held map[string]error
 	// accountOf resolves cfg's caller (sts:GetCallerIdentity, which needs no
 	// permission); accounts caches it by access key.
@@ -274,7 +276,6 @@ func newMarker() *marker {
 		now:       time.Now,
 		refused:   map[string]bool{},
 		logged:    map[string]bool{},
-		waiting:   map[string]time.Duration{},
 		marked:    map[string]time.Time{},
 		held:      map[string]error{},
 		accountOf: defaultAccountOf,
@@ -342,13 +343,13 @@ func Override(f Factory, out io.Writer, debugf func(format string, args ...any))
 		std.debugf = debugf
 	}
 	std.refused, std.refusedAll, std.logged, std.loggedGlobal = map[string]bool{}, false, map[string]bool{}, false
-	std.waiting, std.marked, std.accounts, std.held = map[string]time.Duration{}, map[string]time.Time{}, map[string]caller{}, map[string]error{}
+	std.marked, std.accounts, std.held = map[string]time.Time{}, map[string]caller{}, map[string]error{}
 	return func() {
 		std.mu.Lock()
 		defer std.mu.Unlock()
 		std.factory, std.out, std.debugf, std.now, std.sleep = saved.factory, saved.out, saved.debugf, saved.now, saved.sleep
 		std.refused, std.refusedAll, std.logged, std.loggedGlobal = map[string]bool{}, false, map[string]bool{}, false
-		std.waiting, std.marked, std.accounts, std.held = map[string]time.Duration{}, map[string]time.Time{}, map[string]caller{}, map[string]error{}
+		std.marked, std.accounts, std.held = map[string]time.Time{}, map[string]caller{}, map[string]error{}
 	}
 }
 
@@ -412,9 +413,55 @@ func (e *teardownError) Is(target error) bool { return target == ErrTeardownRunn
 
 func (e *teardownError) Unwrap() error { return e.wait }
 
-// errNoWait is a mark's Sleep for a scope a teardown held earlier this
-// process: it ends the mark at its first wait, so the scope is tried once.
+// errNoWait is a mark's Sleep, for a scope a teardown held earlier this
+// process, when a teardown is in the way again: it ends the mark at that
+// wait, which is not made twice. Only a teardown's wait ends so; the table
+// being created, or a write conflict, is waited for as usual.
 var errNoWait = errors.New("lifecyclemark: not waiting again for a teardown that held the lease earlier in this process")
+
+// watchAPI is a lease table's client that records, in blocker, what each
+// activation MarkActive attempts was blocked by (teardownBlocker). Sleep
+// reads it to tell a teardown's wait from any other.
+type watchAPI struct {
+	lifecycle.API
+	blocker *string
+}
+
+func (w watchAPI) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, opts ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	out, err := w.API.TransactWriteItems(ctx, in, opts...)
+	*w.blocker = teardownBlocker(err)
+	return out, err
+}
+
+// teardownBlocker is what a teardown is doing to block an activation, by the
+// error of its transaction, as lifecycle reads it (classifyCancel: the
+// condition on the closing sentinel is the transaction's first item, the one
+// on the tool item's lease its second): "sentinel" while one is deleting the
+// table, "lease" while one holds the lease. "" for anything else: no error,
+// a write conflict or throttle, no table.
+func teardownBlocker(err error) string {
+	var tc *ddbtypes.TransactionCanceledException
+	if !errors.As(err, &tc) {
+		return ""
+	}
+	ccf := func(i int) bool {
+		return i < len(tc.CancellationReasons) && aws.ToString(tc.CancellationReasons[i].Code) == "ConditionalCheckFailed"
+	}
+	switch {
+	case ccf(0):
+		return "sentinel"
+	case ccf(1):
+		return "lease"
+	}
+	return ""
+}
+
+// teardownWait reports whether err is a wait that ran out on a teardown: its
+// lease, or the closing sentinel.
+func teardownWait(err error) bool {
+	var we *lifecycle.WaitError
+	return errors.As(err, &we) && (we.Blocker == "lease" || we.Blocker == "sentinel")
+}
 
 func (m *marker) mark(ctx context.Context, cfg aws.Config, scopes ...string) error {
 	if len(scopes) == 0 || cfg.Credentials == nil {
@@ -454,21 +501,30 @@ func (m *marker) mark(ctx context.Context, cfg aws.Config, scopes ...string) err
 		}
 	}
 
-	// noWait: the scope being marked was held by a teardown earlier this
-	// process; its mark is tried once (MarkActive calls Sleep in this
-	// goroutine, from the call below).
+	// scope is the scope being marked, and blocker what its last activation
+	// was blocked by (teardownBlocker, set by watchAPI). noWait: a teardown
+	// held the scope earlier this process, so a teardown's wait is not made
+	// again. MarkActive runs in this goroutine, one scope at a time, and
+	// calls the client and Sleep from it, so these need no lock.
+	var scope, blocker string
 	noWait := false
-	sleep := m.sleeper(todo)
+	waits := &markWaits{teardown: map[string]time.Duration{}, logged: map[string]bool{}}
 	c, err := lifecycle.New(lifecycle.Options{
-		DynamoDB:      func(region string) (lifecycle.API, error) { return factory(cfg, region) },
+		DynamoDB: func(region string) (lifecycle.API, error) {
+			a, err := factory(cfg, region)
+			if err != nil {
+				return nil, err
+			}
+			return watchAPI{API: a, blocker: &blocker}, nil
+		},
 		ControlRegion: ControlRegion,
 		Owner:         Owner,
 		Now:           m.now,
 		Sleep: func(ctx context.Context, d time.Duration) error {
-			if noWait {
+			if blocker != "" && noWait {
 				return errNoWait
 			}
-			return sleep(ctx, d)
+			return m.wait(ctx, d, scope, blocker, waits)
 		},
 	})
 	if err != nil {
@@ -481,31 +537,35 @@ func (m *marker) mark(ctx context.Context, cfg aws.Config, scopes ...string) err
 		}
 		key := who + "|" + s
 		held := m.heldError(who, key)
-		noWait = held != nil
+		scope, blocker, noWait = s, "", held != nil
 		err := c.MarkActive(ctx, Tool, s)
-		switch {
-		case err == nil:
+		if err == nil {
 			if who != "" {
 				m.mu.Lock()
 				m.marked[key] = m.now()
 				delete(m.held, key)
 				m.mu.Unlock()
 			}
-		case held != nil:
-			// Still held, or not known to be free: the earlier error stands.
-			if !errors.Is(err, errNoWait) {
-				m.fail(s, err)
-			}
+			continue
+		}
+		if held != nil && (errors.Is(err, errNoWait) || teardownWait(err)) {
+			// A teardown is still in the way: the earlier error stands.
 			return held
-		default:
-			if terr := m.fail(s, err); terr != nil {
-				if who != "" {
-					m.mu.Lock()
-					m.held[key] = terr
-					m.mu.Unlock()
-				}
-				return terr
+		}
+		// Not a teardown now (gone, or the error is another): this mark's
+		// failure is judged afresh, as any other.
+		if held != nil {
+			m.mu.Lock()
+			delete(m.held, key)
+			m.mu.Unlock()
+		}
+		if terr := m.fail(s, err); terr != nil {
+			if who != "" {
+				m.mu.Lock()
+				m.held[key] = terr
+				m.mu.Unlock()
 			}
+			return terr
 		}
 	}
 	return nil
@@ -543,36 +603,54 @@ func (m *marker) withoutGlobal(todo []string, cfgRegion string, scopes []string)
 	return out
 }
 
-// sleeper is lifecycle's Sleep. MarkActive waits while the table is being
-// created (seconds, on a region's first mark) or a teardown holds the lease
-// (up to 10 minutes). The wait goes to the diagnostic log at once, and to the
-// user once it passes waitNotice.
-func (m *marker) sleeper(scopes []string) func(ctx context.Context, d time.Duration) error {
-	what := strings.Join(scopes, ", ")
-	return func(ctx context.Context, d time.Duration) error {
-		m.mu.Lock()
-		before := m.waiting[what]
-		m.waiting[what] = before + d
-		if before == 0 {
-			m.debugf("lifecyclemark: waiting on the %s table in %s (being created, or a teardown holds the lease)", lifecycle.TableName, what)
+// markWaits is what one Mark has waited: for a teardown, by scope, and the
+// waits logged, by scope and kind.
+type markWaits struct {
+	teardown map[string]time.Duration
+	logged   map[string]bool
+}
+
+// wait is one of lifecycle's polls while a Mark marks scope: blocker is
+// "lease" or "sentinel" while a teardown is in the way (teardownBlocker), ""
+// while the table is being created (seconds, on a region's first mark) or a
+// write conflicted. Each kind of wait goes to the diagnostic log at once,
+// once per scope. Only a teardown's waits count toward waitNotice, and per
+// scope: past it the user is told a teardown holds the lease. So a first
+// mark of many regions, each creating its table, says nothing to the user,
+// however long the tables take together.
+func (m *marker) wait(ctx context.Context, d time.Duration, scope, blocker string, w *markWaits) error {
+	m.mu.Lock()
+	if k := scope + "|" + blocker; !w.logged[k] {
+		w.logged[k] = true
+		switch blocker {
+		case "":
+			m.debugf("lifecyclemark: waiting on the %s table in %s (being created, or a write conflicted)", lifecycle.TableName, where(scope))
+		case "sentinel":
+			m.debugf("lifecyclemark: waiting on a teardown in %s (it is deleting the %s table)", where(scope), lifecycle.TableName)
+		default:
+			m.debugf("lifecyclemark: waiting on a teardown in %s (it holds the lease)", where(scope))
 		}
+	}
+	if blocker != "" {
+		before := w.teardown[scope]
+		w.teardown[scope] = before + d
 		if before < waitNotice && before+d >= waitNotice {
 			fmt.Fprintf(m.out, "waiting for spawn's teardown lease in %s (a teardown holds it; up to %s)...\n",
-				what, lifecycle.DefaultWaitTimeout)
+				where(scope), lifecycle.DefaultWaitTimeout)
 		}
-		sleep := m.sleep
-		m.mu.Unlock()
-		if sleep != nil {
-			return sleep(ctx, d)
-		}
-		t := time.NewTimer(d)
-		defer t.Stop()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-t.C:
-			return nil
-		}
+	}
+	sleep := m.sleep
+	m.mu.Unlock()
+	if sleep != nil {
+		return sleep(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
 	}
 }
 
@@ -709,12 +787,12 @@ func failureLine(kind, scope string, err error) string {
 	case failTeardown:
 		return fmt.Sprintf("lifecyclemark: a teardown is running in %s right now: it holds spawn's lifecycle lease (%s, heartbeat %s), "+
 			"and this mark gave up after waiting %s. The create is refused, as that teardown may delete %s; "+
-			"a later mark of this scope in this process tries once, without waiting. (%s)",
+			"a later mark of this scope in this process does not wait for a teardown again. (%s)",
 			where(scope), we.Owner, we.Heartbeat.UTC().Format(time.RFC3339), we.Waited.Round(time.Second), atRisk(scope), table)
 	case failClosing:
 		return fmt.Sprintf("lifecyclemark: a teardown is deleting the lifecycle table for %s right now, and this mark gave up after waiting %s. "+
-			"The create is refused, as that teardown may delete %s; a later mark of this scope in this process tries once, "+
-			"without waiting. (%s)",
+			"The create is refused, as that teardown may delete %s; a later mark of this scope in this process does not "+
+			"wait for a teardown again. (%s)",
 			where(scope), we.Waited.Round(time.Second), atRisk(scope), table)
 	case failWait:
 		return fmt.Sprintf("lifecyclemark: gave up marking spawn active in %s: %v. The create goes on unmarked and not fenced from a teardown; "+

@@ -20,9 +20,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **One wait per region, not one per step.** One command marks the same
     region several times (a detached sweep marks the account four times,
     for its role, its instance profiles and its members). Once a wait has
-    run out, a later mark in the same command doesn't wait again: it
-    checks once and stops at once while the teardown still holds the
-    lease. Before, each mark could wait another 10 minutes.
+    run out, a later mark in the same command doesn't wait for the teardown
+    again: it stops at once while the teardown is still running. Before,
+    each mark could wait another 10 minutes. Once the teardown has
+    finished, marks work as usual, even if the teardown deleted spawn's
+    lifecycle table on its way out: the table is created again and waited
+    for.
+  - **No false teardown notice.** A first launch in a new account, with
+    stages or members in several regions, creates spawn's lifecycle table
+    in each region, which takes a few seconds per region. Those waits
+    used to add up, and after 30 seconds spawn said on stderr that a
+    teardown held the lease when none did. Now only a wait for a real
+    teardown counts, region by region.
   - **What hasn't changed:** a lease spawn can't use (your IAM lacks the
     lease actions, or DynamoDB is throttling) still never stops a command.
     It is logged to `~/.spawn/spawn.log` and the command goes on.
