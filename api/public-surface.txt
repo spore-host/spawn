@@ -551,6 +551,7 @@ field SnapshotDetail.StartTime time.Time
 field SnapshotDetail.State string
 field SnapshotDetail.VolumeSize int32
 field SnapshotMountOptions.Keep bool
+field SnapshotMountOptions.OnVolume func(volumeID string)
 field SporedLiveness.HasInstanceProfile bool
 field SporedLiveness.Heartbeat string
 field SporedLiveness.State string
@@ -1017,6 +1018,7 @@ var ErrPrivateNetworkUnread
 var ErrS3NoSuchKey
 var ErrSSMUnreachable
 var ErrSweepRoleUnknown
+var ErrVolumeLeftBehind
 var ErrWaitTimeout
 var FullAccessPolicyTemplates
 var PolicyTemplates

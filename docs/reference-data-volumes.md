@@ -201,6 +201,10 @@ attaches it, and mounts it read-only (`--rw` for read-write).
   If it can't, the error names the volume and gives the command that removes
   it.
 
+  After a Ctrl-C, spawn says it's cleaning up, which can take a few minutes.
+  A second Ctrl-C stops it at once and leaves the volume behind;
+  `spawn cleanup` removes it once the instance is gone.
+
 ## From Nextflow (nf-spawn)
 
 The [nf-spawn](https://github.com/spore-host/nf-spawn) executor plugin exposes

@@ -109,6 +109,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     use) now counts as attached. The mount goes on, and the volume is set
     to be deleted with the instance. Before, spawn waited for the attach
     until the wait ran out, then left the volume behind.
+  - **A volume still attaching when the mount fails** is set to be deleted
+    with the instance once the attach is done. EC2 may refuse that while
+    the attach is in progress, so spawn tries again for up to 2 minutes.
+    Before, it tried once and could leave the volume attached for good. A
+    refusal for lack of permission isn't retried.
+  - **After a Ctrl-C, spawn says it's cleaning up.** It names the volume,
+    says this can take a few minutes, and that a second Ctrl-C stops at
+    once and leaves the volume behind. When the cleanup ends, it says
+    whether anything was left behind, and that `spawn cleanup` removes it
+    once the instance is gone.
 
 ### Added
 

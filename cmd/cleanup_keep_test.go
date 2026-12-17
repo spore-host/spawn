@@ -2,7 +2,10 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -85,5 +88,59 @@ func TestSnapshotMountKeepIsOptIn(t *testing.T) {
 	}
 	if !strings.Contains(snapshotMountCmd.Long, "EC2 deletes it when the") || !strings.Contains(snapshotMountCmd.Long, "--keep") {
 		t.Errorf("snapshot mount help does not say the volume dies with the instance unless --keep")
+	}
+}
+
+// A Ctrl-C stops the mount, which then cleans up its volume, and can take
+// minutes doing it with nothing else printed (spawn#1686). It says so once,
+// naming the volume and how to stop now, and stops relaying signals so a
+// second Ctrl-C kills spawn; when the cleanup ends, it says how.
+func TestSnapshotMountCancelSaysItIsCleaningUpOnce(t *testing.T) {
+	const cancelling = "Cancelling: cleaning up "
+	var errw bytes.Buffer
+	m := &mountCancel{errw: &errw}
+	sigs := make(chan os.Signal, 2)
+	sigs <- os.Interrupt
+	sigs <- os.Interrupt
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	relayStops := 0
+	cancelOnSignal(ctx, sigs, func() { relayStops++ }, cancel, m)
+	m.stopped() // the second Ctrl-C, were the relay not stopped
+	if ctx.Err() == nil || relayStops != 1 {
+		t.Fatalf("after a signal: ctx %v, relay stopped %d time(s); want the mount cancelled and the relay stopped", ctx.Err(), relayStops)
+	}
+	if n := strings.Count(errw.String(), cancelling); n != 1 {
+		t.Errorf("said %d times that it is cleaning up, want once: %q", n, errw.String())
+	}
+	for _, want := range []string{"the new volume", "this can take a few minutes", "press Ctrl-C again to stop now and leave it behind"} {
+		if !strings.Contains(errw.String(), want) {
+			t.Errorf("stderr %q does not say %q", errw.String(), want)
+		}
+	}
+
+	m.done(fmt.Errorf("attach volume: %w", aws.ErrVolumeLeftBehind), false)
+	if !strings.Contains(errw.String(), "Cleanup gave up") || !strings.Contains(errw.String(), "`spawn cleanup` removes it") {
+		t.Errorf("a cleanup that left the volume behind: stderr %q, want it said, with what removes it", errw.String())
+	}
+
+	errw.Reset()
+	m = &mountCancel{errw: &errw}
+	m.madeVolume("vol-0snap")
+	m.stopped()
+	m.done(errors.New("the mount was stopped (volume vol-0snap was deleted again)"), false)
+	if !strings.Contains(errw.String(), cancelling+"volume vol-0snap") || !strings.Contains(errw.String(), "Cleanup done") ||
+		strings.Contains(errw.String(), "gave up") {
+		t.Errorf("a cleanup of a known volume that ended well: stderr %q", errw.String())
+	}
+
+	// Not stopped, or stopped once the mount's AWS part was over: nothing
+	// to clean up, so nothing said.
+	errw.Reset()
+	m = &mountCancel{errw: &errw}
+	m.done(errors.New("refused"), false)
+	m.stopped()
+	if errw.Len() != 0 {
+		t.Errorf("said %q with nothing to clean up", errw.String())
 	}
 }

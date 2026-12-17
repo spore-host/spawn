@@ -87,6 +87,14 @@ type snapshotMountEC2 struct {
 	describesAtRefusal int // describes when DeleteVolume last refused
 	refusals           int // DeleteVolume calls refused
 
+	// modifyNeedsAttached: ModifyInstanceAttribute is refused until the
+	// attach is done, as the instance has no mapping of the device before.
+	// onModifyRefused runs, under the lock, when it is.
+	modifyNeedsAttached bool
+	onModifyRefused     func()
+	modifies            int // ModifyInstanceAttribute calls
+	modifyRefusals      int // of them, refused for want of the attach
+
 	createdAt   time.Time
 	state       ec2types.VolumeState
 	attachState ec2types.VolumeAttachmentState // "" while not attached
@@ -152,10 +160,19 @@ func (f *snapshotMountEC2) answer(ctx context.Context, service, op string, in an
 		}
 		return &ec2.AttachVolumeOutput{}, nil
 	case *ec2.ModifyInstanceAttributeInput:
+		f.modifies++
 		f.modify = in
 		f.modifiedAttached = f.reportedAttached
 		if f.modifyErr != nil {
 			return nil, f.modifyErr
+		}
+		if f.modifyNeedsAttached && f.attachState != ec2types.VolumeAttachmentStateAttached &&
+			f.attachState != ec2types.VolumeAttachmentStateBusy {
+			f.modifyRefusals++
+			if f.onModifyRefused != nil {
+				f.onModifyRefused()
+			}
+			return nil, sdkanswer.Err("InvalidParameterValue")
 		}
 		return &ec2.ModifyInstanceAttributeOutput{}, nil
 	case *ec2.DeleteVolumeInput:
@@ -853,5 +870,95 @@ func TestSnapshotMountFindsABusyAttachAfterAFailedAttachVolume(t *testing.T) {
 	}
 	if !res.DeleteOnTermination || f.deletes != 0 {
 		t.Errorf("result %+v, %d deletes", res, f.deletes)
+	}
+}
+
+// The cleanup sets a volume still attaching here to die with the instance,
+// and EC2 may refuse that until the attach is done, the instance having no
+// mapping of the device yet. It is tried again as the attach goes on, and
+// set once the attach is done, rather than tried once and the volume left
+// attached without it.
+func TestSnapshotMountSetsDeleteOnTerminationOnceTheAttachIsDone(t *testing.T) {
+	f := &snapshotMountEC2{attaching: -1, modifyNeedsAttached: true}
+	f.onModifyRefused = func() {
+		if f.attaching < 0 {
+			f.attaching = 2 // the attach finishes, a few describes on
+		}
+	}
+	_, err := mountSnapshotWith(t, f, SnapshotMountOptions{}, mountRun{mountWait: 10 * time.Millisecond, settleWait: 40 * time.Millisecond})
+	if err == nil {
+		t.Fatal("an attach that did not finish in the wait succeeded")
+	}
+	if f.modifyRefusals == 0 {
+		t.Fatalf("ModifyInstanceAttribute was not refused while attaching (%d calls): the test wants it refused first", f.modifies)
+	}
+	if f.modifies != f.modifyRefusals+1 || f.deletes != 0 {
+		t.Errorf("%d ModifyInstanceAttribute calls, %d refused; %d deletes: want it asked again until the attach "+
+			"was done, and DeleteOnTermination set then (%v)", f.modifies, f.modifyRefusals, f.deletes, err)
+	}
+	if !strings.Contains(err.Error(), "set to be deleted when the instance terminates") || errors.Is(err, ErrVolumeLeftBehind) {
+		t.Errorf("error %q: want the volume set to die with the instance", err)
+	}
+}
+
+// An attach that fails while the cleanup waits to set it to die with the
+// instance leaves the volume available, not attached: it is deleted.
+func TestSnapshotMountDeletesAVolumeWhoseAttachFailedAsItWasSetToDie(t *testing.T) {
+	f := &snapshotMountEC2{attaching: -1, modifyNeedsAttached: true}
+	f.onModifyRefused = func() { f.attachFails = true }
+	_, err := mountSnapshotWith(t, f, SnapshotMountOptions{}, mountRun{mountWait: 10 * time.Millisecond, settleWait: 40 * time.Millisecond})
+	if err == nil {
+		t.Fatal("an attach that failed succeeded")
+	}
+	if len(f.deleted) != 1 || f.deleted[0] != "vol-0snap" || errors.Is(err, ErrVolumeLeftBehind) {
+		t.Errorf("deleted %v (%d ModifyInstanceAttribute calls): the volume whose attach failed was left behind (%v)",
+			f.deleted, f.modifies, err)
+	}
+}
+
+// A refusal of the caller (no ec2:ModifyInstanceAttribute) is not asked
+// again: the volume is named as left behind at once, with what removes it.
+func TestSnapshotMountDoesNotRetryARefusedCaller(t *testing.T) {
+	f := &snapshotMountEC2{attaching: -1, modifyErr: sdkanswer.Err("UnauthorizedOperation")}
+	_, err := mountSnapshotWith(t, f, SnapshotMountOptions{}, mountRun{mountWait: 10 * time.Millisecond, settleWait: 40 * time.Millisecond})
+	if err == nil {
+		t.Fatal("the mount succeeded")
+	}
+	if f.modifies != 1 {
+		t.Errorf("%d ModifyInstanceAttribute calls: a refusal of the caller was asked again", f.modifies)
+	}
+	if !errors.Is(err, ErrVolumeLeftBehind) || !strings.Contains(err.Error(), "`spawn cleanup` deletes it") {
+		t.Errorf("error %q: want the volume named as left behind, with what removes it", err)
+	}
+}
+
+// What a caller is told of the volume: its id as soon as it exists
+// (OnVolume), and whether a failed mount left it behind (ErrVolumeLeftBehind).
+func TestSnapshotMountTellsTheCallerItsVolume(t *testing.T) {
+	var got []string
+	f := &snapshotMountEC2{}
+	if _, err := mountSnapshot(t, f, SnapshotMountOptions{OnVolume: func(id string) { got = append(got, id) }}); err != nil {
+		t.Fatalf("mount: %v", err)
+	}
+	if len(got) != 1 || got[0] != "vol-0snap" {
+		t.Errorf("OnVolume got %v, want [vol-0snap]", got)
+	}
+
+	f = &snapshotMountEC2{creatingFor: -1}
+	_, err := mountSnapshotWith(t, f, SnapshotMountOptions{}, mountRun{mountWait: 10 * time.Millisecond, settleWait: 10 * time.Millisecond})
+	if !errors.Is(err, ErrVolumeLeftBehind) {
+		t.Errorf("a volume that could not be deleted: %v, want ErrVolumeLeftBehind", err)
+	}
+	f = &snapshotMountEC2{createLost: 2}
+	if _, err := mountSnapshot(t, f, SnapshotMountOptions{}); !errors.Is(err, ErrVolumeLeftBehind) {
+		t.Errorf("a volume that may have been made: %v, want ErrVolumeLeftBehind", err)
+	}
+	f = &snapshotMountEC2{attachFails: true}
+	if _, err := mountSnapshot(t, f, SnapshotMountOptions{}); err == nil || errors.Is(err, ErrVolumeLeftBehind) {
+		t.Errorf("a volume deleted again: %v, want an error that is not ErrVolumeLeftBehind", err)
+	}
+	f = &snapshotMountEC2{attachFails: true}
+	if _, err := mountSnapshot(t, f, SnapshotMountOptions{Keep: true}); err == nil || errors.Is(err, ErrVolumeLeftBehind) {
+		t.Errorf("a volume kept, as --keep asked: %v, want an error that is not ErrVolumeLeftBehind", err)
 	}
 }
