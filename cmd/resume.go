@@ -679,19 +679,33 @@ func detachedResumeLeaseScopes(ctx context.Context, rec *sweep.SweepRecord, para
 			"The orchestrator relaunches unmarked, not fenced from an idle teardown.", rec.SweepID, err)
 		return sdkaws.Config{}, nil
 	}
-	if rec.AWSAccountID != "" {
-		account, err := client.GetAccountID(ctx)
-		if err != nil || account != rec.AWSAccountID {
-			why := fmt.Sprintf("these credentials are for account %s", account)
-			if err != nil {
-				why = fmt.Sprintf("their account could not be read (%v)", err)
-			}
-			log.Printf("lifecyclemark: not marking spawn active for resumed sweep %s: its members launch in account %s, "+
-				"and %s. The orchestrator relaunches there unmarked, not fenced from an idle teardown.", rec.SweepID, rec.AWSAccountID, why)
-			return sdkaws.Config{}, nil
-		}
+	if ok, why := leaseAccountIs(ctx, client, rec.AWSAccountID); !ok {
+		log.Printf("lifecyclemark: not marking spawn active for resumed sweep %s: its members launch in account %s, "+
+			"and %s. The orchestrator relaunches there unmarked, not fenced from an idle teardown.", rec.SweepID, rec.AWSAccountID, why)
+		return sdkaws.Config{}, nil
 	}
 	return client.Config(), append(detachedResumeRegions(rec, params), lifecyclemark.ScopeGlobal)
+}
+
+// leaseAccountIs is the account rule for marking the lifecycle lease on an
+// orchestrator's behalf (spawn#1675): the mark is made with client's
+// credentials only when they are for account, the one the orchestrator
+// launches in. An empty account (a record from before it was recorded) is
+// taken to be theirs. When they are not, why says whose they are, for
+// spawn's diagnostic log. In spore.host's infra account lifecyclemark marks
+// nothing anyway.
+func leaseAccountIs(ctx context.Context, client *aws.Client, account string) (ok bool, why string) {
+	if account == "" {
+		return true, ""
+	}
+	got, err := client.GetAccountID(ctx)
+	if err != nil {
+		return false, fmt.Sprintf("their account could not be read (%v)", err)
+	}
+	if got != account {
+		return false, fmt.Sprintf("these credentials are for account %s", got)
+	}
+	return true, ""
 }
 
 // detachedResumeRegions is every region the orchestrator may launch in when

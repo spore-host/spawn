@@ -29,11 +29,7 @@ var scheduleWrites = map[string]bool{"scheduler:CreateSchedule": true, "schedule
 // here, and on an entry here that is marked now, so the ledger only shrinks.
 // Do not add an entry to make the gate pass: mark first, in the account and
 // regions the orchestrator will launch in.
-var unmarkedHandoffs = map[string]string{
-	// A paused schedule is not pending to the reaper, so its regions can go
-	// idle; resuming it makes it fire again.
-	"spawn schedule resume | scheduler:UpdateSchedule | (*github.com/spore-host/spawn/pkg/scheduler.Client).ResumeSchedule": "#1722",
-}
+var unmarkedHandoffs = map[string]string{}
 
 // TestEveryOrchestratorHandoffMarksTheLease: every path from a spawn command
 // to a handoff (handoffActions: an orchestrator invoked, or a schedule written

@@ -106,6 +106,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `spore-host/spawn-user-lifecycle` policy already grants, which
     `spawn launch` already uses.
 
+- **`spawn schedule resume` now marks spawn active in the lifecycle lease
+  before it re-enables the schedule** (#1722). The TTL reaper's
+  account-idle sweep doesn't count a paused schedule as activity, so the
+  account it launches in can go idle while it's paused, and an idle
+  teardown can claim it. Resuming makes the schedule fire again, and each
+  firing launches a sweep in the schedule's region. Nothing waited for a
+  teardown already running there. Now the resume marks that region and
+  global, in the account the schedule's sweeps launch in, before the
+  schedule is re-enabled.
+  - **Order:** the checks that only read come first. A schedule that's
+    gone, cancelled or completed is refused, and nothing is written, not
+    even the lease. Then the mark. Then the schedule goes back to active
+    and is re-enabled.
+  - **What you'll notice:** usually nothing. If a teardown holds the lease
+    in that region, the resume waits for it, up to 10 minutes, and says so
+    on stderr after 30 seconds, as a launch does.
+  - The mark is made with your compute credentials. If they're for
+    another account than the schedule's, nothing is marked, the reason is
+    logged to `~/.spawn/spawn.log`, and the resume goes on. A schedule
+    created before spawn recorded its account is never launched, so its
+    resume marks nothing.
+  - A mark that fails (most often, your IAM lacks the lease actions) is
+    logged to `~/.spawn/spawn.log` and the resume goes on.
+  - Resuming a cancelled or completed schedule is refused as before; the
+    message now names the status it found.
+  - `spawn schedule create` already marked the schedule's region and
+    global before it created anything, so it hasn't changed.
+  - No IAM changes: the mark needs the lease actions the
+    `spore-host/spawn-user-lifecycle` policy already grants, which
+    `spawn schedule create` already uses.
+
 ## [0.174.0] - 2026-12-16
 
 ### Changed

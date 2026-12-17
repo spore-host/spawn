@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"sort"
 	"strings"
@@ -559,11 +560,74 @@ func runScheduleResume(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	// Leave no trace (spawn#1722): a paused schedule is not pending to the
+	// reaper's account-idle sweep, so its account can have gone idle, and an
+	// idle teardown can be running there. Resuming makes it fire again, and
+	// each firing launches a sweep in the record's region of the record's
+	// account. So spawn is marked active there, and globally, before the
+	// schedule is ENABLED: a teardown holding the region's lease is waited
+	// for, and one that has not begun sees spawn in use.
+	//
+	// First the refusals that only read, so a resume they refuse writes
+	// nothing, not even the lease (a mark has no undo): a schedule that is
+	// gone, and one that is cancelled or completed. ResumeSchedule's
+	// conditional write still decides.
+	rec, err := schedulerClient.GetSchedule(ctx, scheduleID)
+	if err != nil {
+		return fmt.Errorf("failed to read schedule: %w", err)
+	}
+	if err := refuseScheduleResume(rec); err != nil {
+		return err
+	}
+	if markCfg, scopes := scheduleResumeLeaseScopes(ctx, rec); len(scopes) > 0 {
+		lifecyclemark.Mark(ctx, markCfg, scopes...)
+	}
 	if err := schedulerClient.ResumeSchedule(ctx, scheduleID); err != nil {
 		return fmt.Errorf("failed to update schedule status: %w", err)
 	}
 	fmt.Fprintf(os.Stderr, "✅ Schedule %s successfully!\n\n", scheduler.ScheduleStatusActive)
 	return nil
+}
+
+// refuseScheduleResume refuses, from the record alone, a resume
+// ResumeSchedule's conditional write would refuse: only a paused (or
+// already active) schedule can be resumed.
+func refuseScheduleResume(rec *scheduler.ScheduleRecord) error {
+	switch scheduler.ScheduleStatus(rec.Status) {
+	case scheduler.ScheduleStatusPaused, scheduler.ScheduleStatusActive:
+		return nil
+	}
+	return fmt.Errorf("schedule %s is %s, not paused (only a paused schedule can be resumed; "+
+		"a cancelled or completed one cannot run again — create a new schedule)", rec.ScheduleID, rec.Status)
+}
+
+// scheduleResumeLeaseScopes is what resuming the schedule rec marks in the
+// lifecycle lease (spawn#1722), and the config to mark it with: the
+// record's region, where its sweeps launch, and global, as `spawn schedule
+// create` marks. The mark is made with the compute credentials, in rec's
+// region, and only when they are for the record's account (leaseAccountIs,
+// the rule spawn#1675 set for a detached resume). Otherwise nothing is
+// marked, and spawn's diagnostic log says why: the lease never stops a
+// resume, and never prints to the user.
+//
+// A record without an account (written before #1026) is marked nowhere:
+// scheduler-handler starts no sweep from one, so nothing launches.
+func scheduleResumeLeaseScopes(ctx context.Context, rec *scheduler.ScheduleRecord) (awssdk.Config, []string) {
+	if rec.AWSAccountID == "" {
+		return awssdk.Config{}, nil
+	}
+	client, err := newComputeClient(ctx, rec.Region)
+	if err != nil {
+		log.Printf("lifecyclemark: not marking spawn active for resumed schedule %s: no compute credentials (%v). "+
+			"Its sweeps launch unmarked, not fenced from an idle teardown.", rec.ScheduleID, err)
+		return awssdk.Config{}, nil
+	}
+	if ok, why := leaseAccountIs(ctx, client, rec.AWSAccountID); !ok {
+		log.Printf("lifecyclemark: not marking spawn active for resumed schedule %s: its sweeps launch in account %s, "+
+			"and %s. They launch there unmarked, not fenced from an idle teardown.", rec.ScheduleID, rec.AWSAccountID, why)
+		return awssdk.Config{}, nil
+	}
+	return client.Config(), []string{rec.Region, lifecyclemark.ScopeGlobal}
 }
 
 // scheduleStatusClient says what is being done to the schedule and returns
