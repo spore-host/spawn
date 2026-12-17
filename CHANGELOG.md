@@ -72,10 +72,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   billing until you deleted it or ran `spawn cleanup`.
   - **What you'll notice:** the mount prints whether the volume is deleted
     with the instance.
-  - **New IAM need:** it needs `ec2:ModifyInstanceAttribute`. If your
-    credentials lack it, the mount still works, but spawn warns that the
-    volume will outlive the instance and prints the
-    `aws ec2 modify-instance-attribute` command that fixes it.
+  - **If EC2 refuses** to set the volume to be deleted with the instance
+    (`ec2:ModifyInstanceAttribute`), the mount still works. spawn warns
+    that the volume will outlive the instance, and that `spawn cleanup`
+    removes it once the instance is gone. No instance role spawn provides
+    can make that call yet, or create and attach the volume: #1728.
   - **When the mount fails or is cancelled:** the volume it created
     doesn't outlive the instance. This covers Ctrl-C, a wait that runs out
     and an attach that fails.
@@ -88,7 +89,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - `--keep` keeps the volume in every one of these cases.
   - **An attach that reports an error but started anyway** (a retried
     request, or a lost response) is now used: the mount goes on with that
-    volume, instead of trying to delete a volume that's in use.
+    volume, instead of trying to delete a volume that's in use. spawn looks
+    for the attach for up to 20 seconds, as EC2 may not show it at once. A
+    volume whose delete EC2 refuses as in use is set to be deleted with the
+    instance.
+  - **A Ctrl-C while the volume is being created** no longer leaves a
+    volume spawn doesn't know about. The request runs to its end, and the
+    volume is then cleaned up. A request whose answer is lost is sent
+    again with the same `ClientToken`, so EC2 returns the volume it made
+    rather than making a second. If that fails too, the error says a volume
+    may exist, and how to find it.
+  - **A volume EC2 doesn't list yet** (it was just created) is waited for,
+    not taken for gone.
 
 ### Added
 

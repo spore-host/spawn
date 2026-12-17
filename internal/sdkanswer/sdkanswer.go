@@ -44,8 +44,19 @@ type Func func(service, op string, in any) (out any, err error)
 // MiddlewareID is the ID the answerer registers in the Initialize step.
 const MiddlewareID = "spawn/sdkanswer"
 
+// FuncContext is a Func that is also given the call's context: an answer
+// that has its effect and then fails because the caller has given up, as a
+// call cut off by a Ctrl-C or a deadline can (the service acted, the caller
+// never learns what it did).
+type FuncContext func(ctx context.Context, service, op string, in any) (out any, err error)
+
 // Install makes every client built from cfg answer through f.
 func Install(cfg *aws.Config, f Func) {
+	InstallContext(cfg, func(_ context.Context, service, op string, in any) (any, error) { return f(service, op, in) })
+}
+
+// InstallContext is Install for a FuncContext.
+func InstallContext(cfg *aws.Config, f FuncContext) {
 	cfg.APIOptions = append(cfg.APIOptions, func(stack *middleware.Stack) error {
 		return stack.Initialize.Add(middleware.InitializeMiddlewareFunc(MiddlewareID,
 			func(ctx context.Context, in middleware.InitializeInput, _ middleware.InitializeHandler) (middleware.InitializeOutput, middleware.Metadata, error) {
@@ -56,7 +67,7 @@ func Install(cfg *aws.Config, f Func) {
 					return middleware.InitializeOutput{}, middleware.Metadata{}, err
 				}
 				service, op := awsmiddleware.GetServiceID(ctx), awsmiddleware.GetOperationName(ctx)
-				out, err := f(service, op, in.Parameters)
+				out, err := f(ctx, service, op, in.Parameters)
 				if err != nil {
 					return middleware.InitializeOutput{}, middleware.Metadata{}, err
 				}
@@ -74,13 +85,18 @@ func Install(cfg *aws.Config, f Func) {
 // static credentials, no retries, and an HTTP client that refuses every
 // request (nothing reaches it while f answers).
 func Config(region string, f Func) aws.Config {
+	return ConfigContext(region, func(_ context.Context, service, op string, in any) (any, error) { return f(service, op, in) })
+}
+
+// ConfigContext is Config for a FuncContext.
+func ConfigContext(region string, f FuncContext) aws.Config {
 	cfg := aws.Config{
 		Region:      region,
 		Credentials: aws.AnonymousCredentials{},
 		HTTPClient:  refuse{},
 		Retryer:     func() aws.Retryer { return aws.NopRetryer{} },
 	}
-	Install(&cfg, f)
+	InstallContext(&cfg, f)
 	return cfg
 }
 

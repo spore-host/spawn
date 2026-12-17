@@ -219,7 +219,8 @@ func runSnapshotCreate(cmd *cobra.Command, _ []string) error {
 
 // printSnapshotMountLifetime says whether the volume dies with the instance
 // (spawn#1686). When it was meant to and EC2 refused, it warns on errw,
-// naming the volume and the command that fixes it.
+// naming the volume and what removes it. It asks for no IAM change: the
+// grant belongs in spawn's own instance roles (spawn#1728).
 func printSnapshotMountLifetime(out, errw io.Writer, res *aws.MountSnapshotResult) {
 	switch {
 	case res.Kept:
@@ -229,10 +230,7 @@ func printSnapshotMountLifetime(out, errw io.Writer, res *aws.MountSnapshotResul
 		fmt.Fprintf(out, "  %s is deleted when this instance terminates (the snapshot stays; --keep keeps the volume)\n", res.VolumeID)
 	default:
 		fmt.Fprintf(errw, "  warning: %s will NOT be deleted when this instance terminates: %v\n", res.VolumeID, res.DeleteOnTerminationErr)
-		fmt.Fprintf(errw, "  It keeps billing until it is deleted. With ec2:ModifyInstanceAttribute, this makes it die with the instance:\n")
-		fmt.Fprintf(errw, "    aws ec2 modify-instance-attribute --instance-id %s --block-device-mappings '[{\"DeviceName\":\"%s\",\"Ebs\":{\"DeleteOnTermination\":true}}]'\n",
-			res.InstanceID, res.DeviceName)
-		fmt.Fprintf(errw, "  Or delete it once the instance is gone: `spawn cleanup` removes it.\n")
+		fmt.Fprintf(errw, "  It keeps billing until it is deleted: once this instance is gone, `spawn cleanup` removes it.\n")
 	}
 }
 

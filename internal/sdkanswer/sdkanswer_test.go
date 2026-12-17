@@ -25,3 +25,18 @@ func TestADoneContextIsNotAnswered(t *testing.T) {
 		t.Errorf("a cancelled call: err %v, answered %d; want context.Canceled, not answered", err, answered)
 	}
 }
+
+// A FuncContext is given the call's context: here the answer acts, and then
+// fails as the caller has given up mid-call.
+func TestAFuncContextSeesTheCallsContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	acted := 0
+	c := ec2.NewFromConfig(ConfigContext("us-west-2", func(ctx context.Context, _, _ string, _ any) (any, error) {
+		acted++
+		cancel()
+		return nil, ctx.Err()
+	}))
+	if _, err := c.DeleteVolume(ctx, &ec2.DeleteVolumeInput{VolumeId: aws.String("vol-1")}); !errors.Is(err, context.Canceled) || acted != 1 {
+		t.Errorf("err %v, acted %d; want context.Canceled after the answer acted once", err, acted)
+	}
+}

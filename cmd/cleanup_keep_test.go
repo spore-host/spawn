@@ -42,8 +42,9 @@ func TestSplitCleanupResources_KeptByTagIsNeverRemovable(t *testing.T) {
 	}
 }
 
-// The mount says how long the volume lives, and warns, naming the fix, when
-// it was meant to die with the instance and EC2 refused (spawn#1686).
+// The mount says how long the volume lives, and warns, naming what removes
+// it, when it was meant to die with the instance and EC2 refused
+// (spawn#1686). The warning asks for no IAM work (spawn#1728).
 func TestPrintSnapshotMountLifetime(t *testing.T) {
 	for _, c := range []struct {
 		name            string
@@ -66,9 +67,11 @@ func TestPrintSnapshotMountLifetime(t *testing.T) {
 		if c.wantEr != "" && !strings.Contains(errw.String(), c.wantEr) || c.wantEr == "" && errw.Len() != 0 {
 			t.Errorf("%s: stderr %q, want %q", c.name, errw.String(), c.wantEr)
 		}
-		if c.wantEr != "" && !strings.Contains(errw.String(),
-			`aws ec2 modify-instance-attribute --instance-id i-1 --block-device-mappings '[{"DeviceName":"/dev/sdf","Ebs":{"DeleteOnTermination":true}}]'`) {
-			t.Errorf("%s: the warning does not give the fix: %q", c.name, errw.String())
+		if c.wantEr != "" && !strings.Contains(errw.String(), "once this instance is gone, `spawn cleanup` removes it") {
+			t.Errorf("%s: the warning does not say what removes the volume: %q", c.name, errw.String())
+		}
+		if strings.Contains(errw.String(), "ec2:") {
+			t.Errorf("%s: the warning asks for IAM work: %q", c.name, errw.String())
 		}
 	}
 }

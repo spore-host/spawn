@@ -187,11 +187,12 @@ attaches it, and mounts it read-only (`--rw` for read-write).
   `spore-host:permanent=true`, so `spawn cleanup`, `spawn orphans` and spawn's
   teardowns leave it alone. Deleting it is up to you:
   `aws ec2 delete-volume --volume-id <vol-id>`.
-- Setting the volume to be deleted with the instance needs
-  `ec2:ModifyInstanceAttribute`. If your credentials lack it, the mount still
-  works, but spawn warns that the volume will outlive the instance. The warning
-  gives the `aws ec2 modify-instance-attribute` command that fixes it. Once the
-  instance is gone, `spawn cleanup` removes the leftover volume.
+- If EC2 refuses to set the volume to be deleted with the instance, the mount
+  still works, but spawn warns that the volume will outlive the instance. Once
+  the instance is gone, `spawn cleanup` removes it.
+- The mount runs with the instance's own credentials. No instance role spawn
+  provides can create and attach a volume, or set it to be deleted with the
+  instance, yet: [spawn#1728](https://github.com/spore-host/spawn/issues/1728).
 - If the mount fails, or you press Ctrl-C, spawn cleans up the volume it made
   (unless `--keep`):
   - one already attached is set to be deleted with the instance;

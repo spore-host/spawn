@@ -54,6 +54,23 @@ type snapshotMountEC2 struct {
 	attachFails  bool
 	onDescribe   func()
 
+	// EC2 as the caller sees it. onCreate runs as CreateVolume makes the
+	// volume, and a caller whose context is done by then gets its error,
+	// the volume made all the same. createLost: CreateVolume calls whose
+	// answer is lost (the volume made, the caller told only that the
+	// connection broke). CreateVolume honours ClientToken: a second call
+	// with the first's token answers the first's volume. hiddenFor:
+	// describes, once it is made, that do not list the volume yet (<0:
+	// none ever does). attachHidden: describes, once the attach starts,
+	// that do not show it (<0: until a DeleteVolume is refused).
+	onCreate     func()
+	createErr    error
+	createLost   int
+	hiddenFor    int
+	attachHidden int
+	creates      int // CreateVolume calls
+	volumes      int // volumes made
+
 	createdAt   time.Time
 	state       ec2types.VolumeState
 	attachState ec2types.VolumeAttachmentState // "" while not attached
@@ -63,13 +80,36 @@ type snapshotMountEC2 struct {
 	modifiedAttached bool
 }
 
-func (f *snapshotMountEC2) answer(service, op string, in any) (any, error) {
+// errConnectionReset is a call whose answer never arrived.
+var errConnectionReset = errors.New("read tcp 10.0.0.5:52114->52.94.0.1:443: read: connection reset by peer")
+
+func (f *snapshotMountEC2) answer(ctx context.Context, service, op string, in any) (any, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.ops = append(f.ops, op)
 	switch in := in.(type) {
 	case *ec2.CreateVolumeInput:
-		f.create, f.createdAt, f.state = in, time.Now(), ec2types.VolumeStateCreating
+		f.creates++
+		if f.createErr != nil {
+			return nil, f.createErr
+		}
+		token := aws.ToString(in.ClientToken)
+		if f.create == nil || token == "" || token != aws.ToString(f.create.ClientToken) {
+			if f.volumes++; f.volumes > 1 {
+				return nil, errors.New("snapshotMountEC2: a second volume, for one mount")
+			}
+			f.create, f.createdAt, f.state = in, time.Now(), ec2types.VolumeStateCreating
+		}
+		if f.onCreate != nil {
+			f.onCreate()
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if f.createLost > 0 {
+			f.createLost--
+			return nil, errConnectionReset
+		}
 		return &ec2.CreateVolumeOutput{VolumeId: aws.String("vol-0snap")}, nil
 	case *ec2.DescribeVolumesInput:
 		if f.onDescribe != nil {
@@ -102,6 +142,12 @@ func (f *snapshotMountEC2) answer(service, op string, in any) (any, error) {
 			return nil, f.deleteErr
 		}
 		f.settleCreate()
+		if f.state == ec2types.VolumeStateInUse {
+			if f.attachHidden < 0 {
+				f.attachHidden = 0
+			}
+			return nil, sdkanswer.Err("VolumeInUse")
+		}
 		if f.state != ec2types.VolumeStateAvailable && f.state != ec2types.VolumeStateError {
 			return nil, sdkanswer.Err("IncorrectState")
 		}
@@ -121,10 +167,23 @@ func (f *snapshotMountEC2) settleCreate() {
 
 func (f *snapshotMountEC2) describe() (any, error) {
 	f.settleCreate()
-	if f.state == ec2types.VolumeStateDeleted {
+	if f.state == ec2types.VolumeStateDeleted || f.state == "" {
+		return nil, sdkanswer.Err("InvalidVolume.NotFound")
+	}
+	if f.hiddenFor != 0 {
+		if f.hiddenFor > 0 {
+			f.hiddenFor--
+		}
 		return nil, sdkanswer.Err("InvalidVolume.NotFound")
 	}
 	v := ec2types.Volume{VolumeId: aws.String("vol-0snap"), State: f.state}
+	if f.attachState != "" && f.attachHidden != 0 {
+		if f.attachHidden > 0 {
+			f.attachHidden--
+		}
+		v.State = ec2types.VolumeStateAvailable
+		return &ec2.DescribeVolumesOutput{Volumes: []ec2types.Volume{v}}, nil
+	}
 	if f.attachState != "" {
 		v.Attachments = []ec2types.VolumeAttachment{{InstanceId: aws.String("i-0self"), Device: aws.String("/dev/sdf"), State: f.attachState}}
 		switch {
@@ -150,6 +209,7 @@ type mountRun struct {
 	ctx        context.Context
 	mountWait  time.Duration
 	settleWait time.Duration
+	attachLook time.Duration
 }
 
 // mountSnapshot runs a snapshot mount on instance i-0self in us-west-2a
@@ -167,23 +227,27 @@ func mountSnapshotWith(t *testing.T, f *snapshotMountEC2, opts SnapshotMountOpti
 		out.InstanceID, out.Region, out.AvailabilityZone = "i-0self", "us-west-2", "us-west-2a"
 		return out, nil
 	}
-	delays, mountWait, settleWait := snapshotPollDelays, snapshotMountWait, snapshotSettleWait
+	delays, mountWait, settleWait, attachLook := snapshotPollDelays, snapshotMountWait, snapshotSettleWait, snapshotAttachLook
 	t.Cleanup(func() {
-		instanceIdentity, snapshotPollDelays, snapshotMountWait, snapshotSettleWait = restore, delays, mountWait, settleWait
+		instanceIdentity, snapshotPollDelays, snapshotMountWait, snapshotSettleWait, snapshotAttachLook =
+			restore, delays, mountWait, settleWait, attachLook
 	})
 	snapshotPollDelays = [2]time.Duration{time.Millisecond, time.Millisecond}
-	snapshotMountWait, snapshotSettleWait = 2*time.Second, 2*time.Second
+	snapshotMountWait, snapshotSettleWait, snapshotAttachLook = 2*time.Second, 2*time.Second, 50*time.Millisecond
 	if run.mountWait > 0 {
 		snapshotMountWait = run.mountWait
 	}
 	if run.settleWait > 0 {
 		snapshotSettleWait = run.settleWait
 	}
+	if run.attachLook > 0 {
+		snapshotAttachLook = run.attachLook
+	}
 	ctx := run.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	cfg := sdkanswer.Config("us-west-2", f.answer)
+	cfg := sdkanswer.ConfigContext("us-west-2", f.answer)
 	d := tagtest.New(t, libtags.ToolSpawn)
 	d.Install(&cfg)
 	res, err := NewClientFromConfig(cfg).AttachSnapshotToSelfWithOptions(ctx, "snap-0abc", opts)
@@ -536,5 +600,133 @@ func TestSnapshotMountNamesAVolumeItCannotDelete(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not say %q", err, want)
 		}
+	}
+}
+
+// A Ctrl-C while CreateVolume is in flight: EC2 makes the volume, and a call
+// on the cancelled context would never learn its id. The call runs on a
+// context of its own, so the id comes back, and the volume is deleted again.
+func TestSnapshotMountCtrlCDuringCreateStillDeletesItsVolume(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := &snapshotMountEC2{onCreate: cancel}
+	_, err := mountSnapshotWith(t, f, SnapshotMountOptions{}, mountRun{ctx: ctx})
+	if err == nil {
+		t.Fatal("a mount cancelled during CreateVolume succeeded")
+	}
+	if len(f.deleted) != 1 || f.deleted[0] != "vol-0snap" || f.volumes != 1 {
+		t.Errorf("made %d volume(s), deleted %v: a Ctrl-C during CreateVolume left its volume behind (%v)", f.volumes, f.deleted, err)
+	}
+	if !strings.Contains(err.Error(), "vol-0snap was deleted again") {
+		t.Errorf("error %q does not say the volume was deleted", err)
+	}
+}
+
+// CreateVolume's answer lost (the volume made, the connection broken): it is
+// asked again with the same ClientToken, which EC2 answers with the volume
+// the first call made, and the mount goes on with that one volume. A refusal
+// EC2 answered is not asked again; two lost answers say plainly that a volume
+// may exist, and how to find it.
+func TestSnapshotMountAsksAgainWhenCreateVolumesAnswerIsLost(t *testing.T) {
+	f := &snapshotMountEC2{createLost: 1}
+	res, err := mountSnapshot(t, f, SnapshotMountOptions{})
+	if err != nil {
+		t.Fatalf("mount: %v", err)
+	}
+	if f.creates != 2 || f.volumes != 1 || res.VolumeID != "vol-0snap" || !res.DeleteOnTermination {
+		t.Errorf("%d CreateVolume calls, %d volumes, result %+v: want the lost call asked again with its token, "+
+			"and one volume, set to die with the instance", f.creates, f.volumes, res)
+	}
+	if tok := aws.ToString(f.create.ClientToken); !strings.HasPrefix(tok, "spawn-mount-") || len(tok) > 64 {
+		t.Errorf("ClientToken %q", tok)
+	}
+
+	f = &snapshotMountEC2{createErr: sdkanswer.Err("UnauthorizedOperation")}
+	if _, err := mountSnapshot(t, f, SnapshotMountOptions{}); err == nil || f.creates != 1 {
+		t.Errorf("a refused CreateVolume: err %v after %d calls; want the refusal, asked once", err, f.creates)
+	}
+
+	f = &snapshotMountEC2{createLost: 2}
+	_, err = mountSnapshot(t, f, SnapshotMountOptions{})
+	if err == nil || !strings.Contains(err.Error(), "EC2 may have made the volume") ||
+		!strings.Contains(err.Error(), "Name=tag:spawn:from-snapshot,Values=snap-0abc") {
+		t.Errorf("two lost answers: error %v; want it to say a volume may exist, and how to find it", err)
+	}
+}
+
+// DescribeVolumes is eventually consistent: a volume just made may not be
+// listed at first. The mount waits for it to be listed, rather than failing.
+func TestSnapshotMountWaitsForANewVolumeToBeListed(t *testing.T) {
+	f := &snapshotMountEC2{hiddenFor: 3}
+	res, err := mountSnapshot(t, f, SnapshotMountOptions{})
+	if err != nil {
+		t.Fatalf("a volume not listed at first failed the mount: %v", err)
+	}
+	if !res.DeleteOnTermination || len(f.deleted) != 0 {
+		t.Errorf("result %+v, deleted %v", res, f.deleted)
+	}
+}
+
+// A volume EC2 has not listed yet is not gone: when the mount gives up on
+// one it never saw listed, it deletes it all the same.
+func TestSnapshotMountDeletesAVolumeItNeverSawListed(t *testing.T) {
+	f := &snapshotMountEC2{hiddenFor: -1}
+	_, err := mountSnapshotWith(t, f, SnapshotMountOptions{}, mountRun{mountWait: 30 * time.Millisecond, settleWait: 30 * time.Millisecond})
+	if err == nil {
+		t.Fatal("a mount whose volume was never listed succeeded")
+	}
+	if strings.Contains(err.Error(), "is gone") {
+		t.Errorf("error %q calls a volume never listed gone", err)
+	}
+	if len(f.deleted) != 1 || f.deleted[0] != "vol-0snap" {
+		t.Errorf("deleted %v: the volume never listed was left behind (%v)", f.deleted, err)
+	}
+}
+
+// An attach that started although AttachVolume failed, and that the first
+// describes do not show yet: the mount looks for it a little while, finds
+// it, and goes on.
+func TestSnapshotMountFindsAnAttachTheDescribesShowLate(t *testing.T) {
+	f := &snapshotMountEC2{attachErr: errConnectionReset, attachStarts: true, attachHidden: 3, attaching: 1}
+	res, err := mountSnapshot(t, f, SnapshotMountOptions{})
+	if err != nil {
+		t.Fatalf("the attach started, and the mount failed: %v (deletes %d)", err, f.deletes)
+	}
+	if !res.DeleteOnTermination || res.DeviceName != "/dev/sdf" || f.deletes != 0 {
+		t.Errorf("result %+v, %d deletes", res, f.deletes)
+	}
+}
+
+// An attach the describes never showed in time: DeleteVolume is refused as
+// the volume is in use, and the volume, attached here after all, is set to
+// die with the instance rather than left attached for good.
+func TestSnapshotMountSetsAVolumeItCouldNotDeleteToDieWithTheInstance(t *testing.T) {
+	f := &snapshotMountEC2{attachErr: errConnectionReset, attachStarts: true, attachHidden: -1, attaching: 1}
+	_, err := mountSnapshot(t, f, SnapshotMountOptions{})
+	if err == nil {
+		t.Fatal("the mount succeeded although its attach was never seen in time")
+	}
+	if f.deletes == 0 || len(f.deleted) != 0 {
+		t.Fatalf("%d deletes, deleted %v: want the delete tried and refused", f.deletes, f.deleted)
+	}
+	if f.modify == nil || !aws.ToBool(f.modify.BlockDeviceMappings[0].Ebs.DeleteOnTermination) ||
+		aws.ToString(f.modify.BlockDeviceMappings[0].DeviceName) != "/dev/sdf" {
+		t.Fatalf("modify %+v: the volume attached here is left without DeleteOnTermination (%v)", f.modify, err)
+	}
+	if !strings.Contains(err.Error(), "set to be deleted when the instance terminates") {
+		t.Errorf("error %q does not say the volume dies with the instance", err)
+	}
+}
+
+// A volume still creating when the mount gave up is refused by DeleteVolume;
+// once it is available it is deleted.
+func TestSnapshotMountDeletesAVolumeOnceItCanBe(t *testing.T) {
+	f := &snapshotMountEC2{creatingFor: 60 * time.Millisecond}
+	_, err := mountSnapshotWith(t, f, SnapshotMountOptions{}, mountRun{mountWait: 10 * time.Millisecond, settleWait: 40 * time.Millisecond})
+	if err == nil {
+		t.Fatal("the mount succeeded")
+	}
+	if len(f.deleted) != 1 {
+		t.Errorf("deleted %v after %d deletes: the volume is left behind (%v)", f.deleted, f.deletes, err)
 	}
 }
