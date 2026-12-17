@@ -89,8 +89,11 @@ type snapshotMountEC2 struct {
 
 	// modifyNeedsAttached: ModifyInstanceAttribute is refused until the
 	// attach is done, as the instance has no mapping of the device before.
-	// onModifyRefused runs, under the lock, when it is.
+	// onModifyRefused runs, under the lock, when it is. modifyLags: the
+	// first calls, attached or not, are refused all the same, as the
+	// mapping catches up.
 	modifyNeedsAttached bool
+	modifyLags          int
 	onModifyRefused     func()
 	modifies            int // ModifyInstanceAttribute calls
 	modifyRefusals      int // of them, refused for want of the attach
@@ -165,6 +168,13 @@ func (f *snapshotMountEC2) answer(ctx context.Context, service, op string, in an
 		f.modifiedAttached = f.reportedAttached
 		if f.modifyErr != nil {
 			return nil, f.modifyErr
+		}
+		if f.modifyLags > 0 {
+			f.modifyLags--
+			if f.onModifyRefused != nil {
+				f.onModifyRefused()
+			}
+			return nil, sdkanswer.Err("InvalidParameterValue")
 		}
 		if f.modifyNeedsAttached && f.attachState != ec2types.VolumeAttachmentStateAttached &&
 			f.attachState != ec2types.VolumeAttachmentStateBusy {
@@ -398,6 +408,9 @@ func TestSnapshotMountReportsARefusedDeleteOnTermination(t *testing.T) {
 	}
 	if len(f.deleted) != 0 {
 		t.Errorf("deleted %v: an attached volume is never deleted", f.deleted)
+	}
+	if f.modifies != 1 {
+		t.Errorf("%d ModifyInstanceAttribute calls: a refusal of the caller was asked again", f.modifies)
 	}
 }
 
@@ -960,5 +973,48 @@ func TestSnapshotMountTellsTheCallerItsVolume(t *testing.T) {
 	f = &snapshotMountEC2{attachFails: true}
 	if _, err := mountSnapshot(t, f, SnapshotMountOptions{Keep: true}); err == nil || errors.Is(err, ErrVolumeLeftBehind) {
 		t.Errorf("a volume kept, as --keep asked: %v, want an error that is not ErrVolumeLeftBehind", err)
+	}
+}
+
+// Once the attach is done, EC2 may still refuse DeleteOnTermination for a
+// moment, as the instance's mapping of the device catches up. The mount asks
+// again, and the volume is set to die with the instance, with no warning,
+// rather than reported as outliving it.
+func TestSnapshotMountAsksAgainWhenDeleteOnTerminationLagsTheAttach(t *testing.T) {
+	f := &snapshotMountEC2{attaching: 1, modifyLags: 1}
+	res, err := mountSnapshot(t, f, SnapshotMountOptions{})
+	if err != nil {
+		t.Fatalf("mount: %v", err)
+	}
+	if !f.reportedAttached {
+		t.Fatalf("the attach was never reported attached: the test wants the refusal after it")
+	}
+	if !res.DeleteOnTermination || res.DeleteOnTerminationErr != nil || f.modifies != 2 {
+		t.Errorf("result %+v after %d ModifyInstanceAttribute calls: want the lagging refusal asked again, "+
+			"and DeleteOnTermination set with no warning", res, f.modifies)
+	}
+	if f.deletes != 0 {
+		t.Errorf("%d deletes of the mounted volume", f.deletes)
+	}
+}
+
+// A Ctrl-C as DeleteOnTermination is asked again does not stop it: like the
+// rest of the cleanup, it goes on, within its bound, so the volume still
+// dies with the instance.
+func TestSnapshotMountCtrlCDoesNotStopAskingForDeleteOnTermination(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := &snapshotMountEC2{attaching: 1, modifyLags: 1}
+	f.onModifyRefused = cancel
+	res, err := mountSnapshotWith(t, f, SnapshotMountOptions{}, mountRun{ctx: ctx})
+	if err != nil {
+		t.Fatalf("mount: %v", err)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("the mount was not cancelled: the test wants a Ctrl-C at the refusal")
+	}
+	if !res.DeleteOnTermination || f.modifies != 2 {
+		t.Errorf("result %+v after %d ModifyInstanceAttribute calls: a Ctrl-C stopped DeleteOnTermination being asked again",
+			res, f.modifies)
 	}
 }

@@ -114,6 +114,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the attach is in progress, so spawn tries again for up to 2 minutes.
     Before, it tried once and could leave the volume attached for good. A
     refusal for lack of permission isn't retried.
+  - **A mount that succeeds also tries again** if EC2 briefly refuses to
+    set the volume to be deleted with the instance just after the attach,
+    instead of warning at once that the volume will outlive the instance.
   - **After a Ctrl-C, spawn says it's cleaning up.** It names the volume,
     says this can take a few minutes, and that a second Ctrl-C stops at
     once and leaves the volume behind. When the cleanup ends, it says

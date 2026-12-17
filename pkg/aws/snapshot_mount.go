@@ -226,7 +226,11 @@ func attachSnapshot(ctx context.Context, ec2Client *ec2.Client, snapshotID, inst
 	if opts.Keep {
 		return res, nil
 	}
-	if err := v.setDeleteOnTermination(ctx); err != nil {
+	// EC2 may refuse it for a moment even now, as the instance's mapping of
+	// the device catches up with the attach: it is tried again, as the
+	// cleanup's is.
+	var vol ec2types.Volume
+	if err := v.keepSettingDeleteOnTermination(ctx, &vol); err != nil {
 		res.DeleteOnTerminationErr = err
 		return res, nil
 	}
@@ -646,31 +650,48 @@ func pause(ctx context.Context, delay *time.Duration) bool {
 	return true
 }
 
-// dieWithInstance is err once the volume, attached (or attaching) to the
-// instance as *vol says, is set to be deleted when the instance terminates.
+// errNotAttachedHere is keepSettingDeleteOnTermination's error when the
+// volume's attachment to the instance is gone (the attach failed).
+var errNotAttachedHere = errors.New("the volume is no longer attached to this instance")
+
+// keepSettingDeleteOnTermination sets the volume, attached (or attaching)
+// to the instance, to be deleted when the instance terminates.
 //
-// EC2 may refuse that while the attach is still in progress, as the
-// instance may have no mapping of the device yet. So within one
-// snapshotSettleWait, it is tried again, with backoff, as the attach goes on,
-// until EC2 takes it or refuses the caller (no permission). Only then is the
-// volume left behind, and the error says how to remove it.
-//
-// If the attachment is gone meanwhile (the attach failed), dieWithInstance
-// is nil, having set nothing, and *vol is the volume as last seen: it is
-// giveUp's to delete.
-func (v *mountVolume) dieWithInstance(ctx context.Context, err error, vol *ec2types.Volume) error {
+// EC2 may refuse that while the attach is in progress, or just after it, as
+// the instance's mapping of the device catches up. So within one
+// snapshotSettleWait, on a context of its own (a Ctrl-C does not stop it),
+// it is tried again with backoff, the volume described between tries, until
+// EC2 takes it or refuses the caller (no permission), which is not asked
+// again. *vol is the volume as last described (unchanged if it never was).
+// If the attachment is gone meanwhile, it is errNotAttachedHere.
+func (v *mountVolume) keepSettingDeleteOnTermination(ctx context.Context, vol *ec2types.Volume) error {
 	wctx, cancel := cleanupContext(ctx, snapshotSettleWait)
 	defer cancel()
 	delay := snapshotPollDelays[0]
 	merr := v.setDeleteOnTermination(ctx)
 	for merr != nil && !callerRefused(merr) && pause(wctx, &delay) {
 		if now, derr := v.describe(wctx); derr == nil {
-			*vol = now
-		}
-		if gone(*vol) || v.attachment(*vol) == nil {
-			return nil
+			if *vol = now; gone(now) || v.attachment(now) == nil {
+				return fmt.Errorf("set DeleteOnTermination on %s: %w", v.id, errNotAttachedHere)
+			}
 		}
 		merr = v.setDeleteOnTermination(ctx)
+	}
+	return merr
+}
+
+// dieWithInstance is err once the volume, attached (or attaching) to the
+// instance as *vol says, is set to be deleted when the instance terminates
+// (keepSettingDeleteOnTermination). If that cannot be done, the volume is
+// left behind, and the error says how to remove it.
+//
+// If the attachment is gone meanwhile (the attach failed), dieWithInstance
+// is nil, having set nothing, and *vol is the volume as last seen: it is
+// giveUp's to delete.
+func (v *mountVolume) dieWithInstance(ctx context.Context, err error, vol *ec2types.Volume) error {
+	merr := v.keepSettingDeleteOnTermination(ctx, vol)
+	if errors.Is(merr, errNotAttachedHere) {
+		return nil
 	}
 	if merr != nil {
 		return leftBehind{fmt.Errorf("%w; volume %s is %s as %s, and setting it to be deleted with the instance failed (%v): "+
