@@ -340,6 +340,9 @@ func TestWorkersInUse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(u.Regions) != len(regions) {
+		t.Errorf("Regions %v, want every region read", u.Regions)
+	}
 	if !u.Holds("a") || !u.Holds("b") || u.Holds("c") {
 		t.Errorf("Holds a=%t b=%t c=%t, want true true false", u.Holds("a"), u.Holds("b"), u.Holds("c"))
 	}
@@ -349,6 +352,40 @@ func TestWorkersInUse(t *testing.T) {
 	}
 	if _, err := WorkersInUse(ctx, nil); err == nil {
 		t.Error("no regions did not fail WorkersInUse")
+	}
+}
+
+// TestWorkersInUseByRegion: every region is read, and one that cannot be is
+// named with its error, beside what the others hold (spawn#1735).
+func TestWorkersInUseByRegion(t *testing.T) {
+	ctx := context.Background()
+	denied := errors.New("UnauthorizedOperation (fake)")
+	regions := map[string]instancerole.EC2Describer{
+		"ap-east-1": fakeEC2{err: denied},
+		"us-east-1": fakeEC2{insts: []ec2types.Instance{{IamInstanceProfile: &ec2types.IamInstanceProfile{
+			Arn: aws.String("arn:aws:iam::" + acct + ":instance-profile/" + instancerole.PoolWorkerRoleName("a"))}}}},
+		"us-west-2": fakeEC2{insts: []ec2types.Instance{{Tags: []ec2types.Tag{{Key: aws.String(RunIDTagKey), Value: aws.String("b")}}}}},
+	}
+	u, err := WorkersInUseByRegion(ctx, regions)
+	var unread UnreadableRegions
+	if !errors.As(err, &unread) || len(unread) != 1 || !errors.Is(unread["ap-east-1"], denied) || !errors.Is(err, denied) {
+		t.Fatalf("error %v, want ap-east-1 named, with its error", err)
+	}
+	if !u.Holds("a") || !u.Holds("b") {
+		t.Errorf("Holds a=%t b=%t: the readable regions were not all read", u.Holds("a"), u.Holds("b"))
+	}
+	if !u.Regions["us-east-1"] || !u.Regions["us-west-2"] || u.Regions["ap-east-1"] || len(u.Regions) != 2 {
+		t.Errorf("Regions %v, want the two read, not the denied one", u.Regions)
+	}
+	if got, want := unread.Describe(), "ap-east-1 could not be read (UnauthorizedOperation (fake))"; got != want {
+		t.Errorf("Describe() = %q, want %q", got, want)
+	}
+	delete(regions, "ap-east-1")
+	if _, err := WorkersInUseByRegion(ctx, regions); err != nil {
+		t.Errorf("every region readable: %v", err)
+	}
+	if _, err := WorkersInUseByRegion(ctx, nil); err == nil || errors.As(err, &unread) {
+		t.Errorf("no regions: %v, want an error that names no region", err)
 	}
 }
 

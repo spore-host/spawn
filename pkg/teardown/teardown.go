@@ -44,12 +44,22 @@
 // Settle then labels it kept or refused, with why. Delete still refuses one
 // Describe found in use, as a backstop.
 //
-// A failed read of the egress proxies, of a role's attached policies or of a
-// policy is not a refusal: Describe returns its error, so the step is failed
-// (and the teardown with it), and nothing is deleted for it or behind it.
-// Where a read of what may be using a resource fails (its network
-// interfaces, its instance, the workers), it is refused as in use, with the
-// error as the reason.
+// A read the re-check needs and cannot make is not a refusal (spawn#1735):
+// Describe returns its error, so the step is failed, the teardown fails with
+// it, and nothing is deleted for it or behind it. Only what the account
+// shows in use is refused. A denied region or a throttled read is then a
+// failure to look into, not a quiet "in use". The one exception is a
+// per-task role or profile while the schedules that may name it were not
+// collected (Options.RoleReferences): that is kept as in use, as the command
+// that did not collect them has already said.
+//
+// The workers are read in every enabled region. A role or profile, which a
+// worker in any region may use, fails while any region cannot be read, and
+// its error names the region; a pool queue fails only when its own region
+// cannot be read, or was not read at all. A per-task profile whose role is
+// gone is not a failed read either: it is refused, as released spawn kept
+// it, because profile names are deterministic and a launch with the same
+// policies reuses an empty one (#1318; spawn#1739 is deleting it safely).
 //
 // # A policy and the roles that hold it
 //
@@ -179,9 +189,13 @@ type Options struct {
 	// per-task roles (instancerole.CollectReferences). When they were not
 	// collected, no per-task role or profile is deleted.
 	RoleReferences instancerole.References
-	// Workers returns what poolqueue.WorkersInUse finds across every
-	// enabled region. Default: computed once from the config. An error
-	// makes every role, instance profile and pool queue in use.
+	// Workers returns what poolqueue.WorkersInUseByRegion finds across
+	// every enabled region, with InUse.Regions the regions it read.
+	// Default: computed once from the config. An error fails the re-check
+	// of every role and instance profile, which any region's worker may
+	// use. A pool queue is decided only when its own region is in
+	// InUse.Regions (a pool's workers run in its queue's region); otherwise
+	// it fails, naming the region (spawn#1735).
 	Workers func(ctx context.Context) (poolqueue.InUse, error)
 	// Egress bounds the egress-proxy group teardown's waits.
 	Egress deploy.DeleteOptions
@@ -428,8 +442,37 @@ func (d *deleter) defaultWorkers(ctx context.Context) (poolqueue.InUse, error) {
 	if err != nil {
 		return poolqueue.InUse{}, err
 	}
-	return poolqueue.WorkersInUse(ctx, clients.EC2)
+	return poolqueue.WorkersInUseByRegion(ctx, clients.EC2)
 }
+
+// workersUnread is the re-check's error when the instances that may use (or
+// work) a resource could not all be read: err from liveWorkers. It names the
+// regions that could not be read, when it knows them.
+func workersUnread(err error, what string) error {
+	var ur poolqueue.UnreadableRegions
+	if !errors.As(err, &ur) {
+		return fmt.Errorf("the instances that may %s could not all be read: %w", what, err)
+	}
+	there := "there"
+	if len(ur) > 1 {
+		there = "in one of them"
+	}
+	return &readError{msg: fmt.Sprintf("%s; a worker %s may %s", ur.Describe(), there, what), err: err}
+}
+
+// errRegionNotRead is wrapped when the workers read did not cover a pool
+// queue's region.
+var errRegionNotRead = errors.New("the workers read did not cover the region")
+
+// readError is a failed read the re-check reports in its own words, and
+// unwraps to the read's error.
+type readError struct {
+	msg string
+	err error
+}
+
+func (e *readError) Error() string { return e.msg }
+func (e *readError) Unwrap() error { return e.err }
 
 // liveWorkers is opts.Workers, read once per teardown.
 func (d *deleter) liveWorkers(ctx context.Context) (poolqueue.InUse, error) {
@@ -556,19 +599,21 @@ func (d *deleter) describeSecurityGroup(ctx context.Context, r footprint.Resourc
 	}
 	g := out.SecurityGroups[0]
 	s := seen{vpcID: aws.ToString(g.VpcId), mr: spawnaws.ManagedResource{Service: "ec2", ResourceType: "security-group", ID: id, Region: r.Region}}
+	live := footprint.Resource{Name: aws.ToString(g.GroupName), Tags: tagMap(g.Tags)}
+	if live.Name == "default" {
+		s.inUse = "a VPC's default group"
+		return live, s, nil
+	}
 	nis, err := ec.DescribeNetworkInterfaces(ctx, &ec2.DescribeNetworkInterfacesInput{
 		Filters: []ec2types.Filter{{Name: aws.String("group-id"), Values: []string{id}}},
 	})
-	switch {
-	case err != nil:
-		s.inUse = "its network interfaces could not be read: " + err.Error()
-	case len(nis.NetworkInterfaces) > 0:
+	if err != nil {
+		return r, seen{}, fmt.Errorf("its network interfaces could not be read: %w", err)
+	}
+	if len(nis.NetworkInterfaces) > 0 {
 		s.inUse = fmt.Sprintf("on %d network interface(s)", len(nis.NetworkInterfaces))
 	}
-	if aws.ToString(g.GroupName) == "default" {
-		s.inUse = "a VPC's default group"
-	}
-	if s.inUse == "" && isEgressGroup(aws.ToString(g.GroupName)) {
+	if s.inUse == "" && isEgressGroup(live.Name) {
 		// Delete's own refusal, made at the re-check: the proxy's group
 		// names the clients group, which no network interface need carry
 		// while the proxy runs. Not knowing is a failure, not a refusal.
@@ -578,7 +623,7 @@ func (d *deleter) describeSecurityGroup(ctx context.Context, r footprint.Resourc
 		}
 		s.inUse = why
 	}
-	return footprint.Resource{Name: aws.ToString(g.GroupName), Tags: tagMap(g.Tags)}, s, nil
+	return live, s, nil
 }
 
 // egressProxyThere is why vpcID's egress proxy keeps its groups, or "": an
@@ -642,14 +687,12 @@ func (d *deleter) describePlacementGroup(ctx context.Context, r footprint.Resour
 		{Name: aws.String("placement-group-name"), Values: []string{r.Name}},
 		{Name: aws.String("instance-state-name"), Values: liveStates},
 	}})
-	switch {
-	case err != nil:
-		s.inUse = "its instances could not be read: " + err.Error()
-	default:
-		for _, rv := range insts.Reservations {
-			if len(rv.Instances) > 0 {
-				s.inUse = "an instance is in the group"
-			}
+	if err != nil {
+		return r, seen{}, fmt.Errorf("its instances could not be read: %w", err)
+	}
+	for _, rv := range insts.Reservations {
+		if len(rv.Instances) > 0 {
+			s.inUse = "an instance is in the group"
 		}
 	}
 	return footprint.Resource{Tags: tagMap(out.PlacementGroups[0].Tags)}, s, nil
@@ -714,8 +757,7 @@ func (d *deleter) describeEIP(ctx context.Context, r footprint.Resource) (footpr
 			Filters: []ec2types.Filter{{Name: aws.String("instance-id"), Values: []string{inst}}},
 		})
 		if err != nil {
-			s.inUse = "the instance it was allocated for could not be read: " + err.Error()
-			break
+			return r, seen{}, fmt.Errorf("the instance it was allocated for could not be read: %w", err)
 		}
 		s.mr.LaunchInstanceState = spawnaws.LaunchInstanceGone
 		for _, rv := range got.Reservations {
@@ -741,16 +783,20 @@ func (d *deleter) deleteEIP(ctx context.Context, _ footprint.Resource, s seen) e
 func (d *deleter) iam() *iam.Client { return iam.NewFromConfig(d.regional("")) }
 
 // perTaskInUse decides a per-task role (or its same-name profile) with the
-// reaper's rule, instancerole.Inspect. "" when it may go.
-func (d *deleter) perTaskInUse(ctx context.Context, name string, inUse map[string]bool) (string, bool) {
+// reaper's rule, instancerole.Inspect: why it is kept, "" when it may go, or
+// the error of a read the rule needed. Schedule references that were not
+// collected keep it, as the package documentation says.
+func (d *deleter) perTaskInUse(ctx context.Context, name string, inUse map[string]bool) (string, bool, error) {
 	dec, profileExists, err := instancerole.Inspect(ctx, d.iam(), name, inUse, d.opts.RoleReferences, d.opts.Now(), instancerole.Options{LegacyPoolWorkers: true})
 	switch {
+	case errors.Is(err, instancerole.ErrReferencesNotCollected):
+		return "the per-task rule could not be applied: " + err.Error(), profileExists, nil
 	case err != nil:
-		return "the per-task rule could not be applied: " + err.Error(), profileExists
+		return "", profileExists, fmt.Errorf("the per-task rule could not be applied: %w", err)
 	case !dec.Delete:
-		return dec.Reason, profileExists
+		return dec.Reason, profileExists, nil
 	}
-	return "", profileExists
+	return "", profileExists, nil
 }
 
 func (d *deleter) describeProfile(ctx context.Context, r footprint.Resource) (footprint.Resource, seen, error) {
@@ -769,15 +815,30 @@ func (d *deleter) describeProfile(ctx context.Context, r footprint.Resource) (fo
 	u, err := d.liveWorkers(ctx)
 	switch {
 	case err != nil:
-		s.inUse = "the instances that may use it could not all be read: " + err.Error()
+		return r, seen{}, workersUnread(err, "use this profile")
 	case u.Profiles[r.Name]:
 		s.inUse = "attached to a live instance"
 	case instancerole.IsCandidate(r.Name):
-		// A per-task profile goes with its role, by the role's rule.
-		s.inUse, _ = d.perTaskInUse(ctx, r.Name, u.Profiles)
+		// A per-task profile goes with its role, by the role's rule. One
+		// whose role is gone is kept, not failed: a launch with the same
+		// policies reuses the empty profile of that name (#1318), and its
+		// age does not show one is under way.
+		why, _, err := d.perTaskInUse(ctx, r.Name, u.Profiles)
+		switch {
+		case errCode(err, "NoSuchEntity"):
+			why = OrphanProfileKept
+		case err != nil:
+			return r, seen{}, err
+		}
+		s.inUse = why
 	}
 	return footprint.Resource{Tags: tags}, s, nil
 }
+
+// OrphanProfileKept is why a per-task profile whose same-name role is gone
+// is refused (spawn#1735). Deleting one safely needs a grace a reusing
+// launch updates, which its CreateDate is not: spawn#1739.
+const OrphanProfileKept = "its role is gone; a launch with the same policies may reuse it"
 
 func (d *deleter) deleteProfile(ctx context.Context, _ footprint.Resource, s seen) error {
 	return d.client.RemoveResource(ctx, s.mr)
@@ -799,13 +860,11 @@ func (d *deleter) describeRole(ctx context.Context, r footprint.Resource) (footp
 	s := seen{mr: spawnaws.ManagedResource{Service: "iam", ResourceType: "role", ID: r.Name}}
 	u, err := d.liveWorkers(ctx)
 	if err != nil {
-		s.inUse = "the instances that may use it could not all be read: " + err.Error()
-		return footprint.Resource{Tags: tags}, s, nil
+		return r, seen{}, workersUnread(err, "use this role")
 	}
 	profs, err := ic.ListInstanceProfilesForRole(ctx, &iam.ListInstanceProfilesForRoleInput{RoleName: aws.String(r.Name)})
 	if err != nil {
-		s.inUse = "its instance profiles could not be read: " + err.Error()
-		return footprint.Resource{Tags: tags}, s, nil
+		return r, seen{}, fmt.Errorf("its instance profiles could not be read: %w", err)
 	}
 	for _, p := range profs.InstanceProfiles {
 		if n := aws.ToString(p.InstanceProfileName); u.Profiles[n] {
@@ -814,7 +873,9 @@ func (d *deleter) describeRole(ctx context.Context, r footprint.Resource) (footp
 		}
 	}
 	if instancerole.IsCandidate(r.Name) {
-		s.inUse, s.profileExists = d.perTaskInUse(ctx, r.Name, u.Profiles)
+		if s.inUse, s.profileExists, err = d.perTaskInUse(ctx, r.Name, u.Profiles); err != nil {
+			return r, seen{}, err
+		}
 	}
 	if s.inUse == "" {
 		if s.holds, err = d.holds(ctx, ic, r); err != nil {
@@ -1053,10 +1114,19 @@ func (d *deleter) describeQueue(ctx context.Context, r footprint.Resource) (foot
 		f.Created = time.Unix(int64(v), 0)
 	}
 	u, err := d.liveWorkers(ctx)
-	if err != nil {
-		s.inUse = "the instances that may work it could not all be read: " + err.Error()
-		return footprint.Resource{Tags: tags}, s, nil
+	var unread poolqueue.UnreadableRegions
+	switch {
+	case errors.As(err, &unread) && unread[r.Region] != nil:
+		return r, seen{}, workersUnread(poolqueue.UnreadableRegions{r.Region: unread[r.Region]}, "work this queue")
+	case err != nil && !errors.As(err, &unread):
+		return r, seen{}, workersUnread(err, "work this queue")
+	case !u.Regions[r.Region]:
+		// Neither read nor unreadable: the read never covered the region.
+		return r, seen{}, &readError{msg: r.Region + " was not read; a worker there may work this queue", err: errRegionNotRead}
 	}
+	// A pool's workers run in its queue's region (spawn pool), and that
+	// region was read: the queue is decided from it, whatever other
+	// regions could not be read.
 	if id, ok := poolqueue.RunID(r.Name); ok {
 		f.InUse = u.Holds(id)
 	}

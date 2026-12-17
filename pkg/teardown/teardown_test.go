@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -85,8 +86,12 @@ type account struct {
 	// proxyErr fails the egress proxy inventory (deploy.Inventory), and
 	// listErr the read of a role's attached policies.
 	proxyErr, listErr error
-	// workers are what poolqueue.WorkersInUse finds.
-	workers poolqueue.InUse
+	// workers are what poolqueue.WorkersInUseByRegion finds, and
+	// workersErr its error.
+	workers    poolqueue.InUse
+	workersErr error
+	// profileCreated is every profile's creation time; zero: long ago.
+	profileCreated time.Time
 	// slept are the deleter's waits.
 	slept []time.Duration
 }
@@ -95,7 +100,7 @@ func newAccount() *account {
 	return &account{gone: map[string]bool{}, tags: map[string]map[string]string{}, eniOn: map[string]bool{},
 		extraSG: map[string]string{"sg-idle": "spawn-mpi-x"}, instances: map[string]string{}, proxies: map[string]bool{},
 		attached: map[string]map[string]bool{}, lagging: map[string][]int{},
-		workers: poolqueue.InUse{Profiles: map[string]bool{}, RunIDs: map[string]bool{}}}
+		workers: poolqueue.InUse{Profiles: map[string]bool{}, RunIDs: map[string]bool{}, Regions: map[string]bool{"us-east-1": true}}}
 }
 
 // attach attaches policy to role.
@@ -162,8 +167,16 @@ func (a *account) answer(service, op string, in any) (any, error) {
 		if a.gone["profile/"+n] {
 			return nil, noSuch
 		}
+		created := long
+		if !a.profileCreated.IsZero() {
+			created = a.profileCreated
+		}
+		var roles []iamtypes.Role
+		if !a.gone["role/"+n] {
+			roles = []iamtypes.Role{{RoleName: aws.String(n)}}
+		}
 		return &iam.GetInstanceProfileOutput{InstanceProfile: &iamtypes.InstanceProfile{InstanceProfileName: aws.String(n),
-			CreateDate: aws.Time(long), Tags: iamT(a.liveTags(n)), Roles: []iamtypes.Role{{RoleName: aws.String(n)}}}}, nil
+			CreateDate: aws.Time(created), Tags: iamT(a.liveTags(n)), Roles: roles}}, nil
 	case "IAM.ListInstanceProfilesForRole":
 		n := aws.ToString(in.(*iam.ListInstanceProfilesForRoleInput).RoleName)
 		if a.gone["profile/"+n] {
@@ -310,7 +323,7 @@ func newDeleter(t *testing.T, a *account) footprint.ByType {
 	t.Helper()
 	return New(sdkanswer.Config("us-east-1", a.answer), Options{
 		Account: acct, Now: func() time.Time { return now }, RoleReferences: collected(t),
-		Workers: func(context.Context) (poolqueue.InUse, error) { return a.workers, nil },
+		Workers: func(context.Context) (poolqueue.InUse, error) { return a.workers, a.workersErr },
 		sleep: func(_ context.Context, d time.Duration) error {
 			a.mu.Lock()
 			defer a.mu.Unlock()
@@ -542,6 +555,129 @@ func TestPerTaskRoleNeedsTheScheduleReferences(t *testing.T) {
 	}
 	if len(a.deletes()) != 0 {
 		t.Errorf("delete calls: %v", a.deletes())
+	}
+}
+
+// Without the schedule references a per-task role or profile is kept as in
+// use, not failed (spawn#1735's one exception): the command that could not
+// collect them has said so, and the rest of the teardown still decides.
+func TestUncollectedScheduleReferencesKeepPerTaskRolesInUse(t *testing.T) {
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			a := newAccount()
+			d := New(sdkanswer.Config("us-east-1", a.answer), Options{Account: acct, Now: func() time.Time { return now },
+				Workers: func(context.Context) (poolqueue.InUse, error) {
+					return poolqueue.InUse{Profiles: map[string]bool{}}, nil
+				}})
+			plan, err := footprint.NewPlan(fs.Tool, fs.Patterns, iamPlan()[:3])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var l *lifecycle.Lease
+			if mode == footprint.ModeReap {
+				l = testLease(t)
+			}
+			res, _ := footprint.Execute(ctx, plan, mode, d, l)
+			Settle(res)
+			o := outcomes(res)
+			wantOutcome(t, "the profile", o[profileARN], footprint.OutcomeRefused, instancerole.ErrReferencesNotCollected.Error())
+			if o[profileARN].Err != nil {
+				t.Errorf("the profile's error: %v, want none (a refusal)", o[profileARN].Err)
+			}
+			noDeletes(t, a)
+		})
+	}
+}
+
+// A per-task profile whose same-name role is gone (a teardown deleted the
+// role and not the profile) is not a failed read, and is not deleted either,
+// however old: it is refused, as released spawn kept it. Profile names are
+// deterministic, and a launch with the same policies reuses the empty profile
+// (#1318), so its age does not show that no launch is about to use it
+// (spawn#1738 review, round 2).
+func TestAProfileWhoseRoleIsGoneIsKeptNotFailed(t *testing.T) {
+	prof := planned(profileARN, fs.TypeInstanceProfile, fs.RegionGlobal, "spawn-instance-abc", spawnTags(), fs.Facts{})
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			a := newAccount() // the profile is 30 days old
+			a.gone["role/spawn-instance-abc"] = true
+			o := settled(t, a, mode, []footprint.Resource{prof})
+			wantOutcome(t, "the orphaned profile", o[profileARN], footprint.OutcomeRefused, "in use at the re-check: "+OrphanProfileKept)
+			if o[profileARN].Err != nil {
+				t.Errorf("the orphaned profile's error: %v, want none (a refusal, exit 0)", o[profileARN].Err)
+			}
+			noDeletes(t, a)
+		})
+	}
+}
+
+// With one region unreadable, a pool queue in another region is decided from
+// what was read, and one in that region fails; a role, which a worker in
+// any region may use, fails naming the region (spawn#1738 review, 2).
+func TestOneUnreadableRegionFailsOnlyWhatItCouldHold(t *testing.T) {
+	const (
+		qEast = "arn:aws:sqs:us-east-1:" + acct + ":spawn-pool-run1"
+		qAp   = "arn:aws:sqs:ap-east-1:" + acct + ":spawn-pool-run2"
+	)
+	denied := sdkanswer.Err("UnauthorizedOperation")
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			a := newAccount()
+			a.workersErr = poolqueue.UnreadableRegions{"ap-east-1": denied}
+			a.tags["spawn-pool-run1"] = spawnTags(poolqueue.RunIDTagKey, "run1")
+			a.tags["spawn-pool-run2"] = spawnTags(poolqueue.RunIDTagKey, "run2")
+			rs := []footprint.Resource{
+				planned(qEast, fs.TypeQueue, "us-east-1", "spawn-pool-run1", spawnTags(poolqueue.RunIDTagKey, "run1"), fs.Facts{}),
+				planned(qAp, fs.TypeQueue, "ap-east-1", "spawn-pool-run2", spawnTags(poolqueue.RunIDTagKey, "run2"), fs.Facts{}),
+				planned(roleARN, fs.TypeRole, fs.RegionGlobal, "spawn-instance-abc", spawnTags(), fs.Facts{}),
+			}
+			o := settled(t, a, mode, rs)
+			want := footprint.OutcomeWouldDelete
+			if mode == footprint.ModeReap {
+				want = footprint.OutcomeDeleted
+			}
+			wantOutcome(t, "the queue in a readable region", o[qEast], want, "")
+			if mode == footprint.ModeReap && !slices.Contains(a.deletes(), "SQS.DeleteQueue") {
+				t.Errorf("the queue in a readable region was not deleted: %v", a.deletes())
+			}
+			for arn, why := range map[string]string{
+				qAp:     "ap-east-1 could not be read (UnauthorizedOperation); a worker there may work this queue",
+				roleARN: "ap-east-1 could not be read (UnauthorizedOperation); a worker there may use this role",
+			} {
+				act := o[arn]
+				if act.Outcome != footprint.OutcomeFailed || act.Err == nil || !strings.Contains(act.Err.Error(), why) ||
+					!errors.Is(act.Err, denied) || errors.Is(act.Err, ErrInUse) {
+					t.Errorf("%s: %s (%s, %v), want failed naming %q", arn, act.Outcome, act.Reason, act.Err, why)
+				}
+			}
+			for _, d := range a.deletes() {
+				if !strings.HasPrefix(d, "SQS.DeleteQueue") {
+					t.Errorf("deleted after a failed read: %s", d)
+				}
+			}
+		})
+	}
+}
+
+// A pool queue in a region the workers read never covered (one it skipped,
+// or a Workers that does not cover it) fails, naming the region, and is not
+// deleted: no error says the region was unreadable, but nothing was read
+// there either (spawn#1738 review, round 2).
+func TestAQueueInARegionNotReadFails(t *testing.T) {
+	const qWest = "arn:aws:sqs:us-west-1:" + acct + ":spawn-pool-run3"
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			a := newAccount() // the workers read covers us-east-1 only
+			a.tags["spawn-pool-run3"] = spawnTags(poolqueue.RunIDTagKey, "run3")
+			q := planned(qWest, fs.TypeQueue, "us-west-1", "spawn-pool-run3", spawnTags(poolqueue.RunIDTagKey, "run3"), fs.Facts{})
+			o := settled(t, a, mode, []footprint.Resource{q})
+			act := o[qWest]
+			if act.Outcome != footprint.OutcomeFailed || act.Err == nil || errors.Is(act.Err, ErrInUse) ||
+				!strings.Contains(act.Err.Error(), "us-west-1 was not read; a worker there may work this queue") {
+				t.Errorf("the queue: %s (%s, %v), want failed naming us-west-1 as not read", act.Outcome, act.Reason, act.Err)
+			}
+			noDeletes(t, a)
+		})
 	}
 }
 

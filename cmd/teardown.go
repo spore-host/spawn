@@ -52,7 +52,9 @@ name or the old spawn:managed tag matched (ownership legacy-name), and anything
 another tool owns (calque, lagotto), is never deleted. Anything in use (a live
 instance, an instance profile on one, a security group on a network interface,
 a pool with workers, a policy attached to anything teardown does not remove
-first) is kept, and so is everything it depends on. Dependents go first: an
+first) is kept, and so is everything it depends on. So is a resource whose
+re-check cannot read what may be using it, but its row reads failed and
+teardown exits non-zero. Dependents go first: an
 instance before its security group and profile, a profile before its role, a
 role before its policies.
 
