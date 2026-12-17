@@ -18,6 +18,8 @@ import (
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/fsx"
 	fsxtypes "github.com/aws/aws-sdk-go-v2/service/fsx/types"
+	"github.com/aws/aws-sdk-go-v2/service/iam"
+	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/spore-host/calque/pkg/calquefootprint"
 	"github.com/spore-host/libs/footprint"
@@ -25,6 +27,7 @@ import (
 	"github.com/spore-host/libs/lifecycle/lifecycletest"
 	libtags "github.com/spore-host/libs/tags"
 
+	"github.com/spore-host/spawn/internal/sdkanswer"
 	spawnaws "github.com/spore-host/spawn/pkg/aws"
 	"github.com/spore-host/spawn/pkg/egressproxy/deploy"
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
@@ -32,6 +35,7 @@ import (
 	"github.com/spore-host/spawn/pkg/leasejudge"
 	"github.com/spore-host/spawn/pkg/lifecyclemark"
 	"github.com/spore-host/spawn/pkg/pipeline"
+	"github.com/spore-host/spawn/pkg/poolqueue"
 	spawnsweep "github.com/spore-host/spawn/pkg/sweep"
 	"github.com/spore-host/spawn/pkg/teardown"
 )
@@ -693,5 +697,54 @@ func TestAccountIdleLogsWhatTheReCheckFindsInUseAsRefused(t *testing.T) {
 	}
 	if len(w.deleter.deleted) != 0 {
 		t.Errorf("report mode deleted %v", w.deleter.deleted)
+	}
+}
+
+// spawn#1735: a re-check that cannot read what may be using a resource logs
+// the row failed, with the read's error, through spawn's own report-only
+// deleter: a region the reaper is denied stands out in the report, not as
+// "in use". Here the security group's network interfaces and the instances
+// that may use the role are unreadable.
+func TestAccountIdleLogsAReCheckThatCannotReadAsFailed(t *testing.T) {
+	w := newIdleWorld(t)
+	sg := "arn:aws:ec2:us-east-1:" + idleAcct + ":security-group/sg-0123456789abcdef0"
+	role := "arn:aws:iam::" + idleAcct + ":role/spawn-instance-abc"
+	denied := sdkanswer.Err("UnauthorizedOperation")
+	answer := func(service, op string, _ any) (any, error) {
+		switch service + "." + op {
+		case "EC2.DescribeSecurityGroups":
+			return &ec2.DescribeSecurityGroupsOutput{SecurityGroups: []ec2types.SecurityGroup{{GroupId: aws.String("sg-0123456789abcdef0"),
+				GroupName: aws.String("spawn-mpi-x"), VpcId: aws.String("vpc-1")}}}, nil
+		case "EC2.DescribeNetworkInterfaces":
+			return nil, denied
+		case "IAM.GetRole":
+			return &iam.GetRoleOutput{Role: &iamtypes.Role{RoleName: aws.String("spawn-instance-abc")}}, nil
+		}
+		return nil, nil
+	}
+	deleter := teardown.NewReportOnly(sdkanswer.Config("us-east-1", answer), teardown.Options{Account: idleAcct, Now: w.clock.Now,
+		Workers: func(context.Context) (poolqueue.InUse, error) { return poolqueue.InUse{}, denied }})
+	w.acct.footprintFor = func(context.Context, []string, instancerole.References, time.Time) idleFootprint {
+		return idleFootprint{report: w.report, gaps: w.gaps, deleter: deleter}
+	}
+	w.markActive("us-east-1", lifecycle.ScopeGlobal)
+	w.run()
+	w.clock.add(leasejudge.MarkBound + 25*time.Hour)
+	if sum := w.run(); sum.AccountIdleReported != 2 || sum.AccountIdleWouldDelete != 0 {
+		t.Fatalf("%+v: want both scopes reported, and nothing would-delete", sum)
+	}
+	logs := w.logs.String()
+	for _, want := range []string{
+		`outcome=failed type=AWS::EC2::SecurityGroup name=spawn-mpi-x arn=` + sg + ` reason="footprint: describe ` + sg +
+			`: its network interfaces could not be read: operation error EC2: DescribeNetworkInterfaces, api error UnauthorizedOperation`,
+		`outcome=failed type=AWS::IAM::Role name=spawn-instance-abc arn=` + role + ` reason="footprint: describe ` + role +
+			`: the instances that may use it could not all be read: api error UnauthorizedOperation`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("logs lack %q:\n%s", want, logs)
+		}
+	}
+	if strings.Contains(logs, "outcome=refused") {
+		t.Errorf("a failed read is logged refused:\n%s", logs)
 	}
 }

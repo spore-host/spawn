@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/spore-host/libs/footprint"
 	"github.com/spore-host/libs/lifecycle"
 	libtags "github.com/spore-host/libs/tags"
@@ -205,23 +207,45 @@ func TestTeardownRefusesAnIncompletePlan(t *testing.T) {
 // security group, an instance profile, its role and the role's policy, and
 // records every call. eni puts the group on a network interface; attached
 // is the policy's attachment count; group names the group (default
-// spawn-mpi-x); proxyErr fails the egress proxy inventory.
+// spawn-mpi-x); proxyErr fails the egress proxy inventory; fail fails the
+// calls it names ("EC2.DescribeNetworkInterfaces"), and workersErr the read
+// of the instances that may use a profile, role or queue. It also answers
+// for a placement group, an Elastic IP and a pool queue.
 type tdAccount struct {
-	mu       sync.Mutex
-	calls    []string
-	eni      bool
-	attached int32
-	group    string
-	proxyErr error
+	mu         sync.Mutex
+	calls      []string
+	eni        bool
+	attached   int32
+	group      string
+	proxyErr   error
+	fail       map[string]error
+	workersErr error
 }
 
 func (a *tdAccount) answer(service, op string, in any) (any, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.calls = append(a.calls, service+"."+op)
+	if err := a.fail[service+"."+op]; err != nil {
+		return nil, err
+	}
 	tags := []iamtypes.Tag{{Key: sdkaws.String(libtags.ManagedBy), Value: sdkaws.String("spawn")}}
+	ec2Tags := func(kv ...string) []ec2types.Tag {
+		out := []ec2types.Tag{{Key: sdkaws.String(libtags.ManagedBy), Value: sdkaws.String("spawn")}, {Key: sdkaws.String("spawn:managed"), Value: sdkaws.String("true")}}
+		for i := 0; i+1 < len(kv); i += 2 {
+			out = append(out, ec2types.Tag{Key: sdkaws.String(kv[i]), Value: sdkaws.String(kv[i+1])})
+		}
+		return out
+	}
 	old := sdkaws.Time(time.Now().Add(-30 * 24 * time.Hour))
 	switch service + "." + op {
+	case "EC2.DescribePlacementGroups":
+		return &ec2.DescribePlacementGroupsOutput{PlacementGroups: []ec2types.PlacementGroup{{GroupName: sdkaws.String("spawn-pg-x"), Tags: ec2Tags()}}}, nil
+	case "EC2.DescribeAddresses":
+		return &ec2.DescribeAddressesOutput{Addresses: []ec2types.Address{{AllocationId: sdkaws.String("eipalloc-0123456789abcdef0"),
+			PublicIp: sdkaws.String("192.0.2.1"), Tags: ec2Tags(aws.ElasticIPInstanceTagKey, "i-0123456789abcdef0")}}}, nil
+	case "SQS.GetQueueUrl":
+		return &sqs.GetQueueUrlOutput{QueueUrl: sdkaws.String("https://sqs.us-east-1.amazonaws.com/" + tdAcct + "/spawn-pool-run1")}, nil
 	case "EC2.DescribeInstances":
 		for _, f := range in.(*ec2.DescribeInstancesInput).Filters {
 			if sdkaws.ToString(f.Name) == "tag:"+deploy.ProxyTag && a.proxyErr != nil {
@@ -282,7 +306,7 @@ func tdDeleter(t *testing.T, a *tdAccount, liveProfiles ...string) footprint.Del
 		u.Profiles[p] = true
 	}
 	return teardown.New(sdkanswer.Config("us-east-1", a.answer), teardown.Options{Account: tdAcct, RoleReferences: refs,
-		Workers: func(context.Context) (poolqueue.InUse, error) { return u, nil }})
+		Workers: func(context.Context) (poolqueue.InUse, error) { return u, a.workersErr }})
 }
 
 // planFile is rs, finished by the footprint's rules from facts, written as
@@ -409,6 +433,87 @@ func TestTeardownFailsWhenTheEgressProxyCannotBeRead(t *testing.T) {
 				t.Errorf("changed the account: %v", m)
 			}
 		})
+	}
+}
+
+// A re-check that cannot read what may be using a resource keeps it, in
+// either mode, and the teardown fails: the row is failed with the read's
+// error, not refused as in use, and the exit is non-zero (spawn#1735). Before,
+// a denied region or a throttled read kept everything and exited 0. One case
+// per read: network interfaces, instances, the workers, instance profiles.
+func TestTeardownFailsWhenARecheckCannotRead(t *testing.T) {
+	denied := errors.New("UnauthorizedOperation: denied by a service control policy (fake)")
+	const (
+		pg    = "arn:aws:ec2:us-east-1:" + tdAcct + ":placement-group/spawn-pg-x"
+		eip   = "arn:aws:ec2:us-east-1:" + tdAcct + ":elastic-ip/eipalloc-0123456789abcdef0"
+		queue = "arn:aws:sqs:us-east-1:" + tdAcct + ":spawn-pool-run1"
+	)
+	tags := func() map[string]string {
+		return map[string]string{libtags.ManagedBy: "spawn", "spawn:managed": "true"}
+	}
+	byARN := map[string]footprint.Resource{}
+	for _, r := range tdResources() {
+		byARN[r.ARN] = r
+	}
+	profile := byARN[tdProfile]
+	profile.DependsOn = nil // its own row, not ahead of the role's
+	for _, c := range []struct {
+		read string
+		fail map[string]error
+		// workers fails the read of the instances that may use a resource.
+		workers bool
+		rs      []footprint.Resource
+		// failed are the rows whose re-check fails; every other is skipped
+		// behind one.
+		failed []string
+	}{
+		{"network interfaces", map[string]error{"EC2.DescribeNetworkInterfaces": denied}, false,
+			[]footprint.Resource{byARN[tdSG]}, []string{tdSG}},
+		{"instances", map[string]error{"EC2.DescribeInstances": denied}, false,
+			[]footprint.Resource{
+				{ARN: pg, Type: fs.TypePlacementGroup, Region: "us-east-1", Name: "spawn-pg-x", Tags: tags()},
+				{ARN: eip, Type: fs.TypeEIP, Region: "us-east-1", Name: "eipalloc-0123456789abcdef0",
+					Tags: map[string]string{libtags.ManagedBy: "spawn", "spawn:managed": "true", aws.ElasticIPInstanceTagKey: "i-0123456789abcdef0"}},
+			}, []string{pg, eip}},
+		{"workers", nil, true,
+			[]footprint.Resource{profile, byARN[tdRole], byARN[tdPolicy],
+				{ARN: queue, Type: fs.TypeQueue, Region: "us-east-1", Name: "spawn-pool-run1", Tags: tags()}},
+			[]string{tdProfile, tdRole, queue}},
+		{"instance profiles", map[string]error{"IAM.ListInstanceProfilesForRole": denied}, false,
+			[]footprint.Resource{profile, byARN[tdRole], byARN[tdPolicy]}, []string{tdProfile, tdRole}},
+	} {
+		for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+			t.Run(c.read+"/"+string(mode), func(t *testing.T) {
+				a := &tdAccount{fail: c.fail}
+				if c.workers {
+					a.workersErr = denied
+				}
+				plan := planFile(t, append([]footprint.Resource(nil), c.rs...), nil)
+				res, err := executeTeardown(context.Background(), plan, tdAcct, mode, tdDeleter(t, a), localLease)
+				if res == nil {
+					t.Fatalf("execute: %v", err)
+				}
+				for _, act := range res.Actions {
+					switch {
+					case slices.Contains(c.failed, act.ARN):
+						if act.Outcome != footprint.OutcomeFailed || !errors.Is(act.Err, denied) || errors.Is(act.Err, teardown.ErrInUse) {
+							t.Errorf("%s: %s (%s, %v), want failed with the read's error", act.Name, act.Outcome, act.Reason, act.Err)
+						}
+					case act.Outcome != footprint.OutcomeSkipped:
+						t.Errorf("%s: %s (%s), want skipped behind a failed re-check", act.Name, act.Outcome, act.Reason)
+					}
+				}
+				if got := len(res.Actions); got != len(c.rs) {
+					t.Errorf("%d rows, want %d", got, len(c.rs))
+				}
+				if err := teardownExitError(res, err); !errors.Is(err, denied) {
+					t.Errorf("the exit error: %v, want the read's (a non-zero exit)", err)
+				}
+				if m := a.mutations(); len(m) != 0 {
+					t.Errorf("changed the account: %v", m)
+				}
+			})
+		}
 	}
 }
 

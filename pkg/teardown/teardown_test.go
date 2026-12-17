@@ -545,6 +545,37 @@ func TestPerTaskRoleNeedsTheScheduleReferences(t *testing.T) {
 	}
 }
 
+// Without the schedule references a per-task role or profile is kept as in
+// use, not failed (spawn#1735's one exception): the command that could not
+// collect them has said so, and the rest of the teardown still decides.
+func TestUncollectedScheduleReferencesKeepPerTaskRolesInUse(t *testing.T) {
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			a := newAccount()
+			d := New(sdkanswer.Config("us-east-1", a.answer), Options{Account: acct, Now: func() time.Time { return now },
+				Workers: func(context.Context) (poolqueue.InUse, error) {
+					return poolqueue.InUse{Profiles: map[string]bool{}}, nil
+				}})
+			plan, err := footprint.NewPlan(fs.Tool, fs.Patterns, iamPlan()[:3])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var l *lifecycle.Lease
+			if mode == footprint.ModeReap {
+				l = testLease(t)
+			}
+			res, _ := footprint.Execute(ctx, plan, mode, d, l)
+			Settle(res)
+			o := outcomes(res)
+			wantOutcome(t, "the profile", o[profileARN], footprint.OutcomeRefused, instancerole.ErrReferencesNotCollected.Error())
+			if o[profileARN].Err != nil {
+				t.Errorf("the profile's error: %v, want none (a refusal)", o[profileARN].Err)
+			}
+			noDeletes(t, a)
+		})
+	}
+}
+
 // Every type spawn's patterns register has a deleter, and every deleter a
 // pattern: a type with a pattern and no deleter would plan deletions that
 // can only fail, and a deleter with no pattern is dead code.

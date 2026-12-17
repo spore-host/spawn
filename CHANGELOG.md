@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`spawn teardown` now fails when a re-check cannot read what may be using
+  a resource** (#1735). Before deleting anything, teardown re-reads what
+  could still be using each resource: a security group's network
+  interfaces, a placement group's instances, the instance an Elastic IP was
+  allocated for, the instances that may use an instance profile, role or
+  pool queue, and a role's instance profiles. When one of those reads
+  failed, teardown kept the resource, labelled it `refused` as if it were
+  in use, and exited 0. A region an SCP denies, a missing permission or
+  sustained throttling could keep everything in a region while the run
+  reported success. Now teardown still keeps the resource and everything it
+  depends on, but its row reads `failed`, with the read's error, and
+  **`spawn teardown` exits non-zero** where it used to exit 0. Only a
+  resource the account shows in use is `refused`. The exit code changes so
+  that a run that could not check is not taken for a clean one. A per-task
+  role or profile is still `refused`, with exit 0, when the schedules that
+  may name it could not be read, as teardown already warns.
+
+  The TTL reaper's account-idle report logs these rows `outcome=failed`
+  with the error, where it logged `refused`, so a denied region stands out
+  from one in use. To deploy, update the reaper's Lambda code: the operated
+  reaper's SAM stack, and `spawn reaper deploy` for a self-hosted one.
+  There are no IAM changes.
+
 ## [0.175.0] - 2026-12-17
 
 ### Changed
