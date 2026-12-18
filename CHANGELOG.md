@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **The test-only `github.com/go-chi/chi/v5` requirement is raised from v5.3.2
+  to v5.5.0** (#1715), for GO-2026-6823 and GO-2026-6824. chi reaches spawn
+  only through the Substrate emulator in `pkg/testutil`, and no spawn binary
+  links it, so govulncheck listed both as imported, not called. It now lists
+  neither.
+
 ## [0.177.0] - 2026-12-17
 
 ### Changed
