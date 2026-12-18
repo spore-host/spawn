@@ -28,26 +28,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     after <time>`.
   - A profile with no `spawn:last-launch` tag, which an older spawn last
     launched with, is still `refused`, with exit 0, and not deleted: nothing
-    shows that a launch is not reusing it. A launch that reuses it tags it.
-    A tag that is not a time is refused the same way.
+    shows that a launch is not reusing it. Its reason no longer reads as in
+    use: `at the re-check: its role is gone, and it has no spawn:last-launch
+    stamp (spawn writes one at every launch since spawn#1739), so nothing
+    shows that no launch is reusing it; left until a launch stamps it`. A
+    launch that reuses it stamps it. A tag that is not a time is refused the
+    same way.
   - Right before the delete, teardown reads the instances that may hold the
     profile again, then the role and the profile, and refuses the delete if
     the role exists again or the profile holds a role. The delete never
     takes a role out of the profile, so IAM itself refuses it if a launch
     puts the role back after that read (`at the delete: in use: IAM reports
-    a role in it: a launch with the same policies is reusing it`).
+    a role in it: a launch with the same policies is reusing it`). One race
+    is left: a launch that writes its role and stamp after that read fails
+    when it puts the role back, and launches nothing.
   - `spawn footprint` says what the rule makes of such a profile's tags in
     its row's reason; teardown's re-check still decides.
-  - The tag is written in `CreateInstanceProfile` itself for a new profile,
-    and with `iam:TagInstanceProfile` for one a launch reuses. That second
-    write is best effort: when it fails, the launch goes on with a warning,
-    and teardown judges the profile by its previous `spawn:last-launch`.
-    Every launch command already needs `iam:TagInstanceProfile` to tag the
-    profiles it creates, so there are no IAM changes.
 
-  The TTL reaper's account-idle report now logs such a profile past the grace
-  as `would-delete`. To deploy, update the reaper's Lambda code: the operated
-  reaper's SAM stack, and `spawn reaper deploy` for a self-hosted one.
+- **A per-task role and profile that a launch is reusing are no longer
+  deleted before its instance appears** (#1739). The per-task rule judged a
+  role and its profile by their ages and the role's last use, which a launch
+  that reuses an old, idle pair changes neither of, and its instance is not
+  up until RunInstances. In that window `spawn teardown`, the TTL reaper's
+  instance-role sweep and `spawn cleanup --instance-roles` could delete the
+  pair from under it. Now, while the profile's `spawn:last-launch` is within
+  the 24 hours, the pair is kept: in `spawn teardown` the profile is
+  `refused`, left for now and not as in use (`at the re-check: a launch used
+  the instance profile within the 24h grace (spawn:last-launch=<time>); left
+  until <time>`), and its role is skipped. A pair with no `spawn:last-launch`
+  is decided as before, and one whose tag is not a time is kept.
+
+- **How launches write `spawn:last-launch`** (#1739). The tag is written in
+  `CreateInstanceProfile` itself for a new per-task profile, and with
+  `iam:TagInstanceProfile` for one a launch reuses. A profile you name with
+  `--iam-role` is not tagged, since teardown never deletes one. The second
+  write is best effort: when it fails, or IAM refuses it because the profile
+  has its 50 tags, the launch goes on with a warning, and teardown judges
+  the profile by its previous `spawn:last-launch`, if it has one. Every
+  launch command already needs `iam:TagInstanceProfile` to tag the profiles
+  it creates, so there are no IAM changes.
+
+  The TTL reaper's account-idle report now logs an orphaned profile past the
+  grace as `would-delete`, and its instance-role sweep keeps a pair a launch
+  stamped within the grace. To deploy, update the reaper's Lambda code: the
+  operated reaper's SAM stack, and `spawn reaper deploy` for a self-hosted
+  one.
 
 ### Security
 
@@ -56,7 +81,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only through the Substrate emulator in `pkg/testutil`, and no spawn binary
   links it, so govulncheck listed both as imported, not called. It now lists
   neither.
-
 
 ## [0.177.0] - 2026-12-17
 

@@ -132,6 +132,15 @@ const (
 	// service (spore-host/spore-host#750), which cleanup never deletes,
 	// whatever its name.
 	KeepService = "tagged spore-host:role=service"
+	// KeepProfileLaunchedPrefix opens the reason a role whose profile a
+	// launch stamped (LastLaunchTagKey) within Grace is kept, for now
+	// (Decision.Wait): "a launch used the instance profile within the 24h
+	// grace (spawn:last-launch=...); left until ...".
+	KeepProfileLaunchedPrefix = "a launch used the instance profile within the 24h grace ("
+	// KeepProfileStampUnreadable: the profile's LastLaunchTagKey is not a
+	// time (Decision.Unproven).
+	KeepProfileStampUnreadable = "the instance profile's " + LastLaunchTagKey +
+		" stamp is not a time, so nothing shows that no launch is reusing it; left until a launch stamps it"
 )
 
 // PoolWorkerRoleName is the role (and instance profile, same name) for one
@@ -213,6 +222,9 @@ type Facts struct {
 	// recreates the profile and re-adds the role before RunInstances, while
 	// the role is still old and long unused, and no instance is visible yet.
 	// The profile's own age is what shows that launch is in progress (#1318).
+	// A launch that finds both reuses them and changes neither's age: its
+	// stamp in ProfileTags (LastLaunchTagKey) is what shows that one
+	// (spawn#1739).
 	ProfileCreated time.Time
 	// OtherProfiles are instance profiles, other than the same-name one, that
 	// contain this role. spawn never creates such a pairing.
@@ -238,37 +250,68 @@ func Decide(f Facts, now time.Time) (bool, string) {
 // LegacyPoolWorkerPrefix name is considered at all; every other condition is
 // the same for every role.
 func DecideWith(f Facts, now time.Time, opts Options) (bool, string) {
+	v := decide(f, now, opts)
+	return v.Delete, v.Reason
+}
+
+// verdict is decide's answer: Decision's Delete, Reason, Wait and Unproven.
+type verdict struct {
+	Delete, Wait, Unproven bool
+	Reason                 string
+}
+
+// decide is DecideWith, saying also whether a keep is for now (Wait) or
+// unproven (Unproven) rather than for something using the role.
+func decide(f Facts, now time.Time, opts Options) verdict {
 	legacy := opts.LegacyPoolWorkers && IsLegacyPoolWorker(f.Name)
 	pool := legacy || strings.HasPrefix(f.Name, PoolWorkerPrefix)
+	keep := func(why string) verdict { return verdict{Reason: why} }
 	switch {
 	case f.Name == SharedRoleName || f.Name == SharedProfileName:
-		return false, KeepShared
+		return keep(KeepShared)
 	case servicetags.IsService(f.RoleTags) || servicetags.IsService(f.ProfileTags):
-		return false, KeepService
+		return keep(KeepService)
 	case !legacy && !IsCandidate(f.Name):
-		return false, KeepNotPerTask
+		return keep(KeepNotPerTask)
 	case pool && !poolRoleMatches(f.Name, f.RoleTags):
-		return false, KeepPoolUnmatched
+		return keep(KeepPoolUnmatched)
 	case f.RoleTags[ManagedTagKey] != ManagedTagValue:
-		return false, KeepUntagged
+		return keep(KeepUntagged)
 	case f.ProfileExists && f.ProfileTags[ManagedTagKey] != ManagedTagValue:
-		return false, KeepProfileUntagged
+		return keep(KeepProfileUntagged)
 	case f.ProfileExists && (f.ProfileCreated.IsZero() || now.Sub(f.ProfileCreated) < Grace):
-		return false, KeepProfileYoung
+		return keep(KeepProfileYoung)
 	case len(f.OtherProfiles) > 0:
-		return false, KeepOtherProfiles
+		return keep(KeepOtherProfiles)
 	case f.InUse:
-		return false, KeepInUse
+		return keep(KeepInUse)
 	case len(f.ReferencedBy) > 0:
-		return false, KeepReferencedPrefix + strings.Join(f.ReferencedBy, ", ")
+		return keep(KeepReferencedPrefix + strings.Join(f.ReferencedBy, ", "))
 	case f.Created.IsZero():
-		return false, KeepNoCreateDate
+		return keep(KeepNoCreateDate)
 	case now.Sub(f.Created) < Grace:
-		return false, KeepYoung
+		return keep(KeepYoung)
 	case !f.LastUsed.IsZero() && now.Sub(f.LastUsed) < Grace:
-		return false, KeepRecentlyUsed
+		return keep(KeepRecentlyUsed)
 	}
-	return true, ""
+	// A role and profile old and idle by every measure above may still be
+	// what a launch is reusing right now: it changes neither's age, and its
+	// instance is not up yet. Its stamp on the profile shows it (spawn#1739).
+	// A profile with no stamp, which an older spawn last launched with, is
+	// decided as before the stamp existed.
+	if v, ok := f.ProfileTags[LastLaunchTagKey]; f.ProfileExists && ok {
+		last, err := time.Parse(time.RFC3339, v)
+		switch {
+		case err != nil:
+			return verdict{Unproven: true, Reason: KeepProfileStampUnreadable}
+		case now.Sub(last) < Grace:
+			// A stamp in the future (a launch's clock ahead of this one) is
+			// inside the grace too.
+			return verdict{Wait: true, Reason: fmt.Sprintf("%s%s=%s); left until %s",
+				KeepProfileLaunchedPrefix, LastLaunchTagKey, FormatLastLaunch(last), FormatLastLaunch(last.Add(Grace)))}
+		}
+	}
+	return verdict{Delete: true}
 }
 
 // EC2Describer is the one EC2 call ProfilesInUse makes.
@@ -412,6 +455,11 @@ type Decision struct {
 	Deleted bool
 	Reason  string
 	Err     error
+	// Wait: kept only because a launch stamped the profile within Grace
+	// (KeepProfileLaunchedPrefix); a later run may delete it. Unproven: kept
+	// because the profile's stamp is not a time (KeepProfileStampUnreadable).
+	// Nothing is seen using the role in either case.
+	Wait, Unproven bool
 }
 
 // Result is a sweep's outcome. Scanned counts the roles examined.
@@ -477,7 +525,8 @@ func SweepWith(ctx context.Context, api API, inUse map[string]bool, refs Referen
 			continue
 		}
 		d.Created, d.LastUsed = f.Created, f.LastUsed
-		d.Delete, d.Reason = DecideWith(f, now, opts)
+		v := decide(f, now, opts)
+		d.Delete, d.Reason, d.Wait, d.Unproven = v.Delete, v.Reason, v.Wait, v.Unproven
 		if d.Delete && reap {
 			if err := Delete(ctx, api, name, f.ProfileExists); err != nil {
 				d.Err = err
@@ -508,7 +557,8 @@ func Inspect(ctx context.Context, api API, name string, inUse map[string]bool, r
 		return d, false, err
 	}
 	d.Created, d.LastUsed = f.Created, f.LastUsed
-	d.Delete, d.Reason = DecideWith(f, now, opts)
+	v := decide(f, now, opts)
+	d.Delete, d.Reason, d.Wait, d.Unproven = v.Delete, v.Reason, v.Wait, v.Unproven
 	return d, f.ProfileExists, nil
 }
 

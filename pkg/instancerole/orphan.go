@@ -28,19 +28,23 @@ import (
 // Deleting one is safe against a launch reusing it because of three things
 // together:
 //
-//   - DeleteOrphanProfile never takes a role out of the profile, and IAM
-//     refuses to delete a profile that holds a role (DeleteConflict). A
-//     launch that has put its role back cannot lose the profile.
-//   - Right before the delete, InspectOrphanProfile reads the role (a
-//     reusing launch creates it first), then the profile (its stamp, and
-//     whether a role is back in it), the reverse of the order a launch
-//     writes them in. The caller reads the instances again before that.
+//   - DeleteOrphan never takes a role out of the profile, and IAM refuses
+//     to delete a profile that holds a role (DeleteConflict). A launch that
+//     has put its role back cannot lose the profile.
+//   - Right before the delete, InspectOrphan reads the role (a reusing
+//     launch creates it first), then the profile (its stamp, and whether a
+//     role is back in it), the reverse of the order a launch writes them
+//     in. The caller reads the instances again before that.
 //   - The grace: a profile a launch stamped within Grace is left.
 //
-// A launch that read the profile before the delete and adds its role after
-// fails at AddRoleToInstanceProfile (NoSuchEntity) and launches nothing.
-// The lifecycle lease fences even that for a spawn that marks the scope
-// first.
+// One race is left, and nothing fences it today. A launch that found the
+// profile before that last read, and writes its role and stamp after it,
+// fails at AddRoleToInstanceProfile (NoSuchEntity) once the delete has run.
+// It fails loudly and launches nothing; the next launch makes the profile
+// again. The lifecycle lease does not cover it: `spawn teardown --mode reap`
+// runs with an in-process stand-in for the shared-account lease, which
+// coordinates with no other process (spawn#1654), and the reaper's
+// account-idle sweep only reports.
 
 // LastLaunchTagKey is the tag pkg/aws.CreateOrGetInstanceProfile writes on
 // an instance profile each time a launch creates or reuses it: the launch's
@@ -57,11 +61,13 @@ const (
 	// KeepOrphanUnstamped: no LastLaunchTagKey. A spawn older than the tag
 	// made the profile or last launched with it, so nothing shows when a
 	// launch last reused it. It is kept, and reported, rather than judged by
-	// its CreateDate.
+	// its CreateDate (OrphanDecision.Unproven).
 	KeepOrphanUnstamped = "its role is gone, and it has no " + LastLaunchTagKey +
-		" tag (an older spawn last launched with it), so nothing shows that a launch with the same policies is not reusing it"
-	// KeepOrphanStampUnreadable: its LastLaunchTagKey is not a time.
-	KeepOrphanStampUnreadable = "its role is gone, and its " + LastLaunchTagKey + " tag is not a time"
+		" stamp (spawn writes one at every launch since spawn#1739), so nothing shows that no launch is reusing it; left until a launch stamps it"
+	// KeepOrphanStampUnreadable: its LastLaunchTagKey is not a time
+	// (OrphanDecision.Unproven).
+	KeepOrphanStampUnreadable = "its role is gone, and its " + LastLaunchTagKey +
+		" stamp is not a time, so nothing shows that no launch is reusing it; left until a launch stamps it"
 	// KeepOrphanHoldsRolePrefix opens the reason a profile holding a role is
 	// kept: a launch has put one back. "it holds role spawn-instance-abc".
 	KeepOrphanHoldsRolePrefix = "it holds role "
@@ -105,6 +111,11 @@ type OrphanDecision struct {
 	// teardown deletes it. Every other keep lasts until what it names
 	// changes.
 	Wait bool
+	// Unproven: kept because its LastLaunchTagKey, missing or not a time,
+	// cannot show that no launch is reusing it. Nothing is seen using it
+	// either, so it is kept as unproven, not as in use, until a launch
+	// stamps it.
+	Unproven bool
 }
 
 // DecideOrphan decides an instance profile whose same-name role is gone,
@@ -134,11 +145,11 @@ func DecideOrphan(f OrphanFacts, now time.Time) OrphanDecision {
 	}
 	v, ok := f.Tags[LastLaunchTagKey]
 	if !ok {
-		return keep(KeepOrphanUnstamped)
+		return OrphanDecision{Unproven: true, Reason: KeepOrphanUnstamped}
 	}
 	last, err := time.Parse(time.RFC3339, v)
 	if err != nil {
-		return keep(KeepOrphanStampUnreadable)
+		return OrphanDecision{Unproven: true, Reason: KeepOrphanStampUnreadable}
 	}
 	stamp := LastLaunchTagKey + "=" + FormatLastLaunch(last)
 	if now.Sub(last) < Grace {

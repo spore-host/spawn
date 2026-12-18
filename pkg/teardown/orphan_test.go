@@ -123,7 +123,11 @@ func TestAnOrphanedProfilePastTheGraceIsDeleted(t *testing.T) {
 	for _, mode := range modes {
 		t.Run(string(mode), func(t *testing.T) {
 			a := orphanAccount(stamped(pastGrace))
-			act, reads := orphanRun(t, a, mode, collected(t), nil)
+			// mark is where the account's calls stood at the delete's own
+			// read of the instances: what follows it is the delete's, not
+			// the re-check's, which reads the role and profile too.
+			mark := -1
+			act, reads := orphanRun(t, a, mode, collected(t), func() { mark = len(a.calls) })
 			if mode == footprint.ModeReport {
 				wantOutcome(t, "the orphan", act, footprint.OutcomeWouldDelete, "")
 				noDeletes(t, a)
@@ -139,9 +143,9 @@ func TestAnOrphanedProfilePastTheGraceIsDeleted(t *testing.T) {
 			a.mu.Lock()
 			calls := slices.Clone(a.calls)
 			a.mu.Unlock()
-			i := slices.Index(calls, "IAM.DeleteInstanceProfile")
-			if i < 2 || !slices.Equal(calls[i-2:i], []string{"IAM.GetRole", "IAM.GetInstanceProfile"}) {
-				t.Errorf("calls %v: want the role, then the profile, read right before the delete", calls)
+			if want := []string{"IAM.GetRole", "IAM.GetInstanceProfile", "IAM.DeleteInstanceProfile"}; mark < 0 || !slices.Equal(calls[mark:], want) {
+				t.Errorf("calls after the delete's read of the instances: %v (all: %v); want %v: the role, then the profile, read again right before the delete",
+					calls[max(mark, 0):], calls, want)
 			}
 		})
 	}
@@ -174,9 +178,11 @@ func TestAnOrphanedProfileInsideTheGraceIsLeftForNow(t *testing.T) {
 }
 
 // Each other rule keeps the orphan on its own, past the grace, in either
-// mode, as in use, with no error, and nothing deleted. The first is the
+// mode, refused with no error, and nothing deleted. The first is the
 // orphan an older spawn left, with no stamp: kept and reported, not judged
-// by its age, as released spawn kept every orphan (spawn#1738).
+// by its age, as released spawn kept every orphan (spawn#1738). It, and a
+// stamp that is not a time, are refused as unproven, not in use: nothing
+// is seen using them. The rest are refused in use.
 func TestAnOrphanedProfileIsKeptUnlessEveryRuleHolds(t *testing.T) {
 	old := instancerole.FormatLastLaunch(pastGrace)
 	for _, c := range []struct {
@@ -186,8 +192,8 @@ func TestAnOrphanedProfileIsKeptUnlessEveryRuleHolds(t *testing.T) {
 		refs  bool // a schedule names it
 		want  string
 	}{
-		{"no stamp: an older spawn's", spawnTags(), nil, false, "in use: " + instancerole.KeepOrphanUnstamped},
-		{"a stamp that is not a time", spawnTags(instancerole.LastLaunchTagKey, "yesterday"), nil, false, "in use: " + instancerole.KeepOrphanStampUnreadable},
+		{"no stamp: an older spawn's", spawnTags(), nil, false, instancerole.KeepOrphanUnstamped},
+		{"a stamp that is not a time", spawnTags(instancerole.LastLaunchTagKey, "yesterday"), nil, false, instancerole.KeepOrphanStampUnreadable},
 		{"not tagged spawn:managed=true", map[string]string{libtags.ManagedBy: "spawn", instancerole.LastLaunchTagKey: old}, nil, false,
 			"in use: " + instancerole.KeepProfileUntagged},
 		{"spore.host's own service", spawnTags(instancerole.LastLaunchTagKey, old, libtags.Role, libtags.RoleService), nil, false,

@@ -30,7 +30,10 @@ it and no schedule names it. Inside the 24 hours it is refused, left for now.
 One with no spawn:last-launch tag, which an older spawn left, is refused too:
 nothing shows that a launch is not reusing it. Right before the delete, its
 instances, its role and the profile are read again, and the delete never takes
-a role out of it, so IAM refuses it if a launch has put its role back.
+a role out of it, so IAM refuses it if a launch has put its role back. The
+same tag keeps a spawn-instance-* role and profile that both exist: while the
+profile's spawn:last-launch is within the 24 hours, both are left for now,
+however old they are.
 
 --mode report (the default) re-checks everything and deletes nothing: it says
 what reap would do. --mode reap deletes, and needs --yes.

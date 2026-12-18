@@ -69,11 +69,18 @@
 // deterministic and a launch with the same policies reuses an empty one
 // (#1318): its age does not show it is unused, so the grace counts from the
 // spawn:last-launch tag each launch writes on it. One a launch stamped
-// within the grace is refused as left for now (footprint.Refuse); one
-// without the stamp, which an older spawn left, is kept in use. Right before
-// one is deleted, the instances, the role and the profile are read again,
-// and the delete never takes a role out of the profile, so IAM refuses it
-// if a launch has put its role back.
+// within the grace is refused as left for now (footprint.Refuse), and so is
+// one without the stamp, which an older spawn left, or with a stamp that is
+// not a time, until a launch stamps it. Right before one is deleted, the
+// instances, the role and the profile are read again, and the delete never
+// takes a role out of the profile, so IAM refuses it if a launch has put its
+// role back.
+//
+// The stamp counts for a role and profile that both exist too: a launch
+// reusing an old, idle pair changes neither's age and has no instance up
+// yet. While the profile's stamp is within the grace the pair is refused as
+// left for now, the role's step and the profile's alike
+// (instancerole.Decision.Wait).
 //
 // # A policy and the roles that hold it
 //
@@ -728,9 +735,12 @@ func (d *deleter) deleteEIP(ctx context.Context, _ footprint.Resource, s seen) e
 func (d *deleter) iam() *iam.Client { return iam.NewFromConfig(d.regional("")) }
 
 // perTaskInUse decides a per-task role (or its same-name profile) with the
-// reaper's rule, instancerole.Inspect: why it is kept, "" when it may go, or
-// the error of a read the rule needed. Schedule references that were not
-// collected keep it, as the package documentation says.
+// reaper's rule, instancerole.Inspect: why it is kept in use, "" when it may
+// go, or the error of a read the rule needed. Schedule references that were
+// not collected keep it, as the package documentation says. A pair kept only
+// because a launch stamped the profile within the grace, or because its
+// stamp is not a time, is refused as left for now (footprint.Refuse, not
+// InUse): nothing is seen using it (spawn#1739).
 func (d *deleter) perTaskInUse(ctx context.Context, name string, inUse map[string]bool) (string, bool, error) {
 	dec, profileExists, err := instancerole.Inspect(ctx, d.iam(), name, inUse, d.opts.RoleReferences, d.opts.Now(), instancerole.Options{LegacyPoolWorkers: true})
 	switch {
@@ -738,6 +748,8 @@ func (d *deleter) perTaskInUse(ctx context.Context, name string, inUse map[strin
 		return "the per-task rule could not be applied: " + err.Error(), profileExists, nil
 	case err != nil:
 		return "", profileExists, fmt.Errorf("the per-task rule could not be applied: %w", err)
+	case dec.Wait || dec.Unproven:
+		return "", profileExists, footprint.Refuse(dec.Reason)
 	case !dec.Delete:
 		return dec.Reason, profileExists, nil
 	}
@@ -784,13 +796,14 @@ func (d *deleter) describeProfile(ctx context.Context, r footprint.Resource) (fo
 
 // orphanInUse decides a per-task profile whose same-name role is gone by the
 // orphan rule (instancerole.InspectOrphan, spawn#1739), against inUse, the
-// profiles live instances hold: why it is kept, or "" when it may go. One a
-// launch stamped within the grace is refused as left for now
+// profiles live instances hold: why it is kept in use, or "" when it may go.
+// One a launch stamped within the grace is refused as left for now
 // (footprint.Refuse, not InUse: nothing uses it, and a later teardown
-// deletes it). One whose role exists again is refused in use; one gone since
-// is not found. One without the stamp, which an older spawn left, is kept
-// in use, as before the stamp existed: nothing shows a launch is not reusing
-// it.
+// deletes it). So is one without the stamp, which an older spawn left, or
+// with a stamp that is not a time: nothing is seen using it, but nothing
+// shows a launch is not reusing it, so it stays until a launch stamps it, as
+// every orphan did before the stamp existed. One whose role exists again is
+// refused in use; one gone since is not found.
 func (d *deleter) orphanInUse(ctx context.Context, name string, inUse map[string]bool) (string, error) {
 	dec, err := instancerole.InspectOrphan(ctx, d.iam(), name, inUse, d.opts.RoleReferences, d.opts.Now())
 	switch {
@@ -800,7 +813,7 @@ func (d *deleter) orphanInUse(ctx context.Context, name string, inUse map[string
 		return "the orphan rule could not be applied: " + err.Error(), nil
 	case err != nil:
 		return "", fmt.Errorf("the orphan rule could not be applied: %w", err)
-	case dec.Wait:
+	case dec.Wait || dec.Unproven:
 		return "", footprint.Refuse(dec.Reason)
 	case !dec.Delete:
 		return dec.Reason, nil

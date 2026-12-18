@@ -18,7 +18,8 @@ func orphanDeletable() OrphanFacts {
 
 // Each condition of the orphan rule (spawn#1739) is required on its own:
 // break exactly one, keep the rest deletable, and the profile is kept for
-// that reason. Only the grace is a wait.
+// that reason. Only the grace is a wait, and only a stamp missing or not a
+// time is unproven.
 func TestDecideOrphanEachConditionIsRequired(t *testing.T) {
 	if d := DecideOrphan(orphanDeletable(), now); !d.Delete || d.Wait {
 		t.Fatalf("the baseline must be deletable, got %+v", d)
@@ -58,6 +59,11 @@ func TestDecideOrphanEachConditionIsRequired(t *testing.T) {
 			d := DecideOrphan(f, now)
 			if d.Delete || d.Wait != c.wait || !strings.HasPrefix(d.Reason, c.want) {
 				t.Errorf("got %+v, want kept (wait %v) for %q", d, c.wait, c.want)
+			}
+			// Only a stamp that cannot show the profile unused is unproven:
+			// nothing is seen using it, and it is not kept as in use.
+			if unproven := c.want == KeepOrphanUnstamped || c.want == KeepOrphanStampUnreadable; d.Unproven != unproven {
+				t.Errorf("got %+v, want unproven %v", d, unproven)
 			}
 		})
 	}

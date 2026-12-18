@@ -587,20 +587,26 @@ func (c *Client) createOrGetInstanceProfile(ctx context.Context, config IAMRoleC
 		return "", err
 	}
 
-	// The launch's time, written on the profile whether it is created or
-	// reused (spawn#1739): a teardown's grace for a profile whose role is
-	// gone counts from it, since the profile's CreateDate does not show a
-	// launch reusing it.
+	// The launch's time, written on a per-task profile whether it is
+	// created or reused (spawn#1739): teardown's grace for a per-task
+	// profile counts from it, since the profile's CreateDate does not show
+	// a launch reusing it. A profile a user named (--iam-role) is not
+	// stamped: teardown never deletes one, so nothing reads it.
+	perTask := instancerole.IsCandidate(profileName)
 	launched := instancerole.FormatLastLaunch(tagClock())
 	if profileExists {
 		// Before the role is put back in it (ensureRoleInProfile below), so
 		// that a teardown's last read before its delete sees this launch.
-		stampLastLaunch(ctx, iamClient, profileName, launched)
+		if perTask {
+			stampLastLaunch(ctx, iamClient, profileName, launched)
+		}
 	} else {
 		// Create instance profile (idempotent under concurrency — #64),
 		// stamped as it is created.
 		profileTags := c.iamTagMap(config.Tags)
-		profileTags[instancerole.LastLaunchTagKey] = launched
+		if perTask {
+			profileTags[instancerole.LastLaunchTagKey] = launched
+		}
 		err := retryIAM(func() error {
 			_, e := iamClient.CreateInstanceProfile(ctx, &iam.CreateInstanceProfileInput{
 				InstanceProfileName: aws.String(profileName),

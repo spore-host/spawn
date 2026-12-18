@@ -133,23 +133,32 @@ func convergeProfileTags(ctx context.Context, api any, profile string, existing 
 }
 
 // stampLastLaunch writes instancerole.LastLaunchTagKey=launched on the
-// existing instance profile a launch is reusing (spawn#1739), which a
-// teardown's grace for a profile whose role is gone counts from. It is
-// best-effort, as the converge is: the profile works the same without it,
-// and a profile that holds its role is never deleted as orphaned however old
-// its stamp, so a launch is not failed for it. IAM's ConcurrentModification
-// is not waited out: another tag write on this profile is in flight, in
-// practice a concurrent launch writing the same stamp, and a fan-out of
-// launches (#648) would otherwise queue behind each other here.
+// existing per-task instance profile a launch is reusing (spawn#1739), which
+// teardown's grace for the profile counts from. It is best-effort, as the
+// converge is: the profile works the same without it, so a launch is not
+// failed for it. IAM's ConcurrentModification is not waited out: another tag
+// write on this profile is in flight, in practice a concurrent launch writing
+// the same stamp, and a fan-out of launches (#648) would otherwise queue
+// behind each other here. LimitExceeded, which retryIAM takes for success
+// (isAlreadyExists), is a profile at IAM's 50-tag limit that did not take the
+// stamp, so it is warned about.
 func stampLastLaunch(ctx context.Context, api profileTagger, profile, launched string) {
+	var limit error
 	err := retryIAM(func() error {
 		_, e := api.TagInstanceProfile(ctx, &iam.TagInstanceProfileInput{InstanceProfileName: aws.String(profile),
 			Tags: iamtags.FromMap(map[string]string{instancerole.LastLaunchTagKey: launched})})
-		if isConcurrentModification(e) {
+		switch {
+		case isConcurrentModification(e):
+			return nil
+		case isLimitExceeded(e):
+			limit = e
 			return nil
 		}
 		return e
 	})
+	if err == nil {
+		err = limit
+	}
 	if err != nil {
 		warnStamp(profile, err)
 	}
@@ -165,7 +174,7 @@ var stampWarned sync.Once
 var warnStamp = func(profile string, err error) {
 	stampWarned.Do(func() {
 		fmt.Fprintf(os.Stderr, "⚠️  could not record this launch on instance profile %s (iam:TagInstanceProfile: %v); "+
-			"the launch goes on, but if the profile's role is later deleted, teardown judges it by its previous %s (#1739)\n",
+			"the launch goes on, but teardown judges the profile by its previous %s, if it has one (#1739)\n",
 			profile, err, instancerole.LastLaunchTagKey)
 	})
 }

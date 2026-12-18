@@ -98,14 +98,15 @@ func TestCreateOrGetInstanceProfile_StampsTheLastLaunch(t *testing.T) {
 // profile goes on, says so once, and makes no further attempt. IAM's
 // ConcurrentModification, another tag write on the profile in flight (a
 // concurrent launch's stamp, in a fan-out), is not waited out or warned
-// about.
+// about. LimitExceeded, a profile at IAM's 50-tag limit, is warned about,
+// although retryIAM takes it for success elsewhere.
 func TestCreateOrGetInstanceProfile_TheStampIsBestEffort(t *testing.T) {
 	ctx := context.Background()
 	cfg := IAMRoleConfig{Policies: []string{"s3:ReadOnly"}}
 	for _, c := range []struct {
 		code  string
 		warns bool
-	}{{"AccessDenied", true}, {"ConcurrentModification", false}} {
+	}{{"AccessDenied", true}, {"ConcurrentModification", false}, {"LimitExceeded", true}} {
 		t.Run(c.code, func(t *testing.T) {
 			m := newIAMModel()
 			m.seedBoundary()
@@ -133,5 +134,46 @@ func TestCreateOrGetInstanceProfile_TheStampIsBestEffort(t *testing.T) {
 				t.Errorf("warned %v, want a warning: %v", warned, c.warns)
 			}
 		})
+	}
+}
+
+// Only a per-task profile is stamped: teardown deletes no other, so a
+// profile a user named (--iam-role) is left as it was, and a launch whose
+// principal may not tag it is not warned that teardown will misjudge it.
+func TestCreateOrGetInstanceProfile_StampsOnlyAPerTaskProfile(t *testing.T) {
+	ctx := context.Background()
+	m := newIAMModel()
+	m.seedBoundary()
+	c := m.client(t)
+	cfg := IAMRoleConfig{RoleName: "my-lab-role", Policies: []string{"s3:ReadOnly"}}
+	at(t, time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
+	var warned []string
+	prev := warnStamp
+	warnStamp = func(profile string, _ error) { warned = append(warned, profile) }
+	t.Cleanup(func() { warnStamp = prev })
+
+	name, err := c.CreateOrGetInstanceProfile(ctx, cfg)
+	if err != nil || name != "my-lab-role" {
+		t.Fatalf("created %q, %v; want my-lab-role", name, err)
+	}
+	if got := m.lastLaunch(name); got != "" {
+		t.Errorf("created: %s=%q on a user-named profile, want none", instancerole.LastLaunchTagKey, got)
+	}
+
+	m.mu.Lock()
+	m.tagProfileErr = sdkanswer.Err("AccessDenied")
+	m.calls = nil
+	m.mu.Unlock()
+	if _, err := c.CreateOrGetInstanceProfile(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if n := m.called("TagInstanceProfile"); n != 0 {
+		t.Errorf("reused: %d TagInstanceProfile call(s) on a user-named profile, want 0", n)
+	}
+	if got := m.lastLaunch(name); got != "" {
+		t.Errorf("reused: %s=%q on a user-named profile, want none", instancerole.LastLaunchTagKey, got)
+	}
+	if len(warned) != 0 {
+		t.Errorf("warned %v, want no warning for a profile teardown never deletes", warned)
 	}
 }
