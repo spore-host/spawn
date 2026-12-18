@@ -149,10 +149,16 @@ func TestMarkDeniedIsSilentLogsOnceAndContinues(t *testing.T) {
 	if n := strings.Count(log, "could not mark spawn active"); n != 1 {
 		t.Fatalf("%d diagnostic lines, want exactly 1:\n%s", n, log)
 	}
-	for _, want := range append([]string{lifecycle.TableName, "never tears it down", "spawn doctor", TableARNPattern, UserPolicy, "spawn setup-account"}, RequiredActions...) {
+	// Since spawn#1743 it no longer says the account is never torn down: a
+	// scope another identity marked is judged, and torn down once idle.
+	for _, want := range append([]string{lifecycle.TableName, "not fenced from a teardown", "torn down once idle", "spawn doctor",
+		TableARNPattern, UserPolicy, "spawn setup-account"}, RequiredActions...) {
 		if !strings.Contains(log, want) {
 			t.Errorf("the diagnostic line does not say %q:\n%s", want, log)
 		}
+	}
+	if strings.Contains(log, "never tears it down") {
+		t.Errorf("the diagnostic line promises the account is never torn down:\n%s", log)
 	}
 	if calls != 1 {
 		t.Errorf("the lease client was built %d times; a refused identity must not be asked again", calls)

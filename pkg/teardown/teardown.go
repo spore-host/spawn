@@ -61,6 +61,19 @@
 // its error names the region; a pool queue fails only when its own region
 // cannot be read, or was not read at all.
 //
+// The re-checks share one read of the workers, which may be minutes old by
+// the time a later step is re-checked: a teardown's steps run one after
+// another, and the reaper's plans for every scope of an account share one
+// Deleter. So right before an instance profile, a role or a pool queue is
+// deleted, the workers are read again, and the delete is refused (InUse) if
+// a live instance has come to hold it since (spawn#1743); that read is then
+// the one the re-checks after it use. What remains is a launch whose
+// instance appears in a region after that region was read for the delete,
+// and before the delete itself: about as long as one read of every enabled
+// region and the delete's own calls. The teardown lease shuts that window to
+// a launch that marks the lease (pkg/lifecyclemark), and leaves it open to
+// one that cannot.
+//
 // # A profile whose role is gone
 //
 // A per-task profile whose same-name role is gone is not a failed read
@@ -149,7 +162,9 @@ type Options struct {
 	RoleReferences instancerole.References
 	// Workers returns what poolqueue.WorkersInUseByRegion finds across
 	// every enabled region, with InUse.Regions the regions it read.
-	// Default: computed once from the config. An error fails the re-check
+	// Default: read from the config. It is called for the first re-check
+	// that needs it, and again right before each instance profile, role
+	// and pool queue is deleted (spawn#1743). An error fails the re-check
 	// of every role and instance profile, which any region's worker may
 	// use. A pool queue is decided only when its own region is in
 	// InUse.Regions (a pool's workers run in its queue's region); otherwise
@@ -283,10 +298,12 @@ type deleter struct {
 	// of the first role that holds it: before this teardown removed any.
 	before map[string]int32
 
-	// The workers, read once per teardown. A mutex rather than a sync.Once:
-	// the IAM inventory's call graph (internal/iamcoverage) cannot tell one
-	// Once.Do closure from another, and a closure here made every command
-	// look as if it read every region's instances.
+	// The workers as last read: for the first re-check that needs them,
+	// and again by each delete that rests on them (rereadWorkers). A mutex
+	// rather than a sync.Once: the IAM inventory's call graph
+	// (internal/iamcoverage) cannot tell one Once.Do closure from another,
+	// and a closure here made every command look as if it read every
+	// region's instances.
 	workersMu   sync.Mutex
 	workersRead bool
 	workers     poolqueue.InUse
@@ -426,7 +443,10 @@ type readError struct {
 func (e *readError) Error() string { return e.msg }
 func (e *readError) Unwrap() error { return e.err }
 
-// liveWorkers is opts.Workers, read once per teardown.
+// liveWorkers is opts.Workers as last read, for a re-check: read the first
+// time one needs it, and read again by every delete that rests on it
+// (rereadWorkers). It may be older than the step re-checked, which is why
+// those deletes read again.
 func (d *deleter) liveWorkers(ctx context.Context) (poolqueue.InUse, error) {
 	d.workersMu.Lock()
 	defer d.workersMu.Unlock()
@@ -434,6 +454,18 @@ func (d *deleter) liveWorkers(ctx context.Context) (poolqueue.InUse, error) {
 		d.workers, d.workersErr = d.opts.Workers(ctx)
 		d.workersRead = true
 	}
+	return d.workers, d.workersErr
+}
+
+// rereadWorkers reads opts.Workers now, for the check right before an
+// instance profile, a role or a pool queue is deleted (spawn#1743), and
+// keeps what it read for the re-checks that follow, which liveWorkers
+// would otherwise answer from an older read.
+func (d *deleter) rereadWorkers(ctx context.Context) (poolqueue.InUse, error) {
+	d.workersMu.Lock()
+	defer d.workersMu.Unlock()
+	d.workers, d.workersErr = d.opts.Workers(ctx)
+	d.workersRead = true
 	return d.workers, d.workersErr
 }
 
@@ -821,9 +853,19 @@ func (d *deleter) orphanInUse(ctx context.Context, name string, inUse map[string
 	return "", nil
 }
 
+// deleteProfile deletes an instance profile once no live instance holds it,
+// by the workers read again right before the delete (rereadWorkers): one
+// may have launched with it since its re-check read them.
 func (d *deleter) deleteProfile(ctx context.Context, r footprint.Resource, s seen) error {
 	if s.orphan {
 		return d.deleteOrphan(ctx, r)
+	}
+	u, err := d.rereadWorkers(ctx)
+	switch {
+	case err != nil:
+		return workersUnread(err, "use this profile")
+	case u.Profiles[r.Name]:
+		return InUse("attached to a live instance")
 	}
 	return d.client.RemoveResource(ctx, s.mr)
 }
@@ -836,7 +878,7 @@ func (d *deleter) deleteProfile(ctx context.Context, r footprint.Resource, s see
 // profile, so IAM refuses it if a launch has put its role back since
 // (instancerole.DeleteOrphan), which is refused in use.
 func (d *deleter) deleteOrphan(ctx context.Context, r footprint.Resource) error {
-	u, err := d.opts.Workers(ctx)
+	u, err := d.rereadWorkers(ctx)
 	switch {
 	case err != nil:
 		return workersUnread(err, "use this profile")
@@ -878,15 +920,11 @@ func (d *deleter) describeRole(ctx context.Context, r footprint.Resource) (footp
 	if err != nil {
 		return r, seen{}, workersUnread(err, "use this role")
 	}
-	profs, err := ic.ListInstanceProfilesForRole(ctx, &iam.ListInstanceProfilesForRoleInput{RoleName: aws.String(r.Name)})
-	if err != nil {
-		return r, seen{}, fmt.Errorf("its instance profiles could not be read: %w", err)
-	}
-	for _, p := range profs.InstanceProfiles {
-		if n := aws.ToString(p.InstanceProfileName); u.Profiles[n] {
-			s.inUse = "its instance profile " + n + " is attached to a live instance"
-			return footprint.Resource{Tags: tags}, s, nil
-		}
+	switch s.inUse, err = roleHeld(ctx, ic, r.Name, u); {
+	case err != nil:
+		return r, seen{}, err
+	case s.inUse != "":
+		return footprint.Resource{Tags: tags}, s, nil
 	}
 	if instancerole.IsCandidate(r.Name) {
 		if s.inUse, s.profileExists, err = d.perTaskInUse(ctx, r.Name, u.Profiles); err != nil {
@@ -941,9 +979,47 @@ func (d *deleter) holds(ctx context.Context, ic *iam.Client, r footprint.Resourc
 	return out, nil
 }
 
+// roleHeld is why a live instance in u holds role name, through one of the
+// instance profiles IAM lists it in now, or "" when none does.
+func roleHeld(ctx context.Context, ic *iam.Client, name string, u poolqueue.InUse) (string, error) {
+	profs, err := ic.ListInstanceProfilesForRole(ctx, &iam.ListInstanceProfilesForRoleInput{RoleName: aws.String(name)})
+	switch {
+	case errCode(err, "NoSuchEntity"):
+		return "", notFound("role " + name)
+	case err != nil:
+		return "", fmt.Errorf("its instance profiles could not be read: %w", err)
+	}
+	for _, p := range profs.InstanceProfiles {
+		if n := aws.ToString(p.InstanceProfileName); u.Profiles[n] {
+			return "its instance profile " + n + " is attached to a live instance", nil
+		}
+	}
+	return "", nil
+}
+
+// deleteRole deletes a role once no live instance holds it, by the workers
+// read again right before the delete (rereadWorkers) and the instance
+// profiles IAM lists it in then: one may have launched with it since its
+// re-check read them. A per-task role is held by its same-name profile too
+// (instancerole.Inspect's rule), in or out of it.
 func (d *deleter) deleteRole(ctx context.Context, r footprint.Resource, s seen) error {
+	ic := d.iam()
+	u, err := d.rereadWorkers(ctx)
+	if err != nil {
+		return workersUnread(err, "use this role")
+	}
+	why, err := roleHeld(ctx, ic, r.Name, u)
+	switch {
+	case err != nil:
+		return err
+	case why == "" && instancerole.IsCandidate(r.Name) && u.Profiles[r.Name]:
+		why = "its instance profile " + r.Name + " is attached to a live instance"
+	}
+	if why != "" {
+		return InUse(why)
+	}
 	if instancerole.IsCandidate(r.Name) {
-		return instancerole.Delete(ctx, d.iam(), r.Name, s.profileExists)
+		return instancerole.Delete(ctx, ic, r.Name, s.profileExists)
 	}
 	return d.client.RemoveResource(ctx, s.mr)
 }
@@ -1132,19 +1208,9 @@ func (d *deleter) describeQueue(ctx context.Context, r footprint.Resource) (foot
 		f.Created = time.Unix(int64(v), 0)
 	}
 	u, err := d.liveWorkers(ctx)
-	var unread poolqueue.UnreadableRegions
-	switch {
-	case errors.As(err, &unread) && unread[r.Region] != nil:
-		return r, seen{}, workersUnread(poolqueue.UnreadableRegions{r.Region: unread[r.Region]}, "work this queue")
-	case err != nil && !errors.As(err, &unread):
-		return r, seen{}, workersUnread(err, "work this queue")
-	case !u.Regions[r.Region]:
-		// Neither read nor unreadable: the read never covered the region.
-		return r, seen{}, &readError{msg: r.Region + " was not read; a worker there may work this queue", err: errRegionNotRead}
+	if err := queueWorkersRead(r, u, err); err != nil {
+		return r, seen{}, err
 	}
-	// A pool's workers run in its queue's region (spawn pool), and that
-	// region was read: the queue is decided from it, whatever other
-	// regions could not be read.
 	if id, ok := poolqueue.RunID(r.Name); ok {
 		f.InUse = u.Holds(id)
 	}
@@ -1154,8 +1220,36 @@ func (d *deleter) describeQueue(ctx context.Context, r footprint.Resource) (foot
 	return footprint.Resource{Tags: tags}, s, nil
 }
 
+// queueWorkersRead is the error of a workers read (u, err) that cannot
+// decide pool queue r, or nil. A pool's workers run in its queue's region
+// (spawn pool), so once that region was read the queue is decided from it,
+// whatever other regions could not be read.
+func queueWorkersRead(r footprint.Resource, u poolqueue.InUse, err error) error {
+	var unread poolqueue.UnreadableRegions
+	switch {
+	case errors.As(err, &unread) && unread[r.Region] != nil:
+		return workersUnread(poolqueue.UnreadableRegions{r.Region: unread[r.Region]}, "work this queue")
+	case err != nil && !errors.As(err, &unread):
+		return workersUnread(err, "work this queue")
+	case !u.Regions[r.Region]:
+		// Neither read nor unreadable: the read never covered the region.
+		return &readError{msg: r.Region + " was not read; a worker there may work this queue", err: errRegionNotRead}
+	}
+	return nil
+}
+
+// deleteQueue deletes a pool queue once no live instance works it, by the
+// workers read again right before the delete (rereadWorkers): a pool may
+// have started workers on it since its re-check read them.
 func (d *deleter) deleteQueue(ctx context.Context, r footprint.Resource, s seen) error {
-	_, err := sqs.NewFromConfig(d.regional(r.Region)).DeleteQueue(ctx, &sqs.DeleteQueueInput{QueueUrl: aws.String(s.queueURL)})
+	u, err := d.rereadWorkers(ctx)
+	if err := queueWorkersRead(r, u, err); err != nil {
+		return err
+	}
+	if id, ok := poolqueue.RunID(r.Name); ok && u.Holds(id) {
+		return InUse(poolqueue.KeepInUse)
+	}
+	_, err = sqs.NewFromConfig(d.regional(r.Region)).DeleteQueue(ctx, &sqs.DeleteQueueInput{QueueUrl: aws.String(s.queueURL)})
 	if errCode(err, "QueueDoesNotExist", "NonExistentQueue") {
 		return notFound("queue " + r.Name)
 	}

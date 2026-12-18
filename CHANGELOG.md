@@ -45,15 +45,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     keeps its name, so existing queries and alarms still work, but it now
     counts global scopes held because a region's lease couldn't be read. The
     self-hosted reaper's removal of itself follows the same rule.
-  - **Launches whose global mark fails still keep global IAM safe:**
+  - **Some launches aren't fenced by the global lease:**
     - a `--nested-spawn` child (its role still has no lease grant; #1672
       stands);
-    - spawn-ts, or a spawn older than this release, reusing spawn's IAM;
-    - any identity that can't write the lease table.
+    - a spawn older than this release reusing spawn's IAM, which marks only
+      its region;
+    - any identity that can't write the lease table;
+    - spawn-ts v0.9.0. It marks the global scope whenever its launch has an
+      instance profile, but its mark never refuses: when a teardown holds
+      the lease it waits, then launches into the running teardown.
 
     Each of these is launched by, or is, a live spawn instance. The global
     verdict counts live spawn instances in every enabled region, scanned or
-    not.
+    not, and so does the re-check after the claim. After that, only the
+    teardown's own check before each delete protects what they start (next
+    item).
+  - **The teardown reads the instances again right before each delete that
+    depends on them.** `pkg/teardown` read the instances once per teardown,
+    and the reaper's plans for every scope of an account share one deleter.
+    So a role, an instance profile or a pool queue could be judged unused
+    from a read made minutes before its delete, even before the global
+    claim. Each of those deletes now reads the instances again first, and
+    refuses one that a live instance holds. A launch whose instance appears
+    in a region after that read and before the delete is still not seen.
+  - **`spawn reaper teardown --if-idle-for` follows the sweep's rule.** It
+    refused while any `REAPER_REGIONS` region had no lease mark. Now it
+    waits only for a region whose lease can't be read, and for the global
+    scope's verdict.
+  - **`spawn setup-account`, `spawn doctor` and the docs no longer promise
+    that an account is never torn down when its users can't write the
+    lease.** `setup-account` marks the global scope, so the account is judged
+    and can be torn down once idle. Without the user lifecycle policy,
+    launches can't mark the lease and aren't fenced against the teardown.
+    Doctor's warning now says so, and names the policy to attach.
   - **CI now fails on any launch path that doesn't mark the global scope.**
     `internal/iamcoverage`'s `TestEveryLaunchMarksTheGlobalLease` fails on
     any path from a command to `RunInstances`, to an orchestrator handoff or

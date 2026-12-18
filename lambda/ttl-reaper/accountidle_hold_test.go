@@ -153,15 +153,16 @@ func TestAccountIdleARegionTornDownDoesNotHoldGlobal(t *testing.T) {
 }
 
 // What dropping the unmarked-region hold rests on (spawn#1743): a launch
-// whose global mark does not take (a nested spore's child, whose role has no
-// lease grant; a spawn-ts or an older spawn reusing spawn's IAM; an identity
-// that may not write the table) is launched by, or is, a live spawn
-// instance, and the global verdict sees one in every region enabled in the
-// account, whether the reaper covers it and whether any creator ever marked
-// it. Here a nested head runs in ap-south-1, which the reaper does not scan
-// and nothing has marked: the global scope stays active, unclaimed, in both
-// modes, while the covered region is reported. Once the head is gone the
-// global scope is idle from then and comes due a grace later.
+// the global lease does not fence (a nested spore's child, whose role has no
+// lease grant; an older spawn reusing spawn's IAM; an identity that may not
+// write the table; spawn-ts v0.9.0, whose mark never refuses) is launched
+// by, or is, a live spawn instance, and the global verdict sees one in every
+// region enabled in the account, whether the reaper covers it and whether
+// any creator ever marked it. Here a nested head runs in ap-south-1, which
+// the reaper does not scan and nothing has marked: the global scope stays
+// active, unclaimed, in both modes, while the covered region is reported.
+// Once the head is gone the global scope is idle from then and comes due a
+// grace later.
 func TestAccountIdleALiveInstanceInAnUnscannedUnmarkedRegionKeepsGlobalActive(t *testing.T) {
 	for _, mode := range []string{accountIdleReport, accountIdleReap} {
 		t.Run(mode, func(t *testing.T) {

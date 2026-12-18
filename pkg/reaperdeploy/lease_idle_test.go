@@ -54,6 +54,23 @@ func (w *leaseWorld) observe(t *testing.T, scope string, active bool) {
 	}
 }
 
+// tearDown is a teardown of scope that finished: spawn marked the scope,
+// it went idle, and a teardown claimed it and removed spawn's item
+// (lifecycle Lease.Finish), leaving it unmarked. It moves the clock on 2h.
+func (w *leaseWorld) tearDown(t *testing.T, scope string) {
+	t.Helper()
+	w.mark(t, scope)
+	w.observe(t, scope, false)
+	w.now = w.now.Add(2 * time.Hour)
+	l, err := w.c.Claim(context.Background(), tags.ToolSpawn, scope, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Finish(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLeaseIdlenessReadsTheVerdict(t *testing.T) {
 	regions := []string{"us-east-1"}
 	t.Run("no verdict is undetermined", func(t *testing.T) {
@@ -69,6 +86,66 @@ func TestLeaseIdlenessReadsTheVerdict(t *testing.T) {
 		w.now = w.now.Add(72 * time.Hour)
 		if v := LeaseIdleness(context.Background(), w.c, regions, w.now); v.Determined {
 			t.Fatalf("%+v: want undetermined for epoch-0 items (lease unavailable)", v)
+		}
+	})
+	// spawn#1743: as the sweep no longer holds the global scope for a region
+	// no creator has marked, a region without a verdict (never marked, or
+	// observed but never marked, or its item removed by a regional teardown
+	// that finished) is passed over; the global scope's verdict covers it.
+	// The global scope itself must have one.
+	t.Run("a region no creator marked is passed over", func(t *testing.T) {
+		for name, unmarked := range map[string]func(w *leaseWorld){
+			"no item":    func(*leaseWorld) {},
+			"epoch 0":    func(w *leaseWorld) { w.observe(t, "eu-west-1", false) },
+			"torn down":  func(w *leaseWorld) { w.tearDown(t, "eu-west-1") },
+			"two of two": func(w *leaseWorld) { w.observe(t, "eu-west-1", false); w.tearDown(t, "us-east-1") },
+		} {
+			t.Run(name, func(t *testing.T) {
+				w := newLeaseWorld(t)
+				w.mark(t, "us-east-1")
+				w.mark(t, lifecycle.ScopeGlobal)
+				w.observe(t, "us-east-1", false)
+				w.observe(t, lifecycle.ScopeGlobal, false)
+				unmarked(w)
+				w.now = w.now.Add(30 * time.Hour)
+				v := LeaseIdleness(context.Background(), w.c, []string{"us-east-1", "eu-west-1"}, w.now)
+				if !v.Determined || v.Active != "" || v.IdleFor < 29*time.Hour {
+					t.Fatalf("%+v: want determined and idle about 30h, eu-west-1 passed over", v)
+				}
+			})
+		}
+	})
+	t.Run("the global scope without a verdict is undetermined", func(t *testing.T) {
+		w := newLeaseWorld(t)
+		w.mark(t, "us-east-1")
+		w.observe(t, "us-east-1", false)
+		w.now = w.now.Add(30 * time.Hour)
+		v := LeaseIdleness(context.Background(), w.c, regions, w.now)
+		if v.Determined || !strings.Contains(v.Why, "no lifecycle verdict for "+lifecycle.ScopeGlobal) {
+			t.Fatalf("%+v: want undetermined, naming the global scope", v)
+		}
+	})
+	t.Run("a region whose verdict cannot be read is undetermined", func(t *testing.T) {
+		w := newLeaseWorld(t)
+		for _, sc := range []string{"us-east-1", lifecycle.ScopeGlobal} {
+			w.mark(t, sc)
+			w.observe(t, sc, false)
+		}
+		c, err := lifecycle.New(lifecycle.Options{
+			DynamoDB: func(region string) (lifecycle.API, error) {
+				if region == "eu-west-1" {
+					return nil, errors.New("AccessDenied")
+				}
+				return w.f, nil
+			},
+			ControlRegion: "us-east-1", Now: func() time.Time { return w.now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := LeaseIdleness(context.Background(), c, []string{"us-east-1", "eu-west-1"}, w.now.Add(30*time.Hour))
+		if v.Determined || !strings.Contains(v.Why, "eu-west-1 could not be read") {
+			t.Fatalf("%+v: want undetermined, naming eu-west-1", v)
 		}
 	})
 	t.Run("idle in every scope is the shortest idleness", func(t *testing.T) {
@@ -192,6 +269,12 @@ func TestIdleTeardownRefusal(t *testing.T) {
 	w := idleFor(t, 20*time.Hour)
 	if why := deployer(w.now, nil, ranLogs(w.now)).IdleTeardownRefusal(ctx, w.c, nil, "us-east-1", 12*time.Hour, w.now); why != "" {
 		t.Errorf("idle 20h, --if-idle-for 12h: refused (%s), want allowed", why)
+	}
+	// spawn#1743: a REAPER_REGIONS region no launch has marked does not keep
+	// the reaper, as it no longer holds the sweep's global scope.
+	two := map[string]string{"REAPER_REGIONS": "us-east-1,eu-west-1"}
+	if why := deployer(w.now, two, ranLogs(w.now)).IdleTeardownRefusal(ctx, w.c, nil, "us-east-1", 12*time.Hour, w.now); why != "" {
+		t.Errorf("idle 20h, eu-west-1 never marked, --if-idle-for 12h: refused (%s), want allowed", why)
 	}
 	for name, c := range map[string]struct {
 		w    *leaseWorld

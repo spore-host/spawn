@@ -54,9 +54,15 @@ which is in the aws partition only for now (#1701); with credentials in
 another partition it warns. A boundary your credentials may not read is a blocker too, because a
 launch reads it first. The **user lifecycle policy**
 (`spore-host/spawn-user-lifecycle`) lets launches mark the account's lifecycle
-lease. Launches work without it, but the account is never idle-torn-down.
-Doctor asks the simulator whether your launches can mark the lease, so
-AdministratorAccess, an inline policy or a permission set counts too.
+lease, which holds off an idle teardown while they launch. Launches work
+without it, but they can't mark the lease, so they aren't fenced against an
+idle teardown of the account: `spawn setup-account` marks the global scope, so
+the account is judged, and can be torn down once idle, even when no user can
+mark it. Then the only protection for what a launch starts is the teardown's
+check for live instances right before each delete. Doctor warns when your
+launches can't mark the lease, and names the policy to attach. It tries the
+mark's own write with a condition that can never hold, so nothing is written,
+and AdministratorAccess, an inline policy or a permission set counts too.
 
 `spawn launch --dry-run` makes the same account checks the launch depends on:
 credentials, region, the permissions boundary (unless `--instance-profile`

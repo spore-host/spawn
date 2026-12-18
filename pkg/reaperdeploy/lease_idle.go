@@ -69,9 +69,17 @@ type AccountIdleness struct {
 // global scope (IAM).
 //
 // A scope with no item, or one no spawn creator has ever marked active
-// (Epoch 0), has no verdict: the lease is unavailable there (this account's
-// users cannot write the table, or the reaper's sweep is off) and idleness is
-// undetermined, never assumed.
+// (Epoch 0), has no verdict: the lease is unavailable there (spawn never
+// launched there, no one who did could write the table, a regional teardown
+// finished and removed its item, or the reaper's sweep is off). The global
+// scope must have one: without it idleness is undetermined, never assumed. A
+// region without one is passed over, as the account-idle sweep no longer
+// holds the global scope for it (spawn#1743): what runs there is in the
+// global scope's verdict, which counts a spawn instance in every enabled
+// region, and every launch on spawn's IAM marks the global scope. A scope
+// whose verdict cannot be read, region or global, leaves idleness
+// undetermined: what is in use there cannot be told, and the sweep holds
+// the global scope for it too (spawn#1684).
 //
 // A scope is active while the lease's timed rules say it is in use (a live
 // lease, a hold, a creator's MarkActive or mark within the hour, an older
@@ -92,8 +100,10 @@ func LeaseIdleness(ctx context.Context, lr LeaseReader, regions []string, now ti
 		switch {
 		case err != nil:
 			return AccountIdleness{Why: fmt.Sprintf("the lifecycle verdict for %s could not be read: %v", scope, err)}
+		case (!ok || it.Epoch == 0) && scope != lifecycle.ScopeGlobal:
+			continue // a region no creator has marked (spawn#1743)
 		case !ok || it.Epoch == 0:
-			return AccountIdleness{Why: fmt.Sprintf("no lifecycle verdict for %s in %s (lease unavailable: no spawn launch has marked it, "+
+			return AccountIdleness{Why: fmt.Sprintf("no lifecycle verdict for %s in %s (lease unavailable: no spawn creator has marked it, "+
 				"or the reaper's account-idle sweep is off)", scope, lifecycle.TableName)}
 		}
 		active := ""
@@ -148,7 +158,8 @@ func RegionsOf(v, fallback string) []string {
 // that never got the chance to work.
 //
 // The refusals, every one a scheduled no-op: idleness undetermined (logs,
-// settings, or the lifecycle table unreadable; a scope with no verdict); the
+// settings, or the lifecycle table unreadable; a scope whose verdict cannot
+// be read; the global scope with no verdict); the
 // reaper not running; its account-idle sweep off; want longer than the
 // sweep's grace, which its verdict never exceeds (each report releases the
 // lease, and Lease.Release restarts the grace); spawn active in any scope; or

@@ -75,13 +75,17 @@ import (
 //
 // A scope is judged only once some spawn creator has marked it active
 // (lifecycle.Item.Epoch > 0; spawn's CLI calls MarkActive before it creates,
-// pkg/lifecyclemark). An account whose users cannot write the lease table, or
-// one spawn never ran in, has no such item: its lease is UNAVAILABLE, and it
-// is never idle-torn-down, because nothing would stop a teardown racing a
-// launch there. The sweep says so and skips it, and never creates the table
-// itself for an account no creator has marked. A lease that cannot be read at
-// all (the member role predates this grant, or DynamoDB failed) is skipped
-// the same way.
+// pkg/lifecyclemark). A scope no creator has marked, because spawn never ran
+// there or no one who ran it could write the lease table, has no such item:
+// its lease is UNAVAILABLE, and it is not idle-torn-down, because nothing
+// would stop a teardown racing a launch there. The sweep says so and skips
+// it, and never creates the table itself for an account no creator has
+// marked. A lease that cannot be read at all (the member role predates this
+// grant, or DynamoDB failed) is skipped the same way. One mark is enough:
+// `spawn setup-account` marks the global scope, so an account set up with
+// it has its global scope judged even when its users cannot write the
+// table, and their launches are then not fenced against its teardown (what
+// protects them is below).
 //
 // Each scope is judged on its own item. The global scope's is marked by
 // every spawn create of IAM and, since spawn#1743, by every launch whose
@@ -92,20 +96,26 @@ import (
 // in any other, and the global scope needs no region to have been marked
 // (see Held plans).
 //
-// What that rests on, for the launches whose global mark does not take (a
-// nested spore's children: the nested role has no lease grant, spawn#1672; a
-// spawn-ts, or a spawn older than spawn#1743 reusing spawn's IAM, or any
-// creator whose identity may not write the table, whose mark fails
-// silently): each is launched by, or is, a live spawn instance, and the
-// global verdict counts a spawn instance pending through stopped in every
-// region enabled in the account, scanned or not (accountVerdict). A nested
-// child's head is one for as long as it can launch, and the grace covers a
-// head that ends mid-launch, so no global teardown is claimed while it
-// launches. An unfenced launch from a workstation is one from the moment its
-// RunInstances returns: the re-check after the claim and the deleter's
-// in-use check before each delete (teardown.InUse) see it. What remains is
-// what has always remained for a creator that cannot mark, in any scope: a
-// launch whose RunInstances lands between that last check and the delete.
+// What that rests on, for the launches the global lease does not fence: a
+// nested spore's children (the nested role has no lease grant, spawn#1672);
+// a spawn older than spawn#1743 reusing spawn's IAM, which marks only its
+// region; any creator whose identity may not write the table, whose mark
+// fails silently; and spawn-ts (v0.9.0), which marks the global scope
+// whenever its launch has an instance profile, but whose mark never refuses
+// a launch: when a teardown holds the lease it waits, then launches into the
+// running teardown. Each is launched by, or is, a live spawn instance, and
+// the global verdict counts a spawn instance pending through stopped in
+// every region enabled in the account, scanned or not (accountVerdict). A
+// nested child's head is one for as long as it can launch, and the grace
+// covers a head that ends mid-launch, so no global teardown is claimed while
+// it launches. An unfenced launch from a workstation is one from the moment
+// its RunInstances returns: the re-check after the claim sees it, and so does
+// the deleter, which reads the instances again right before it deletes each
+// instance profile, role or pool queue and refuses one a live instance holds
+// (pkg/teardown, spawn#1743). What remains is what has always remained for a
+// creator the lease does not fence, in any scope: a launch whose
+// RunInstances lands in a region after that read covered it and before the
+// delete, a window about as long as one read of every enabled region.
 //
 // Each run records what the signals say with lifecycle Observe, as the one
 // component that sees every activity signal of spawn: ACTIVE while one is
