@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **The permissions boundary's IAM ceiling is now an allowlist.** The boundary
+  that caps every role spawn creates (`spore-host/spawn-instance-boundary`,
+  now schema 2) allows every service but IAM, and from IAM only reads
+  (`iam:Get*`, `iam:List*`, the policy simulator, the credential and
+  last-accessed reports), `iam:PassRole` and `iam:CreateServiceLinkedRole`.
+  Every other IAM action is outside it, so a capped role cannot make it
+  whatever policy is written onto the role. Before, the ceiling allowed `*`
+  and denied an enumerated list of IAM writes. The explicit Denies of IAM
+  administration, `organizations:*`, `account:*` and cross-account
+  `sts:AssumeRole` are unchanged. Nothing spawn itself runs on an instance
+  needs an IAM write, so launches, tasks, pools, pipelines, nested spawn and
+  detached sweeps behave as before. A workload whose `--iam-policy-file`
+  granted it an IAM write is now refused that write; launch it with
+  `--instance-profile` naming a profile an administrator manages.
+  **An administrator must re-run `spawn setup-account` in each account** to
+  roll it out. It writes the new document as the boundary's default version,
+  pruning the oldest version first if the policy already has five, and every
+  existing role is capped by it at once, because a role names its boundary by
+  ARN. Until then the account keeps the old boundary: launches do not upgrade
+  it, and `spawn doctor` and `spawn launch --dry-run` report it as differing
+  from this spawn's. The policy's Description keeps the schema it was created
+  at, because IAM cannot change a Description.
+
 - **The test-only `github.com/go-chi/chi/v5` requirement is raised from v5.3.2
   to v5.5.0** (#1715), for GO-2026-6823 and GO-2026-6824. chi reaches spawn
   only through the Substrate emulator in `pkg/testutil`, and no spawn binary

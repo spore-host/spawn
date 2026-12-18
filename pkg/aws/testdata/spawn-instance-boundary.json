@@ -2,9 +2,24 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "AllowAllServicesAsTheCeiling",
+      "Sid": "AllowEveryServiceButIAMAsTheCeiling",
       "Effect": "Allow",
-      "Action": "*",
+      "NotAction": "iam:*",
+      "Resource": "*"
+    },
+    {
+      "Sid": "AllowIAMReadsAndTheCallsSpawnRolesMake",
+      "Effect": "Allow",
+      "Action": [
+        "iam:Get*",
+        "iam:List*",
+        "iam:SimulatePrincipalPolicy",
+        "iam:SimulateCustomPolicy",
+        "iam:GenerateCredentialReport",
+        "iam:GenerateServiceLastAccessedDetails",
+        "iam:PassRole",
+        "iam:CreateServiceLinkedRole"
+      ],
       "Resource": "*"
     },
     {
