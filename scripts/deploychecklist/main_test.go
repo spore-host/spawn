@@ -131,6 +131,11 @@ func TestV0151IsTheReleaseThatMotivatedThis(t *testing.T) {
 	wantInput(t, r, "lambda/dashboard-api/scripts/setup-dashboard-lambda-role.sh", StatusChanged)
 	wantInput(t, r, "lambda/dashboard-websocket/scripts/setup-event-source-mappings.sh", StatusChanged)
 	wantInput(t, r, "scripts/setup-sweep-orchestrator-lambda-role.sh", StatusUnchanged)
+	// The CI deploy (#1445) came after v0.151.0, so neither ref pins the Go
+	// that builds the Lambdas: reported, not compared, not refused (#1717).
+	if r.Toolchain.Status != toolchainNotCompared {
+		t.Errorf("toolchain = %+v; neither v0.150.0 nor v0.151.0 has a CI deploy job", r.Toolchain)
+	}
 }
 
 // fixtureRepo is a small repo with the same shapes as spawn: a nested Lambda
@@ -155,6 +160,9 @@ var fixtureV1 = map[string]string{
 	"lambda/dash/scripts/setup-mappings.sh":  "#!/bin/bash\naws lambda create-event-source-mapping --function-name fix-dash\n",
 	"lambda/dash/scripts/backfill.sh":        "#!/bin/bash\naws dynamodb update-item --table-name T --key '{}'\n",
 	"lambda/dash/scripts/hints.sh":           "#!/bin/bash\necho \"next: aws iam put-role-policy ...\"\n",
+	// The CI deploy and the other Go pins a real release carries (#1717).
+	".github/workflows/deploy.yaml":  deployWorkflow("1.27.4", "1.27.4"),
+	".github/workflows/release.yaml": releaseWorkflow("1.27.4"),
 }
 
 func samFixture(name, goarch string) map[string]string {
@@ -188,10 +196,8 @@ func gitIn(t *testing.T, dir string, args ...string) {
 	}
 }
 
-// newFixture commits v1, applies the change set, and commits it as v2.
-func newFixture(t *testing.T, change map[string]string, remove ...string) string {
-	t.Helper()
-	dir := t.TempDir()
+// fixtureBase is v1: fixtureV1 and the two SAM Lambdas.
+func fixtureBase() map[string]string {
 	v1 := map[string]string{}
 	for k, v := range fixtureV1 {
 		v1[k] = v
@@ -202,6 +208,19 @@ func newFixture(t *testing.T, change map[string]string, remove ...string) string
 	for k, v := range samFixture("reaper", "arm64") {
 		v1[k] = v
 	}
+	return v1
+}
+
+// newFixture commits v1, applies the change set, and commits it as v2.
+func newFixture(t *testing.T, change map[string]string, remove ...string) string {
+	t.Helper()
+	return newFixtureFrom(t, fixtureBase(), change, remove...)
+}
+
+// newFixtureFrom is newFixture from another v1.
+func newFixtureFrom(t *testing.T, v1, change map[string]string, remove ...string) string {
+	t.Helper()
+	dir := t.TempDir()
 	writeFiles(t, dir, v1)
 	gitIn(t, dir, "init", "-q")
 	gitIn(t, dir, "add", "-A")

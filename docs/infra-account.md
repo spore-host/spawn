@@ -321,6 +321,24 @@ that are compiled in, which can live in its own module or its `replace ../..`
 parent. It also compares the third-party module versions the binary links,
 the main module's `go` directive, and the deploy script or template itself.
 
+The Go toolchain is compiled into every binary too, and `go list` cannot see
+it (#1717). The tool reads it from the `actions/setup-go` step of the workflow
+job that runs `scripts/deploylambdas`, today the **deploy** job of
+`.github/workflows/deploy-lambdas.yaml`, since that job's Go builds the CI
+deploys. The other `go-version` pins build other things. When that pin moves,
+every Lambda is changed, code-only unless something else makes it manual,
+and the checklist names the move above the Lambdas. A Go security release
+therefore reaches every function. The job is the one whose `run:` script
+runs `go run` of the deployer, read as a shell would read it, so a comment or
+an `echo` naming the deployer does not count. The tool refuses rather than
+guess when:
+
+- a ref holds `scripts/deploylambdas` but no job it can read runs it;
+- the job is found at only one ref;
+- the job has no setup-go step, or several;
+- the job pins anything but an exact `X.Y.Z`;
+- the workflow, the job or one of its steps sets `GOTOOLCHAIN`.
+
 **How to read each line.**
 
 - **code-only**: only compiled inputs changed. A code update ships it: run

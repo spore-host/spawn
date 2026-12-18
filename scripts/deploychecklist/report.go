@@ -28,6 +28,7 @@ const (
 	ClassCompiled  = "compiled"     // a repo file compiled into the binary
 	ClassModule    = "module"       // a linked third-party module version
 	ClassGoVersion = "go-directive" // the main module's go directive
+	ClassToolchain = "toolchain"    // the Go release the CI deploy job builds with (#1717)
 	ClassMechanism = "mechanism"    // the deploy script, template, Makefile or a file they read
 )
 
@@ -93,6 +94,10 @@ type Report struct {
 	Lambdas    []LambdaResult `json:"lambdas"`
 	Inputs     []InputResult  `json:"deploy_inputs"`
 	CLIDeploys []CLIDeploy    `json:"cli_deploys"`
+	// Toolchain is the Go the CI deploy job builds the Lambdas with, at each
+	// ref (#1717). When it changed, every Lambda in both refs carries a
+	// toolchain change. Additive, so the schema is unchanged.
+	Toolchain ToolchainReport `json:"toolchain"`
 }
 
 // compileFunc computes a Lambda's compiled inputs in a tree; a seam for tests.
@@ -152,7 +157,9 @@ func mechanismFiles(c *LambdaComponent) []string {
 	return uniqSorted(out)
 }
 
-func compareLambda(from, to *Tree, a, b *LambdaComponent, compile compileFunc) (LambdaResult, error) {
+// compareLambda compares one Lambda's inputs. toolchain is the toolchain
+// change every Lambda shares, or nil.
+func compareLambda(from, to *Tree, a, b *LambdaComponent, compile compileFunc, toolchain *Change) (LambdaResult, error) {
 	r := LambdaResult{LambdaComponent: *b}
 	ca, err := compile(from, a)
 	if err != nil {
@@ -182,6 +189,11 @@ func compareLambda(from, to *Tree, a, b *LambdaComponent, compile compileFunc) (
 	if ca.GoVersion != cb.GoVersion {
 		r.Changes = append(r.Changes, Change{Path: "go.mod", Class: ClassGoVersion, Change: "modified", Detail: ca.GoVersion + " -> " + cb.GoVersion})
 	}
+	// A compiled input like the rest: a code update ships it, so on its own it
+	// is code-only, and a changed mechanism below still makes it manual.
+	if toolchain != nil {
+		r.Changes = append(r.Changes, *toolchain)
+	}
 	mech, err := diffFiles(from, to, mechanismFiles(a), mechanismFiles(b), ClassMechanism)
 	if err != nil {
 		return r, err
@@ -203,7 +215,7 @@ func compareLambda(from, to *Tree, a, b *LambdaComponent, compile compileFunc) (
 }
 
 // reasons summarises changes for a reader: compiled files grouped by package
-// directory, then modules, the go directive and mechanism files.
+// directory, then modules, the go directive, the toolchain and mechanism files.
 func reasons(changes []Change) []string {
 	byDir := map[string][]string{}
 	var out []string
@@ -219,6 +231,8 @@ func reasons(changes []Change) []string {
 			out = append(out, fmt.Sprintf("links %s %s (%s)", c.Path, c.Detail, c.Change))
 		case ClassGoVersion:
 			out = append(out, "go directive "+c.Detail)
+		case ClassToolchain:
+			out = append(out, fmt.Sprintf("built with Go %s (the CI deploy job's setup-go pin, %s)", c.Detail, c.Path))
 		case ClassMechanism:
 			out = append(out, fmt.Sprintf("deploy mechanism %s %s", c.Path, c.Change))
 		}
@@ -230,13 +244,13 @@ func reasons(changes []Change) []string {
 	return append(compiled, out...)
 }
 
-func buildReport(from, to *Tree, fromInv, toInv *Inventory, compile compileFunc) (*Report, error) {
-	rep := &Report{Schema: SchemaVersion, CLIDeploys: toInv.CLIDeploys}
+func buildReport(from, to *Tree, fromInv, toInv *Inventory, compile compileFunc, tc ToolchainReport) (*Report, error) {
+	rep := &Report{Schema: SchemaVersion, CLIDeploys: toInv.CLIDeploys, Toolchain: tc}
 	for _, id := range uniqSorted(append(keys(fromInv.Lambdas), keys(toInv.Lambdas)...)) {
 		a, b := fromInv.Lambdas[id], toInv.Lambdas[id]
 		switch {
 		case a != nil && b != nil:
-			r, err := compareLambda(from, to, a, b, compile)
+			r, err := compareLambda(from, to, a, b, compile, tc.change())
 			if err != nil {
 				return nil, err
 			}
@@ -286,8 +300,9 @@ func writeMarkdown(w io.Writer, r *Report) {
 	}
 	p("## Deploy checklist: %s..%s\n\n", r.From, r.To)
 	p("Operated components whose deploy inputs differ between `%s` (%s) and `%s` (%s), from `scripts/deploychecklist` (#1444). ", r.From, short(r.FromCommit), r.To, short(r.ToCommit))
-	p("**code-only**: only compiled inputs changed, so a code update ships it. **manual**: a script, template, policy or mapping changed; review and apply it by hand. ")
+	p("**code-only**: only compiled inputs (code, linked modules, the go directive, the Go toolchain) changed, so a code update ships it. **manual**: a script, template, policy or mapping changed; review and apply it by hand. ")
 	p("Deploy from a clean checkout of `%s`. How to read this: docs/infra-account.md, \"Deploy checklist\".\n\n", r.To)
+	writeToolchain(p, r.Toolchain)
 
 	var changed, unchanged []LambdaResult
 	for _, l := range r.Lambdas {
@@ -349,6 +364,20 @@ func writeMarkdown(w io.Writer, r *Report) {
 		for _, c := range r.CLIDeploys {
 			p("- `%s`: %s\n", c.Dir, c.Why)
 		}
+	}
+}
+
+// writeToolchain is the report's toolchain line. A change is called out above
+// the Lambdas, because it is why every one of them is listed.
+func writeToolchain(p func(string, ...any), t ToolchainReport) {
+	code := func(s string) string { return "`" + s + "`" }
+	switch t.Status {
+	case StatusChanged:
+		p("**Go toolchain: %s -> %s** (%s, which builds the CI deploys). It is compiled into every Lambda, so every one needs a deploy.\n\n", t.From.Go, t.To.Go, t.To.pin(code))
+	case StatusUnchanged:
+		p("Go toolchain: %s at both refs (%s).\n\n", t.To.Go, t.To.pin(code))
+	default:
+		p("Go toolchain: not compared: %s.\n\n", t.Note)
 	}
 }
 
