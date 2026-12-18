@@ -444,9 +444,22 @@ func TestSpawnInstanceBoundaryDocument_Golden(t *testing.T) {
 				}
 			}
 		case "DenyAssumingRolesAndMintingFederationTokens":
-			acts := asStrings(st.Action)
 			denyAnyAssume = st.Effect == "Deny" && st.Condition == nil && len(asStrings(st.Resource)) == 1 &&
-				asStrings(st.Resource)[0] == "*" && len(acts) > 0 && acts[0] == "sts:AssumeRole"
+				asStrings(st.Resource)[0] == "*" && st.NotAction == nil
+			// Pinned: every STS call that assumes a role or returns
+			// credentials or a token for one.
+			got := map[string]bool{}
+			for _, a := range asStrings(st.Action) {
+				got[a] = true
+				if !boundaryDeniedSTS[a] {
+					t.Errorf("%s denies %s, which is not pinned (boundaryDeniedSTS)", st.Sid, a)
+				}
+			}
+			for a := range boundaryDeniedSTS {
+				if !got[a] {
+					t.Errorf("%s no longer denies %s", st.Sid, a)
+				}
+			}
 		case "DenyIAMAdministration":
 			denyIAM = st.Effect == "Deny"
 			// PassRole and CreateServiceLinkedRole must NOT be denied: the
@@ -525,12 +538,12 @@ func boundaryActionMatches(t *testing.T, st policyStatement, action string) bool
 	}
 	matched := false
 	for _, a := range asStrings(acts) {
-		matched = matched || globMatch(a, action)
+		matched = matched || actionMatch(a, action)
 	}
 	if hasNot {
 		matched = true
 		for _, a := range asStrings(notActs) {
-			if globMatch(a, action) {
+			if actionMatch(a, action) {
 				matched = false
 			}
 		}
@@ -555,7 +568,8 @@ func boundaryResources(t *testing.T, st policyStatement) (values []string, inver
 }
 
 // boundaryResourceMatches reports whether a statement's Resource (or,
-// inverted, NotResource) covers resource, with IAM's wildcards.
+// inverted, NotResource) covers resource, with IAM's wildcards, case
+// sensitive (globMatch).
 func boundaryResourceMatches(t *testing.T, st policyStatement, resource string) bool {
 	t.Helper()
 	values, inverted := boundaryResources(t, st)
@@ -888,6 +902,8 @@ func assumeRoleErrors(t *testing.T, doc string) []string {
 		{"sts:AssumeRoleWithSAML", own, "Admin", boundaryExplicitDeny, "a request the capped role signs"},
 		{"sts:GetWebIdentityToken", own, "Admin", boundaryExplicitDeny, "a token a role trusting the account's issuer would accept"},
 		{"sts:GetDelegatedAccessToken", own, "Admin", boundaryExplicitDeny, "credentials traded for a delegation token"},
+		{"sts:GetFederationToken", own, "Admin", boundaryExplicitDeny, "an STS call that returns credentials (a user's only)"},
+		{"sts:GetSessionToken", own, "Admin", boundaryExplicitDeny, "an STS call that returns credentials (a user's only)"},
 		{"sts:GetCallerIdentity", own, "Admin", boundaryAllowed, "spored and the CLI ask who they are"},
 	}
 	var errs []string
@@ -952,6 +968,8 @@ func TestSpawnInstanceBoundaryPassAndAssumeGatesFailOnSchema3(t *testing.T) {
 		"sts:AssumeRoleWithWebIdentity of role/Admin within the account is allowed",
 		"sts:GetWebIdentityToken of role/Admin within the account is allowed",
 		"sts:GetDelegatedAccessToken of role/Admin within the account is allowed",
+		"sts:GetFederationToken of role/Admin within the account is allowed",
+		"sts:GetSessionToken of role/Admin within the account is allowed",
 	} {
 		if !assume[want] {
 			t.Errorf("the STS gate does not report %q under schema 3; it reported %v", want, assume)
@@ -1150,9 +1168,17 @@ func passGrantServices(t *testing.T, role string, st policyStatement) []string {
 // sample name), passed to every service it names, that the role's own policy
 // (stmts, its Denies included) allows, the boundary must allow too. A grant
 // that names no service grants passes the boundary refuses, so it is reported
-// as such.
+// as such, and so is one this check cannot sample: a NotResource, or no
+// Resource at all.
 func passGrantErrors(t *testing.T, boundary []policyStatement, role string, stmts []policyStatement, st policyStatement) []string {
 	t.Helper()
+	if _, ok := st["NotResource"]; ok {
+		return []string{fmt.Sprintf("%s grants iam:PassRole with a NotResource, a pass of every role it does not name; "+
+			"name the roles it passes, so the boundary can be judged against them", role)}
+	}
+	if len(asStrings(st["Resource"])) == 0 {
+		return []string{fmt.Sprintf("%s grants iam:PassRole with no Resource; name the roles it passes", role)}
+	}
 	services := passGrantServices(t, role, st)
 	if len(services) == 0 {
 		return []string{fmt.Sprintf("%s grants iam:PassRole with no iam:PassedToService condition, a pass to any service; "+
@@ -1174,6 +1200,32 @@ func passGrantErrors(t *testing.T, boundary []policyStatement, role string, stmt
 		}
 	}
 	return errs
+}
+
+// The evaluator matches a Resource as IAM does, case sensitive, and an action
+// without regard to case; and passGrantErrors reports a PassRole grant it
+// cannot sample (a NotResource, no Resource) instead of passing it.
+func TestBoundaryEvaluatorMatchingAndUnsampledPassGrants(t *testing.T) {
+	if globMatch("arn:aws:iam::*:role/spawn-instance-*", "arn:aws:iam::111122223333:role/Spawn-Instance-x") {
+		t.Error("a Resource pattern matched an ARN of another case; IAM matches ARNs case sensitive")
+	}
+	if !globMatch("arn:aws:iam::*:role/spawn-instance-*", "arn:aws:iam::111122223333:role/spawn-instance-x") {
+		t.Error("a Resource pattern did not match an ARN it covers")
+	}
+	if !actionMatch("IAM:passrole", "iam:PassRole") || !actionMatch("sts:Assume*", "STS:ASSUMEROLE") {
+		t.Error("an action pattern did not match another case; IAM matches actions without regard to case")
+	}
+
+	boundary := parsePolicy(t, "the boundary", spawnInstanceBoundaryDocument)
+	ec2 := map[string]interface{}{"StringEquals": map[string]interface{}{"iam:PassedToService": "ec2.amazonaws.com"}}
+	for name, st := range map[string]policyStatement{
+		"NotResource": {"Effect": "Allow", "Action": "iam:PassRole", "NotResource": "arn:aws:iam::*:role/Admin", "Condition": ec2},
+		"no Resource": {"Effect": "Allow", "Action": "iam:PassRole", "Condition": ec2},
+	} {
+		if errs := passGrantErrors(t, boundary, "a role", []policyStatement{st}, st); len(errs) != 1 {
+			t.Errorf("a PassRole grant with %s: %d errors %v, want 1", name, len(errs), errs)
+		}
+	}
 }
 
 // The passes spawn makes from a capped role, by name, are each allowed by the
@@ -1303,6 +1355,22 @@ var boundaryPassableRoles = map[string]string{
 		"sweep role passes the per-policy roles, and the nested-spawn role (" + NestedSpawnRolePrefix + "*) itself",
 	"arn:aws:iam::*:role/spawnd-role": "scripts/setup-spawnd-iam-role.sh's role, which a detached sweep may name, " +
 		"so the sweep role passes it",
+}
+
+// boundaryDeniedSTS is the Action of the boundary's
+// DenyAssumingRolesAndMintingFederationTokens, pinned: every STS call that
+// assumes a role, or returns credentials or a token, none of which a spawn
+// role makes. sts:GetFederationToken and sts:GetSessionToken are a user's
+// only, so STS refuses them to a role already; they are named so the
+// statement covers its whole kind.
+var boundaryDeniedSTS = map[string]bool{
+	"sts:AssumeRole":                true,
+	"sts:AssumeRoleWithWebIdentity": true,
+	"sts:AssumeRoleWithSAML":        true,
+	"sts:GetWebIdentityToken":       true,
+	"sts:GetDelegatedAccessToken":   true,
+	"sts:GetFederationToken":        true,
+	"sts:GetSessionToken":           true,
 }
 
 // boundaryPassCondition is the Condition of the boundary's iam:PassRole

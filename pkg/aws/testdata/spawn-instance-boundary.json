@@ -128,7 +128,9 @@
         "sts:AssumeRoleWithWebIdentity",
         "sts:AssumeRoleWithSAML",
         "sts:GetWebIdentityToken",
-        "sts:GetDelegatedAccessToken"
+        "sts:GetDelegatedAccessToken",
+        "sts:GetFederationToken",
+        "sts:GetSessionToken"
       ],
       "Resource": "*"
     }

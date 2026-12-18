@@ -28,8 +28,8 @@ import (
 // boundary, so a caller who can write a role's policies — which spawn does by
 // design, with caller-chosen documents (--iam-policy-file, the task staging
 // policy, --iam-managed-policies) — still cannot give the role itself IAM
-// writes, a way into another account, another role's credentials, or a role
-// to pass beyond spawn's own instance roles (Residual says what remains).
+// writes, a way into another account, a role assumed through STS, or a role
+// to pass but spawn's own instance roles to EC2 (Residual says what remains).
 //
 // Shape. A boundary that allows "*" is no containment; one that enumerates
 // only what spawn's own roles need breaks the user workloads that pass a broad
@@ -88,8 +88,9 @@ import (
 // roles PassRole reaches, so an addition (an action with no SDK operation
 // included) is a decision with a reason, not an edit.
 //
-// No role this boundary caps needs an IAM write, so the allowlist has none
-// beyond PassRole and CreateServiceLinkedRole. spored and every feature role
+// No role this boundary caps needs an IAM write, so the boundary admits none
+// beyond CreateServiceLinkedRole (in the allowlist) and PassRole (in its own
+// statement, of spawn's instance roles to EC2). spored and every feature role
 // (pool worker, pipeline stage, task, batch queue, app) call no IAM API
 // (internal/iamcoverage discovers their calls). The nested-spawn role writes no
 // IAM by design: a child launches on an existing profile, never a new role
@@ -117,20 +118,23 @@ import (
 //     member account's root user, which no role spawn creates has a reason to
 //     reach.
 //   - sts:AssumeRole into any role, in the account too (schema 4), with the
-//     calls that trade a token for a role or mint one. No capped role assumes
-//     a role: every AssumeRole in spawn is made by an uncapped principal (the
-//     sweep orchestrator's execution role assumes SpawnSweepCrossAccountRole,
-//     the TTL reaper's function role its target roles, and the CLI the sweep
-//     role with the caller's own credentials, pkg/sweep), so there is no role
-//     to except, and a capped role can no longer take up a same-account role
-//     whose trust delegates to the account. sts:GetWebIdentityToken and
-//     sts:GetDelegatedAccessToken, which no spawn role calls either, are
-//     denied with it: the first mints a web identity token, which a role
-//     trusting the account's own token issuer would accept, and the second
-//     trades a delegation token for credentials. sts:AssumeRoleWithWebIdentity
-//     and sts:AssumeRoleWithSAML are named for a request a capped role signs;
-//     neither needs a signature, and an unsigned call has no caller for any
-//     boundary to cap (Residual).
+//     STS calls that trade a token for credentials or mint one. No capped
+//     role assumes a role: every AssumeRole in spawn is made by an uncapped
+//     principal (the sweep orchestrator's execution role assumes
+//     SpawnSweepCrossAccountRole, the TTL reaper's function role its target
+//     roles, and the CLI the sweep role with the caller's own credentials,
+//     pkg/sweep), so there is no role to except, and a capped role cannot
+//     assume, through STS, a same-account role whose trust delegates to the
+//     account. sts:GetWebIdentityToken and sts:GetDelegatedAccessToken, which
+//     no spawn role calls either, are denied with it: the first mints a web
+//     identity token, which a role trusting the account's own token issuer
+//     would accept, and the second trades a delegation token for credentials.
+//     sts:GetFederationToken and sts:GetSessionToken are named so that, with
+//     DenyAssumeRoot, every STS call that returns credentials is denied; STS
+//     refuses both to a role session already, so naming them changes nothing.
+//     sts:AssumeRoleWithWebIdentity and sts:AssumeRoleWithSAML are named for
+//     a request a capped role signs; neither needs a signature, and an
+//     unsigned call has no caller for any boundary to cap (Residual).
 //
 // Residual (stated in the IAM reference):
 //
@@ -147,22 +151,36 @@ import (
 //     process holding an OpenID Connect token or a SAML assertion from an
 //     identity provider the account trusts can exchange it for any role whose
 //     trust accepts it, whatever role it runs as: only that role's trust
-//     policy is evaluated. The one way to such a token a capped role had
-//     through AWS, sts:GetWebIdentityToken, is denied above.
+//     policy is evaluated. sts:GetWebIdentityToken, STS's own way to mint
+//     such a token, is denied above; others stay under the ceiling where an
+//     account has set them up (cognito-identity:GetOpenIdTokenForDeveloperIdentity
+//     on an identity pool, an EKS service-account token on a cluster the
+//     instance can reach), and whether a role trusts their tokens is that
+//     role's trust policy's to decide.
+//   - Acting through another principal's credentials without STS. The ceiling
+//     is every service but IAM, by design, so a capped role granted, say,
+//     ssm:SendCommand to an instance with a broader role,
+//     lambda:UpdateFunctionCode on a function with one, or codebuild:StartBuild
+//     of a project with one runs code under that role. The boundary does not
+//     reach what another role's code does; the grants that let a capped role
+//     run it are the caller's choice (--iam-policy-file and the rest).
 //
 // And one by design: within the boundary a caller can still grant an instance
 // data-plane access the caller does not hold themselves — e.g. S3 on a bucket
 // their own identity cannot read, via --iam-policy-file. IAM cannot express
 // "role ⊆ caller". What the boundary removes is the capped role's own IAM
-// writes, account/organization/cross-account reach, and its means to act as
-// another role: even a role with AdministratorAccess attached, capped by this
-// boundary, cannot itself create a user, change a group's members, attach a
-// policy, delete a credential, edit its own boundary, read the organization,
-// assume a role, or pass a role to anything but EC2, and to EC2 only spawn's
-// own instance roles (the PassRole residual above).
+// writes, account/organization/cross-account reach, role assumption through
+// STS, and passing any role but spawn's instance roles to EC2: even a role
+// with AdministratorAccess attached, capped by this boundary, cannot itself
+// create a user, change a group's members, attach a policy, delete a
+// credential, edit its own boundary, read the organization, assume a role
+// through STS, or pass a role to anything but EC2, and to EC2 only spawn's own
+// instance roles (the PassRole residual above). It does not stop a capped
+// role running code under another role through a data-plane service (the
+// last residual above).
 //
 // A workload that passed its own roles (to SageMaker, Lambda, ECS, or to EC2
-// under another name) or assumed roles in the account, under an
+// under another name) or assumed roles through STS, under an
 // --iam-policy-file or --iam-managed-policies grant, is refused from schema 4.
 //
 // An account that needs a tighter ceiling launches with --instance-profile,
@@ -211,8 +229,9 @@ import (
 //     statement of its own, of spored-instance-role, spawn-instance-* and
 //     spawnd-role to EC2 only, and a Deny of sts:AssumeRole into any role
 //     (within the account too), sts:AssumeRoleWithWebIdentity,
-//     sts:AssumeRoleWithSAML, sts:GetWebIdentityToken and
-//     sts:GetDelegatedAccessToken. The Denies of schema 3 are unchanged.
+//     sts:AssumeRoleWithSAML, sts:GetWebIdentityToken,
+//     sts:GetDelegatedAccessToken, sts:GetFederationToken and
+//     sts:GetSessionToken. The Denies of schema 3 are unchanged.
 
 // spawnInstanceBoundaryName is the boundary policy's name at
 // sporedPolicyPath. It is referenced literally in the documented user
@@ -423,7 +442,9 @@ const spawnInstanceBoundaryDocument = `{
         "sts:AssumeRoleWithWebIdentity",
         "sts:AssumeRoleWithSAML",
         "sts:GetWebIdentityToken",
-        "sts:GetDelegatedAccessToken"
+        "sts:GetDelegatedAccessToken",
+        "sts:GetFederationToken",
+        "sts:GetSessionToken"
       ],
       "Resource": "*"
     }

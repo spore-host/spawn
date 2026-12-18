@@ -27,10 +27,13 @@ throttle, a 5xx or a timeout is a warning.
 allows every AWS service except IAM. From IAM it allows only reads, the policy
 simulator, creating a service-linked role, and passing spawn's own instance
 roles (`spored-instance-role`, `spawn-instance-*` and `spawnd-role`) to EC2.
-It denies assuming a role, in the account or any other. So an instance's role
-can't itself change users, groups, roles, policies or credentials, hand any
-other role to a service, or take up another role, whatever policy it
-carries. A newer spawn can change the boundary. When it does, doctor
+It denies assuming a role through STS, in the account or any other. So an
+instance's role can't itself change users, groups, roles, policies or
+credentials, assume a role through STS, or pass any role but spawn's own
+instance roles to EC2, whatever policy it carries. Other AWS services stay
+open to it, so what it can reach through them, such as code it starts
+under another role, depends on the policy it carries. A newer spawn can
+change the boundary. When it does, doctor
 reports the account's boundary as differing from this spawn's, and an
 administrator re-runs `spawn setup-account` to update it. Launches never
 update it. If the account's boundary came from a spawn newer than yours,
