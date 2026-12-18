@@ -61,18 +61,23 @@
 // lacks the lease actions is the normal case today, and every CLI
 // invocation is a new process, so even a once-per-process warning would be
 // a warning on every launch. `spawn doctor` reports it instead ("idle
-// teardown", Probe). An identity refused one region's table, or that could
-// not reach it, is not asked about that table again in the same process, so a pool of a hundred
+// teardown", Probe). An identity refused one region's table is not asked
+// about that table again in the same process, so a pool of a hundred
 // workers waits for the lease at most once; a refusal of one table (an SCP
 // that denies us-east-1, say) does not stop the marks in another
-// (spawn#1672). What a user does see is a long wait, and its end: when a
+// (spawn#1672). A table it could not reach is not asked about again for
+// unreachableFor (below). What a user does see is a long wait, and its end: when a
 // teardown really holds the lease, a mark waits (up to lifecycle's 10
 // minutes), after waitNotice it says why on stderr, and if the teardown
 // still holds it then, the command fails with ErrTeardownRunning.
 //
 // Each call to a table is bounded by callTimeout, and a table that could
 // not be reached in it, or at all (a dial or DNS failure), is not asked
-// about again in the process either (spawn#1743). A launch marks the global
+// about again for unreachableFor (spawn#1743). Unlike a refusal, which is
+// the identity's IAM and lasts the process, that may pass: a long-lived
+// process (an MCP server, an embedding of pkg/launcher) tries the table
+// again once the window is over, so one passing blip does not leave every
+// later launch unfenced until it restarts. A launch marks the global
 // scope's table in ControlRegion from any region, and a host with no route
 // there (a nested spore's head on a private subnet with only its own
 // region's endpoints) would otherwise wait the SDK's three attempts at its
@@ -290,9 +295,15 @@ const cacheFor = time.Hour
 // callTimeout bounds each call a mark makes to a lease table (one
 // TransactWriteItems, CreateTable or DescribeTable, with the SDK's retries
 // inside it): a mark that cannot reach a table gives up on it in this long,
-// and the process does not try that table again (unreachable). A reachable
-// table answers in well under a second. A variable for tests.
+// and the process does not try that table again for unreachableFor
+// (unreachable). A reachable table answers in well under a second. A
+// variable for tests.
 var callTimeout = 5 * time.Second
+
+// unreachableFor is how long a table a mark could not reach is not tried
+// again (failUnreachable). A one-shot CLI is over well inside it, so it pays
+// callTimeout once; a long-lived process pays it at most once per window.
+const unreachableFor = 10 * time.Minute
 
 // waitNotice is how long a mark waits on the lease before it tells the user
 // on stderr. Creating the table on a region's first mark takes a few seconds
@@ -313,11 +324,14 @@ type marker struct {
 	debugf func(format string, args ...any)
 	now    func() time.Time
 	sleep  func(ctx context.Context, d time.Duration) error
-	// refused: the tables (by region) an identity was refused, or could not
-	// reach (unreachable); none is asked again this process. refusedAll: no
-	// table is (a test binary, or a refusal that names no table).
+	// refused: the tables (by region) an identity was refused; none is asked
+	// again this process. refusedAll: no table is (a test binary, or a
+	// refusal that names no table).
 	refused    map[string]bool
 	refusedAll bool
+	// unreachable: the tables (by region) a mark could not reach, each with
+	// when it may be tried again (unreachableFor). Never refusedAll.
+	unreachable map[string]time.Time
 	// logged: the failures logged, by kind and table region (failKey).
 	logged map[string]bool
 	// loggedGlobal: the skip of an unreachable global scope was logged.
@@ -342,16 +356,17 @@ type caller struct {
 
 func newMarker() *marker {
 	return &marker{
-		factory:   defaultFactory,
-		out:       os.Stderr,
-		debugf:    log.Printf,
-		now:       time.Now,
-		refused:   map[string]bool{},
-		logged:    map[string]bool{},
-		marked:    map[string]time.Time{},
-		held:      map[string]error{},
-		accountOf: defaultAccountOf,
-		accounts:  map[string]caller{},
+		factory:     defaultFactory,
+		out:         os.Stderr,
+		debugf:      log.Printf,
+		now:         time.Now,
+		refused:     map[string]bool{},
+		unreachable: map[string]time.Time{},
+		logged:      map[string]bool{},
+		marked:      map[string]time.Time{},
+		held:        map[string]error{},
+		accountOf:   defaultAccountOf,
+		accounts:    map[string]caller{},
 	}
 }
 
@@ -416,6 +431,7 @@ func Override(f Factory, out io.Writer, debugf func(format string, args ...any))
 	}
 	std.refused, std.refusedAll, std.logged, std.loggedGlobal = map[string]bool{}, false, map[string]bool{}, false
 	std.marked, std.accounts, std.held = map[string]time.Time{}, map[string]caller{}, map[string]error{}
+	std.unreachable = map[string]time.Time{}
 	return func() {
 		std.mu.Lock()
 		defer std.mu.Unlock()
@@ -623,7 +639,7 @@ func (m *marker) mark(ctx context.Context, cfg aws.Config, scopes ...string) err
 	now := m.now()
 	var todo []string
 	for _, s := range scopes {
-		if s == "" || m.refused[tableRegion(s)] {
+		if s == "" || m.skippedLocked(tableRegion(s), now) {
 			continue
 		}
 		if t, ok := m.marked[who+"|"+s]; ok && who != "" && now.Sub(t) < cacheFor {
@@ -678,8 +694,8 @@ func (m *marker) mark(ctx context.Context, cfg aws.Config, scopes ...string) err
 		return nil
 	}
 	for _, s := range todo {
-		if m.isRefused(tableRegion(s)) {
-			continue // refused earlier in this mark (a region's scope and global share us-east-1)
+		if m.isSkipped(tableRegion(s)) {
+			continue // refused or unreachable earlier in this mark (a region's scope and global share us-east-1)
 		}
 		key := who + "|" + s
 		held := m.heldError(who, key)
@@ -823,17 +839,25 @@ func (m *marker) caller(ctx context.Context, cfg aws.Config, who string) (caller
 	return id, true
 }
 
-// isRefused reports whether region's table was refused this process.
-func (m *marker) isRefused(region string) bool {
+// isSkipped reports whether region's table is not to be asked now: it was
+// refused this process, or could not be reached within the last
+// unreachableFor.
+func (m *marker) isSkipped(region string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.refusedAll || m.refused[region]
+	return m.skippedLocked(region, m.now())
+}
+
+// skippedLocked is isSkipped at now, with m.mu held.
+func (m *marker) skippedLocked(region string, now time.Time) bool {
+	return m.refusedAll || m.refused[region] || now.Before(m.unreachable[region])
 }
 
 // fail records a failed mark of scope ("" when the failure names no scope
 // or table): nothing the user sees, one diagnostic log line per kind of
-// failure and table region per process (failureLine), and no more marks of
-// that table after a refusal. A teardown that made the mark give up is the
+// failure and table region per process (failureLine), no more marks of
+// that table after a refusal, and none for unreachableFor after it could
+// not be reached. A teardown that made the mark give up is the
 // error it returns, for the caller to refuse its create with; any other
 // kind is nil, other tables are still marked, and the create goes on.
 func (m *marker) fail(scope string, err error) error {
@@ -848,12 +872,15 @@ func (m *marker) fail(scope string, err error) error {
 		region = tableRegion(scope)
 	}
 	kind := failureKind(err)
-	if kind == failRefusal || kind == failUnreachable {
-		if region == "" {
-			m.refusedAll = true
-		} else {
-			m.refused[region] = true
-		}
+	switch {
+	case kind == failRefusal && region == "":
+		m.refusedAll = true
+	case kind == failRefusal:
+		m.refused[region] = true
+	case kind == failUnreachable && region != "":
+		// Passing, unlike a refusal: tried again after the window, and
+		// never every table at once.
+		m.unreachable[region] = m.now().Add(unreachableFor)
 	}
 	var terr error
 	var we *lifecycle.WaitError
@@ -875,7 +902,7 @@ const (
 	failClosing  = "closing"  // the table was being deleted all through the wait
 	failWait     = "wait"     // the wait ran out on anything else (a table transition, contention)
 	// failUnreachable: the table could not be reached in callTimeout, or at
-	// all (unreachableError); not asked again this process.
+	// all (unreachableError); not asked again for unreachableFor.
 	failUnreachable = "unreachable"
 	failOther       = "other" // throttling, a 5xx, ...
 )
@@ -952,9 +979,9 @@ func failureLine(kind, scope string, err error) string {
 			"the next create tries again. (%s)", where(scope), err, table)
 	case failUnreachable:
 		return fmt.Sprintf("lifecyclemark: could not reach the lease for %s within %s: %v. The create goes on unmarked and not fenced "+
-			"from a teardown, and this process does not try that table again: a host with no route to it (a private subnet with "+
-			"only its own region's endpoints, say) would otherwise wait on it at every create. (%s)",
-			where(scope), callTimeout, err, table)
+			"from a teardown, and this process does not try that table again for %s: a host with no route to it (a private subnet "+
+			"with only its own region's endpoints, say) would otherwise wait on it at every create. (%s)",
+			where(scope), callTimeout, err, unreachableFor, table)
 	}
 	return fmt.Sprintf("lifecyclemark: could not mark spawn active in %s: %v. The create goes on unmarked and not fenced from a teardown; "+
 		"the next create tries again. (%s)", where(scope), err, table)

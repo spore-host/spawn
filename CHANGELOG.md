@@ -72,6 +72,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     refused while any `REAPER_REGIONS` region had no lease mark. Now it
     waits only for a region whose lease can't be read, and for the global
     scope's verdict.
+  - **A lease table that can't be reached no longer stalls every launch.**
+    A launch now marks the global scope's table in us-east-1 from any
+    region. A host with no route there (a nested spore's head on a private
+    subnet with only its own region's endpoints) waited about 90 s on every
+    launch: the SDK's three attempts at its 30 s connect timeout. Each call
+    a mark makes is now bounded at 5 s. A table that can't be reached in
+    that time isn't tried again for 10 minutes, so a one-shot CLI pays it
+    once and a long-lived process at most once per 10 minutes. The launch
+    goes on unmarked, as on any other failed mark. A refused table is still
+    skipped for the rest of the process.
   - **`spawn setup-account`, `spawn doctor` and the docs no longer promise
     that an account is never torn down when its users can't write the
     lease.** `setup-account` marks the global scope, so the account is judged
