@@ -11,26 +11,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The permissions boundary's IAM ceiling is now an allowlist.** The boundary
   that caps every role spawn creates (`spore-host/spawn-instance-boundary`,
-  now schema 2) allows every service but IAM, and from IAM only reads
+  now schema 3) allows every service but IAM, and from IAM only reads
   (`iam:Get*`, `iam:List*`, the policy simulator, the credential and
   last-accessed reports), `iam:PassRole` and `iam:CreateServiceLinkedRole`.
   Every other IAM action is outside it, so a capped role cannot make it
   whatever policy is written onto the role. Before, the ceiling allowed `*`
   and denied an enumerated list of IAM writes. The explicit Denies of IAM
   administration, `organizations:*`, `account:*` and cross-account
-  `sts:AssumeRole` are unchanged. Nothing spawn itself runs on an instance
-  needs an IAM write, so launches, tasks, pools, pipelines, nested spawn and
-  detached sweeps behave as before. A workload whose `--iam-policy-file`
-  granted it an IAM write is now refused that write; launch it with
-  `--instance-profile` naming a profile an administrator manages.
-  **An administrator must re-run `spawn setup-account` in each account** to
-  roll it out. It writes the new document as the boundary's default version,
-  pruning the oldest version first if the policy already has five, and every
-  existing role is capped by it at once, because a role names its boundary by
-  ARN. Until then the account keeps the old boundary: launches do not upgrade
-  it, and `spawn doctor` and `spawn launch --dry-run` report it as differing
-  from this spawn's. The policy's Description keeps the schema it was created
-  at, because IAM cannot change a Description.
+  `sts:AssumeRole` are unchanged, and `sts:AssumeRoot` is now denied too.
+  Nothing spawn itself runs on an instance needs an IAM write, so launches,
+  tasks, pools, pipelines, nested spawn and detached sweeps behave as before.
+- **What a capped role loses is any IAM write it was granted**, however it
+  was granted: by `--iam-policy-file`, by a policy attached with
+  `--iam-managed-policies`, or by an existing role named with `--iam-role`,
+  which spawn moves onto the boundary before it uses it. Launch such a
+  workload with `--instance-profile`, naming a profile an administrator
+  manages; spawn does not touch its role.
+- **An administrator must re-run `spawn setup-account` in each account** to
+  roll the new boundary out. It writes the new document as the boundary's
+  default version, pruning the oldest version first if the policy already has
+  five, and every existing role is capped by it at once, because a role names
+  its boundary by ARN. Until then the account keeps the old boundary:
+  launches do not upgrade it, and `spawn doctor` and `spawn launch --dry-run`
+  report it as differing from this spawn's. The policy's Description keeps
+  the schema it was created at, because IAM cannot change a Description.
+- **`spawn setup-account` no longer replaces a newer boundary with an older
+  one.** The boundary's document now declares its schema, and a spawn that
+  finds a newer schema deployed leaves it as it is and says so; `spawn doctor`
+  and `spawn launch --dry-run` report it as newer than this spawn's, not as
+  one to update. Spawn releases before this one cannot tell, so run
+  `spawn setup-account` from this release or later. Hand edits to the
+  boundary still do not last: `spawn setup-account` replaces any document
+  that is not spawn's.
 
 - **The test-only `github.com/go-chi/chi/v5` requirement is raised from v5.3.2
   to v5.5.0** (#1715), for GO-2026-6823 and GO-2026-6824. chi reaches spawn

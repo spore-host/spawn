@@ -31,6 +31,10 @@ type BoundaryStatus struct {
 	// Unread says why. A Description cannot say: IAM fixes it at create.
 	Matches *bool
 	Unread  string
+	// Schema is the schema the default version's document declares
+	// (boundaryDocumentSchema); 0 when it declares none (schema 1, or a
+	// document no spawn wrote) or could not be read.
+	Schema int
 	// Partition is the caller's partition. The ARN is the launch's own
 	// (spawnInstanceBoundaryARN), which is built in the aws partition only
 	// (spore-host/spawn#1701), so the two never diverge; outside it,
@@ -45,6 +49,13 @@ const ForeignPartitionIssue = "spore-host/spawn#1701"
 // Current reports whether the deployed boundary is known to be this
 // spawn's.
 func (s BoundaryStatus) Current() bool { return s.Exists && s.Matches != nil && *s.Matches }
+
+// Newer reports whether the deployed boundary is not this spawn's and
+// declares a newer schema: a newer spawn wrote it, and this spawn's
+// `spawn setup-account` leaves it as it is (EnsureSpawnInstanceBoundary).
+func (s BoundaryStatus) Newer() bool {
+	return s.Exists && s.Matches != nil && !*s.Matches && s.Schema > spawnInstanceBoundarySchema
+}
 
 // accountSetupIAM is the IAM the account-setup reads make.
 type accountSetupIAM interface {
@@ -112,6 +123,7 @@ func boundaryStatus(ctx context.Context, api accountSetupIAM, account string) (B
 	}
 	matches := samePolicyDocument(aws.ToString(gv.PolicyVersion.Document), spawnInstanceBoundaryDocument)
 	s.Matches = &matches
+	s.Schema, _ = boundaryDocumentSchema(aws.ToString(gv.PolicyVersion.Document))
 	return s, nil
 }
 

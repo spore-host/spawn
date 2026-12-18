@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -84,16 +85,16 @@ func noSuchEntity(msg string) error {
 	return &types.NoSuchEntityException{Message: aws.String(msg)}
 }
 
+// defaultVersion is the version marked default, or "" when none is: as in
+// IAM, only SetAsDefault (or the create) makes a version the default, and the
+// newest version is not the default by being newest.
 func (f *boundaryFake) defaultVersion() string {
 	for _, v := range f.versions {
 		if v.IsDefaultVersion {
 			return aws.ToString(v.VersionId)
 		}
 	}
-	if len(f.versions) > 0 {
-		return aws.ToString(f.versions[len(f.versions)-1].VersionId)
-	}
-	return "v1"
+	return ""
 }
 
 func (f *boundaryFake) GetPolicy(_ context.Context, _ *iam.GetPolicyInput, _ ...func(*iam.Options)) (*iam.GetPolicyOutput, error) {
@@ -104,7 +105,11 @@ func (f *boundaryFake) GetPolicy(_ context.Context, _ *iam.GetPolicyInput, _ ...
 	if !f.policyExists {
 		return nil, noSuchEntity("policy not found")
 	}
-	return &iam.GetPolicyOutput{Policy: &types.Policy{DefaultVersionId: aws.String(f.defaultVersion())}}, nil
+	pol := &types.Policy{}
+	if d := f.defaultVersion(); d != "" {
+		pol.DefaultVersionId = aws.String(d)
+	}
+	return &iam.GetPolicyOutput{Policy: pol}, nil
 }
 
 func (f *boundaryFake) GetPolicyVersion(_ context.Context, in *iam.GetPolicyVersionInput, _ ...func(*iam.Options)) (*iam.GetPolicyVersionOutput, error) {
@@ -136,8 +141,12 @@ func (f *boundaryFake) CreatePolicyVersion(_ context.Context, in *iam.CreatePoli
 		return nil, &smithy.GenericAPIError{Code: "LimitExceeded", Message: "five versions"}
 	}
 	id := "v" + itoa(policyVersionNum(f.highestVersion())+1)
-	for i := range f.versions {
-		f.versions[i].IsDefaultVersion = false
+	// IAM moves the default only when asked: without SetAsDefault the new
+	// version is stored and the old default stays in force.
+	if in.SetAsDefault {
+		for i := range f.versions {
+			f.versions[i].IsDefaultVersion = false
+		}
 	}
 	f.versions = append(f.versions, types.PolicyVersion{VersionId: aws.String(id), IsDefaultVersion: in.SetAsDefault})
 	f.docs[id] = aws.ToString(in.PolicyDocument)
@@ -394,7 +403,8 @@ func TestSpawnInstanceBoundaryDocument_Golden(t *testing.T) {
 	if pol.Version != "2012-10-17" {
 		t.Errorf("Version %q", pol.Version)
 	}
-	ceiling, iamAllowlist, denyIAM, denyOrg, denyAccount, denyAssume := false, false, false, false, false, false
+	ceiling, iamAllowlist, denyIAM, denyOrg, denyAccount, denyAssume, denyRoot := false, false, false, false, false, false, false
+	ceilingSid := fmt.Sprintf("%s%dCeilingEveryServiceButIAM", boundarySchemaSidPrefix, spawnInstanceBoundarySchema)
 	for _, st := range pol.Statement {
 		for _, r := range asStrings(st.Resource) {
 			if strings.Contains(r, "${") {
@@ -402,7 +412,7 @@ func TestSpawnInstanceBoundaryDocument_Golden(t *testing.T) {
 			}
 		}
 		switch st.Sid {
-		case "AllowEveryServiceButIAMAsTheCeiling":
+		case ceilingSid:
 			// Broad for every service but IAM (schema 2): NotAction iam:*,
 			// never Action "*", which would put IAM's writes back under it.
 			na := asStrings(st.NotAction)
@@ -428,6 +438,9 @@ func TestSpawnInstanceBoundaryDocument_Golden(t *testing.T) {
 			denyOrg = st.Effect == "Deny"
 		case "DenyAccountManagement":
 			denyAccount = st.Effect == "Deny"
+		case "DenyAssumeRoot":
+			denyRoot = st.Effect == "Deny" && len(asStrings(st.Action)) == 1 && asStrings(st.Action)[0] == "sts:AssumeRoot" &&
+				st.Condition == nil
 		case "DenyCrossAccountAssumeRole":
 			denyAssume = st.Effect == "Deny"
 			// aws:ResourceAccount is a global key, valid on sts:AssumeRole, and
@@ -448,8 +461,8 @@ func TestSpawnInstanceBoundaryDocument_Golden(t *testing.T) {
 	if !iamAllowlist {
 		t.Error("the boundary has no IAM allowlist statement")
 	}
-	if !denyIAM || !denyOrg || !denyAccount || !denyAssume {
-		t.Errorf("a Deny is missing (iam %v, org %v, account %v, assume %v)", denyIAM, denyOrg, denyAccount, denyAssume)
+	if !denyIAM || !denyOrg || !denyAccount || !denyAssume || !denyRoot {
+		t.Errorf("a Deny is missing (iam %v, org %v, account %v, assume %v, assume root %v)", denyIAM, denyOrg, denyAccount, denyAssume, denyRoot)
 	}
 }
 
@@ -652,21 +665,37 @@ func TestSpawnInstanceBoundaryKeepsTheOtherServicesAndTheirDenies(t *testing.T) 
 		}
 	}
 
-	// sts:AssumeRole, decided in a request: into another account it is
-	// denied; within the account it is not (a residual, for the owner).
+	// STS, decided in a request, within the account and into another:
+	// sts:AssumeRole is denied into another account and not within it (a
+	// residual, for the owner); sts:AssumeRoot is denied in both; and the two
+	// token actions the Residual section leaves open are allowed in both, so
+	// a change to either is a deliberate one.
 	const own, other = "111122223333", "444455556666"
-	assume := func(resourceAccount string) boundaryVerdict {
-		req := evalRequest{action: "sts:AssumeRole", resource: "arn:aws:iam::" + resourceAccount + ":role/r",
+	sts := func(action, resourceAccount string) boundaryVerdict {
+		req := evalRequest{action: action, resource: "arn:aws:iam::" + resourceAccount + ":role/r",
 			single: map[string]string{"aws:principalaccount": own, "aws:resourceaccount": resourceAccount}}
 		return boundaryDecide(t, stmts, req.action, func(st policyStatement) bool {
 			return conditionHolds(t, st["Condition"].(map[string]interface{}), req)
 		})
 	}
-	if v := assume(other); v != boundaryExplicitDeny {
-		t.Errorf("sts:AssumeRole into another account is %s; DenyCrossAccountAssumeRole must refuse it", v)
-	}
-	if v := assume(own); v != boundaryAllowed {
-		t.Errorf("sts:AssumeRole within the account is %s; the documented residual is that it is allowed", v)
+	for _, c := range []struct {
+		action, account string
+		want            boundaryVerdict
+		why             string
+	}{
+		{"sts:AssumeRole", other, boundaryExplicitDeny, "DenyCrossAccountAssumeRole must refuse it"},
+		{"sts:AssumeRole", own, boundaryAllowed, "the documented residual is that it is allowed"},
+		{"sts:AssumeRoot", other, boundaryExplicitDeny, "DenyAssumeRoot must refuse it"},
+		{"sts:AssumeRoot", own, boundaryExplicitDeny, "DenyAssumeRoot must refuse it"},
+		{"sts:GetWebIdentityToken", other, boundaryAllowed, "the documented residual is that it is allowed (open, for the owner)"},
+		{"sts:GetWebIdentityToken", own, boundaryAllowed, "the documented residual is that it is allowed (open, for the owner)"},
+		{"sts:GetDelegatedAccessToken", other, boundaryAllowed, "the documented residual is that it is allowed (open, for the owner)"},
+		{"sts:GetDelegatedAccessToken", own, boundaryAllowed, "the documented residual is that it is allowed (open, for the owner)"},
+	} {
+		where := map[bool]string{true: "within the account", false: "into another account"}[c.account == own]
+		if v := sts(c.action, c.account); v != c.want {
+			t.Errorf("%s %s is %s; %s", c.action, where, v, c.why)
+		}
 	}
 }
 
@@ -754,6 +783,7 @@ func TestSpawnInstanceBoundaryAllowsTheIAMGrantsOfTheRolesItCaps(t *testing.T) {
 		"spawn-instance-* (spored baseline)":        (&Client{}).sporedBaselinePolicyDoc(),
 		"spored-instance-role":                      sporedDCVRolePolicy,
 		"spawn-instance-nested-* (nested spawn)":    nestedSpawnPolicyDoc(),
+		"spawn-instance-nested-* (nested baseline)": (&Client{}).nestedSpawnBaselinePolicyDoc(),
 		"spawn-instance-app":                        app,
 		"SpawnSweepCrossAccountRole":                sweep,
 		"task role (taskiam.TaskRunPolicyFor)":      taskiam.TaskRunPolicyFor([]string{"in"}, []string{"out"}, "results", []string{"rw"}, "staging"),
@@ -841,5 +871,161 @@ func TestSpawnInstanceBoundaryFitsTheManagedPolicyLimit(t *testing.T) {
 	}
 	if n > 6144 {
 		t.Errorf("the boundary is %d characters without whitespace; IAM's managed-policy limit is 6,144", n)
+	}
+}
+
+// boundaryIAMAllowlist is the boundary's IAM allowlist, pinned, each action
+// with why a capped role may make it. It is written down here, not read from
+// the document, so that adding an action — one with an SDK operation, which
+// TestSpawnInstanceBoundaryDeniesEveryOtherIAMOperation would also judge, or a
+// permission-only one, which no SDK enumeration can see — fails until it is
+// added here with its reason.
+var boundaryIAMAllowlist = map[string]string{
+	"iam:Get*":                               "read-only (iam:GetContextKeysFor* among them)",
+	"iam:List*":                              "read-only",
+	"iam:SimulatePrincipalPolicy":            "a read-only evaluation (spawn doctor, spawn launch --dry-run)",
+	"iam:SimulateCustomPolicy":               "a read-only evaluation",
+	"iam:GenerateCredentialReport":           "starts a report a Get* call reads; changes nothing",
+	"iam:GenerateServiceLastAccessedDetails": "starts a report a Get* call reads; changes nothing",
+	"iam:PassRole":                           "the nested-spawn and sweep roles pass spawn's roles to EC2",
+	"iam:CreateServiceLinkedRole":            "an account's first FSx data-repository association and first Spot launch",
+}
+
+// The boundary's Allows are exactly two: the ceiling of every service but
+// IAM, and the pinned IAM allowlist, both on "*" and unconditioned. Any other
+// Allow, or any change to either, fails here.
+func TestSpawnInstanceBoundaryIAMAllowlistIsPinned(t *testing.T) {
+	ceilingSid := fmt.Sprintf("%s%dCeilingEveryServiceButIAM", boundarySchemaSidPrefix, spawnInstanceBoundarySchema)
+	sawCeiling, sawAllowlist := false, false
+	for _, st := range parsePolicy(t, "the boundary", spawnInstanceBoundaryDocument) {
+		if st["Effect"] != "Allow" {
+			continue
+		}
+		sid, _ := st["Sid"].(string)
+		if _, ok := st["Condition"]; ok {
+			t.Errorf("Allow %s has a Condition; the boundary's Allows are unconditioned", sid)
+		}
+		if res := asStrings(st["Resource"]); len(res) != 1 || res[0] != "*" {
+			t.Errorf("Allow %s has Resource %v, want \"*\"", sid, st["Resource"])
+		}
+		switch sid {
+		case ceilingSid:
+			sawCeiling = true
+			if na := asStrings(st["NotAction"]); st["Action"] != nil || len(na) != 1 || na[0] != "iam:*" {
+				t.Errorf("the ceiling is Action %v NotAction %v, want exactly NotAction [\"iam:*\"]", st["Action"], st["NotAction"])
+			}
+		case "AllowIAMReadsAndTheCallsSpawnRolesMake":
+			sawAllowlist = true
+			if _, ok := st["NotAction"]; ok {
+				t.Error("the IAM allowlist uses NotAction")
+			}
+			got := map[string]bool{}
+			for _, a := range asStrings(st["Action"]) {
+				got[a] = true
+				if _, ok := boundaryIAMAllowlist[a]; !ok {
+					t.Errorf("the IAM allowlist admits %s, which is not pinned: if a capped role needs it, add it to "+
+						"boundaryIAMAllowlist with the reason, and to the Shape comment", a)
+				}
+			}
+			for a := range boundaryIAMAllowlist {
+				if !got[a] {
+					t.Errorf("the IAM allowlist no longer admits %s (pinned: %s)", a, boundaryIAMAllowlist[a])
+				}
+			}
+		default:
+			t.Errorf("Allow %s is neither the ceiling nor the IAM allowlist; the boundary has exactly those two", sid)
+		}
+	}
+	if !sawCeiling || !sawAllowlist {
+		t.Errorf("the boundary lacks the ceiling (%v) or the IAM allowlist (%v)", sawCeiling, sawAllowlist)
+	}
+}
+
+// The document declares its schema, the number spawnInstanceBoundarySchema
+// says, where IAM keeps it (the ceiling's Sid); schema 1 declares none; and
+// the reading works on the URL-encoded form GetPolicyVersion returns.
+func TestSpawnInstanceBoundaryDeclaresItsSchema(t *testing.T) {
+	if n, ok := boundaryDocumentSchema(spawnInstanceBoundaryDocument); !ok || n != spawnInstanceBoundarySchema {
+		t.Errorf("the document declares schema %d (%v); spawnInstanceBoundarySchema is %d: bump both together", n, ok, spawnInstanceBoundarySchema)
+	}
+	if n, ok := boundaryDocumentSchema(url.QueryEscape(spawnInstanceBoundaryDocument)); !ok || n != spawnInstanceBoundarySchema {
+		t.Errorf("the URL-encoded document declares %d (%v), want %d", n, ok, spawnInstanceBoundarySchema)
+	}
+	v1, err := os.ReadFile(filepath.Join("testdata", "spawn-instance-boundary.v1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, ok := boundaryDocumentSchema(string(v1)); ok {
+		t.Errorf("schema 1 declares schema %d; it declares none", n)
+	}
+	for doc, want := range map[string]int{
+		`{"Statement":{"Sid":"BoundarySchema7CeilingX","Effect":"Allow","NotAction":"iam:*","Resource":"*"}}`: 7,
+		`{"Statement":[{"Sid":"BoundarySchema4Ceiling"},{"Sid":"BoundarySchema12Other"}]}`:                    12,
+		`{"Statement":[{"Sid":"BoundarySchema0Ceiling"},{"Sid":"BoundarySchemaXCeiling"}]}`:                   0,
+		`not json`: 0,
+	} {
+		if n, _ := boundaryDocumentSchema(doc); n != want {
+			t.Errorf("boundaryDocumentSchema(%s) = %d, want %d", doc, n, want)
+		}
+	}
+}
+
+// newerBoundaryDocument is this spawn's document as a newer spawn would
+// write it: one schema up, and different.
+func newerBoundaryDocument(t *testing.T) string {
+	t.Helper()
+	mine := fmt.Sprintf("%s%dCeiling", boundarySchemaSidPrefix, spawnInstanceBoundarySchema)
+	newer := fmt.Sprintf("%s%dCeiling", boundarySchemaSidPrefix, spawnInstanceBoundarySchema+1)
+	if !strings.Contains(spawnInstanceBoundaryDocument, mine) {
+		t.Fatalf("the document has no %s Sid", mine)
+	}
+	return strings.Replace(spawnInstanceBoundaryDocument, mine, newer, 1)
+}
+
+// No downgrade: setup-account leaves a boundary a newer spawn wrote as it is,
+// writing, pruning and deleting nothing, and says so; spawn doctor and spawn
+// launch --dry-run read it as newer, not as one to replace.
+func TestSpawnInstanceBoundaryRefusesToReplaceANewerSchema(t *testing.T) {
+	newer := newerBoundaryDocument(t)
+	f := newBoundaryFake()
+	f.policyExists = true
+	f.versions = []types.PolicyVersion{
+		{VersionId: aws.String("v1")}, {VersionId: aws.String("v2")}, {VersionId: aws.String("v3")},
+		{VersionId: aws.String("v4")}, {VersionId: aws.String("v5"), IsDefaultVersion: true},
+	}
+	for _, id := range []string{"v1", "v2", "v3", "v4"} {
+		f.docs[id] = spawnInstanceBoundaryDocument
+	}
+	f.docs["v5"] = url.QueryEscape(newer) // as GetPolicyVersion returns it
+	var warned []string
+	out, err := EnsureSpawnInstanceBoundary(context.Background(), f, testAccount, func(s string) { warned = append(warned, s) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.Newer || out.Updated || out.Unchanged || out.Pruned != 0 || out.DeployedSchema != spawnInstanceBoundarySchema+1 {
+		t.Errorf("a newer boundary: %+v; want Newer at schema %d, nothing written", out, spawnInstanceBoundarySchema+1)
+	}
+	for _, c := range f.calls {
+		if c == "CreatePolicyVersion" || strings.HasPrefix(c, "DeletePolicyVersion") {
+			t.Errorf("a newer boundary was written to (%s); calls %v", c, f.calls)
+		}
+	}
+	if f.defaultVersion() != "v5" || len(f.versions) != 5 {
+		t.Errorf("the newer boundary's versions changed: default %s, %d versions", f.defaultVersion(), len(f.versions))
+	}
+	if len(warned) != 1 || !strings.Contains(warned[0], "newer spawn") {
+		t.Errorf("warnings %q; want one saying a newer spawn wrote it", warned)
+	}
+
+	arn := spawnInstanceBoundaryARN(testAccount)
+	present := map[string]*types.Policy{arn: {DefaultVersionId: aws.String("v5")}}
+	s, err := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present, documents: map[string]string{arn: url.QueryEscape(newer)}}, testAccount)
+	if err != nil || !s.Newer() || s.Current() || s.Schema != spawnInstanceBoundarySchema+1 {
+		t.Errorf("a newer boundary reads as %+v (newer %v), %v; want newer, not current", s, s.Newer(), err)
+	}
+	// And the boundary this spawn writes is neither, nor is schema 1.
+	mine, _ := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present, documents: map[string]string{arn: spawnInstanceBoundaryDocument}}, testAccount)
+	if mine.Newer() || !mine.Current() || mine.Schema != spawnInstanceBoundarySchema {
+		t.Errorf("this spawn's boundary reads as %+v (newer %v); want current at schema %d", mine, mine.Newer(), spawnInstanceBoundarySchema)
 	}
 }

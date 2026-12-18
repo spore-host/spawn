@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -85,6 +86,37 @@ func TestSetupAccountCreatesTheBoundaryAndTheUserPolicy(t *testing.T) {
 	}
 	if !strings.Contains(out, "already current") {
 		t.Errorf("a re-run does not say it is current:\n%s", out)
+	}
+}
+
+// A boundary a newer spawn wrote is left as it is: setup-account writes no
+// version of it and says so, and still provisions the user lifecycle policy.
+func TestSetupAccountLeavesANewerBoundary(t *testing.T) {
+	f := testutil.NewIAMAccount(setupTestAccount)
+	boundary := spawnaws.SpawnInstanceBoundaryARN(setupTestAccount)
+	p := f.AddPolicy(boundary, 1, map[string]string{})
+	newer := spawnaws.SpawnInstanceBoundarySchema() + 1
+	p.Docs[p.Default] = fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{"Sid":"BoundarySchema%dCeilingEveryServiceButIAM",`+
+		`"Effect":"Allow","NotAction":"iam:*","Resource":"*"}]}`, newer)
+	out, err := runSetup(t, f, setupTestAccount, false, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Its document and versions are untouched (an older spawn may still add
+	// the spore.host tags it lacks: tags converge additively).
+	for _, c := range writes(f) {
+		if strings.HasSuffix(c, " "+boundary) && !strings.HasPrefix(c, "TagPolicy ") {
+			t.Errorf("setup-account wrote to the newer boundary: %s (writes %v)", c, writes(f))
+		}
+	}
+	if len(p.Versions) != 1 || !strings.Contains(p.Docs[p.Default], fmt.Sprintf("BoundarySchema%d", newer)) {
+		t.Errorf("the newer boundary was changed: versions %v, default %s", p.Versions, p.Docs[p.Default])
+	}
+	if !strings.Contains(out, fmt.Sprintf("it is schema v%d, newer than this spawn's", newer)) || !strings.Contains(out, "newer spawn") {
+		t.Errorf("setup-account does not say it left a newer boundary:\n%s", out)
+	}
+	if f.Policies[spawnaws.SpawnUserLifecyclePolicyARN(setupTestAccount)] == nil {
+		t.Error("setup-account stopped before the user lifecycle policy")
 	}
 }
 

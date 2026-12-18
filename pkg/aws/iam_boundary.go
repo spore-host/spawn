@@ -2,7 +2,10 @@ package aws
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,8 +27,9 @@ import (
 // permissions are the intersection of whatever is written onto it and this
 // boundary, so a caller who can write a role's policies — which spawn does by
 // design, with caller-chosen documents (--iam-policy-file, the task staging
-// policy, --iam-managed-policies) — still cannot give an instance a path to
-// IAM administration or to another account.
+// policy, --iam-managed-policies) — still cannot give the role itself IAM
+// writes, or a way into another account (Residual says what a role it passes
+// can do).
 //
 // Shape. A boundary that allows "*" is no containment; one that enumerates
 // only what spawn's own roles need breaks the user workloads that pass a broad
@@ -55,7 +59,10 @@ import (
 // or tag, and any IAM action AWS adds later. An enumerated Deny covers only the
 // writes it names, which is why the ceiling is no longer "*" plus Denies
 // (schema 2). TestSpawnInstanceBoundaryDeniesEveryOtherIAMOperation holds the
-// allowlist against every operation in the IAM SDK.
+// allowlist against every operation in the IAM SDK, and
+// TestSpawnInstanceBoundaryIAMAllowlistIsPinned pins its exact actions, so an
+// addition (an action with no SDK operation included) is a decision with a
+// reason, not an edit.
 //
 // No role this boundary caps needs an IAM write, so the allowlist has none
 // beyond PassRole and CreateServiceLinkedRole. spored and every feature role
@@ -80,26 +87,38 @@ import (
 //   - sts:AssumeRole into another account (aws:ResourceAccount !=
 //     aws:PrincipalAccount), so an instance cannot be used as a pivot into
 //     accounts the caller is trusted into.
+//   - sts:AssumeRoot (schema 3), which no spawn role calls. It acts from an
+//     organization's management or delegated-administrator account on a
+//     member account's root user, which no role spawn creates has a reason to
+//     reach.
 //
-// Residual (stated in the IAM reference). Two are open, for the owner to
-// decide:
+// Residual (stated in the IAM reference). Open, for the owner to decide:
 //
 //   - iam:PassRole is allowed on any role. The boundary does not narrow which
 //     role a capped role may pass; its identity policy alone does. The
 //     nested-spawn and sweep roles name spawn's own roles, but a caller-chosen
-//     --iam-policy-file may grant more.
+//     --iam-policy-file may grant more, and what a passed role does is capped
+//     by that role's own permissions, not by this boundary.
 //   - sts:AssumeRole within the account is allowed. Which same-account roles a
 //     capped role may assume is decided by those roles' trust policies alone.
+//   - sts:GetWebIdentityToken and sts:GetDelegatedAccessToken are allowed
+//     (under NotAction "iam:*"). No spawn role calls either; whether the
+//     boundary should deny them is not decided here.
 //
 // And one by design: within the boundary a caller can still grant an instance
 // data-plane access the caller does not hold themselves — e.g. S3 on a bucket
 // their own identity cannot read, via --iam-policy-file. IAM cannot express
-// "role ⊆ caller". What the boundary removes is IAM writes and
-// account/organization/cross-account reach: even a role with
-// AdministratorAccess attached, capped by this boundary, cannot create a user,
-// change a group's members, attach a policy, delete a credential, edit its own
-// boundary, or read the organization. An account that needs a tighter ceiling
-// narrows this policy's resources or launches with --instance-profile.
+// "role ⊆ caller". What the boundary removes is the capped role's own IAM
+// writes and account/organization/cross-account reach: even a role with
+// AdministratorAccess attached, capped by this boundary, cannot itself create a
+// user, change a group's members, attach a policy, delete a credential, edit
+// its own boundary, or read the organization. "Itself": a role it passes is
+// not capped by this boundary (the PassRole residual above).
+//
+// An account that needs a tighter ceiling launches with --instance-profile,
+// naming a profile an administrator manages. Editing this policy by hand does
+// not last: `spawn setup-account` treats any document other than spawn's as
+// drift and writes spawn's over it.
 //
 // No policy variable appears in a Resource (PutRolePolicy/CreatePolicy reject
 // them, #1069); the one variable, ${aws:PrincipalAccount}, is a Condition
@@ -113,16 +132,30 @@ import (
 // SetAsDefault, which the documented user baseline denies on this ARN, so only
 // an admin running `spawn setup-account` changes it. IAM caps a policy at five
 // versions; EnsureSpawnInstanceBoundary deletes the oldest non-default version
-// before adding one. spawnInstanceBoundarySchema is bumped whenever the
-// document changes. A deployed boundary is judged stale by its default
-// version's document, not by its schema: IAM fixes a policy's Description at
-// create, so the schema there is the one it was created at.
+// before adding one.
+//
+// The schema is carried in the document, as the ceiling statement's Sid
+// (boundarySchemaSidPrefix + "<n>" + ...), because that is the one place that
+// is both rewritable and readable with what every spawn identity already
+// holds: IAM fixes a policy's Description at create, and tags would need
+// iam:ListPolicyTags, which the documented user baseline does not grant on
+// this policy. From schema 3, EnsureSpawnInstanceBoundary will not replace a
+// boundary whose document declares a newer schema than its own, as the spored
+// grants refuse a newer schema (#1558): an older spawn's setup-account must
+// not quietly restore an older ceiling. A deployed boundary is current when
+// its default version's document is spawn's; when it is not, its declared
+// schema says whether it is older (setup-account upgrades it) or newer (this
+// spawn leaves it alone).
 //
 // History:
 //
-//  1. Allow "*", with an enumerated Deny of IAM administration.
+//  1. Allow "*", with an enumerated Deny of IAM administration. No schema
+//     marker: a document that declares none is treated as older.
 //  2. IAM is an allowlist: Allow NotAction "iam:*", plus IAM's reads and the
 //     IAM calls spawn's roles make. The Denies of schema 1 are unchanged.
+//     Never released: superseded by 3 in the same change.
+//  3. Schema 2, plus a Deny of sts:AssumeRoot and the schema marker in the
+//     ceiling's Sid.
 
 // spawnInstanceBoundaryName is the boundary policy's name at
 // sporedPolicyPath. It is referenced literally in the documented user
@@ -131,13 +164,60 @@ import (
 const spawnInstanceBoundaryName = "spawn-instance-boundary"
 
 // spawnInstanceBoundarySchema is the version of spawnInstanceBoundaryDocument.
-// Bump it whenever the document changes, add a line to the History above, and
-// update the golden in iam_boundary_test.go. It is carried in the Description
-// of a boundary this spawn creates. IAM fixes a Description at create, so a
-// boundary upgraded in place still shows the schema it was created at: whether
-// a deployed boundary is current is judged by its default version's document
-// (boundaryStatus, EnsureSpawnInstanceBoundary), never by this.
-const spawnInstanceBoundarySchema = 2
+// Bump it whenever the document changes, together with the number in the
+// ceiling statement's Sid (TestSpawnInstanceBoundaryDeclaresItsSchema), add a
+// line to the History above, and update the golden in iam_boundary_test.go.
+// It is also carried in the Description of a boundary this spawn creates, but
+// IAM fixes a Description at create, so a boundary upgraded in place still
+// shows the schema it was created at there: what a deployed boundary is, is
+// read from its document (boundaryDocumentSchema), never from its
+// Description.
+const spawnInstanceBoundarySchema = 3
+
+// SpawnInstanceBoundarySchema is the schema of the boundary this spawn
+// writes, for messages that compare it with a deployed one (spawn doctor).
+func SpawnInstanceBoundarySchema() int { return spawnInstanceBoundarySchema }
+
+// boundarySchemaSidPrefix starts the Sid of the statement that declares the
+// boundary document's schema: "BoundarySchema3Ceiling..." is schema 3.
+const boundarySchemaSidPrefix = "BoundarySchema"
+
+// boundarySchemaSid matches a Sid that declares a schema, and captures it.
+var boundarySchemaSid = regexp.MustCompile("^" + boundarySchemaSidPrefix + `([1-9][0-9]{0,5})[A-Z]`)
+
+// boundaryDocumentSchema is the schema a boundary document declares (the
+// highest, if more than one statement declares one), as IAM stores it
+// (URL-encoded) or as written. ok is false when it declares none: schema 1,
+// or a document no spawn wrote.
+func boundaryDocumentSchema(doc string) (schema int, ok bool) {
+	if d, err := url.QueryUnescape(doc); err == nil {
+		doc = d
+	}
+	var parsed struct {
+		Statement json.RawMessage
+	}
+	if json.Unmarshal([]byte(doc), &parsed) != nil {
+		return 0, false
+	}
+	var stmts []struct{ Sid string }
+	if json.Unmarshal(parsed.Statement, &stmts) != nil {
+		var one struct{ Sid string }
+		if json.Unmarshal(parsed.Statement, &one) != nil {
+			return 0, false
+		}
+		stmts = append(stmts, one)
+	}
+	for _, st := range stmts {
+		m := boundarySchemaSid.FindStringSubmatch(st.Sid)
+		if m == nil {
+			continue
+		}
+		if n, err := strconv.Atoi(m[1]); err == nil && n > schema {
+			schema, ok = n, true
+		}
+	}
+	return schema, ok
+}
 
 // spawnInstanceBoundaryDescription is the policy's Description; it carries the
 // schema the boundary was created at.
@@ -160,7 +240,7 @@ const spawnInstanceBoundaryDocument = `{
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "AllowEveryServiceButIAMAsTheCeiling",
+      "Sid": "BoundarySchema3CeilingEveryServiceButIAM",
       "Effect": "Allow",
       "NotAction": "iam:*",
       "Resource": "*"
@@ -257,6 +337,12 @@ const spawnInstanceBoundaryDocument = `{
           "aws:ResourceAccount": "${aws:PrincipalAccount}"
         }
       }
+    },
+    {
+      "Sid": "DenyAssumeRoot",
+      "Effect": "Deny",
+      "Action": "sts:AssumeRoot",
+      "Resource": "*"
     }
   ]
 }`
@@ -376,6 +462,11 @@ type BoundaryOutcome struct {
 	Pruned    int  // older versions deleted to stay under IAM's five-version cap
 	Unchanged bool // the deployed document already matched this spawn's
 	Tagged    bool // the existing boundary was given the spore.host tags it lacked (#1652)
+	// Newer: the deployed document declares a schema newer than this spawn's
+	// (DeployedSchema), so it was left as it is rather than replaced with an
+	// older ceiling.
+	Newer          bool
+	DeployedSchema int // the schema the deployed document declares; 0 when it declares none
 }
 
 // boundaryTags are the spawn-instance boundary's tags: the spore.host set with
@@ -435,9 +526,11 @@ func convergeBoundaryTags(ctx context.Context, api any, arn string, existing []t
 // which the documented user baseline denies on purpose.
 //
 // A new version is written only when the deployed default document differs
-// from this spawn's. IAM caps a policy at five versions, so before adding one
-// the oldest non-default version is deleted (SetAsDefault keeps the new one as
-// the default). SetAsDefault is set on CreatePolicyVersion, so no separate
+// from this spawn's and does not declare a newer schema: a newer one is left
+// as it is (Newer), so an older spawn's setup-account cannot replace a newer
+// ceiling with its own. IAM caps a policy at five versions, so before adding
+// one the oldest non-default version is deleted (SetAsDefault keeps the new one
+// as the default). SetAsDefault is set on CreatePolicyVersion, so no separate
 // SetDefaultPolicyVersion call is made.
 func EnsureSpawnInstanceBoundary(ctx context.Context, api BoundaryAdminAPI, account string, warn func(string)) (BoundaryOutcome, error) {
 	arn := spawnInstanceBoundaryARN(account)
@@ -480,8 +573,20 @@ func EnsureSpawnInstanceBoundary(ctx context.Context, api BoundaryAdminAPI, acco
 	if err != nil {
 		return out, fmt.Errorf("read the current version of the spawn permissions boundary %s: %w", arn, err)
 	}
-	if gv.PolicyVersion != nil && samePolicyDocument(aws.ToString(gv.PolicyVersion.Document), spawnInstanceBoundaryDocument) {
+	deployed := ""
+	if gv.PolicyVersion != nil {
+		deployed = aws.ToString(gv.PolicyVersion.Document)
+	}
+	out.DeployedSchema, _ = boundaryDocumentSchema(deployed)
+	if samePolicyDocument(deployed, spawnInstanceBoundaryDocument) {
 		out.Unchanged = true
+		return out, nil
+	}
+	if out.DeployedSchema > spawnInstanceBoundarySchema {
+		out.Newer = true
+		warn(fmt.Sprintf("the spawn permissions boundary %s is schema v%d, written by a newer spawn; this spawn writes v%d "+
+			"and will not replace it with an older ceiling. It is left as it is: run `spawn setup-account` from the newer "+
+			"spawn to manage it", arn, out.DeployedSchema, spawnInstanceBoundarySchema))
 		return out, nil
 	}
 

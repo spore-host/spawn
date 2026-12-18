@@ -53,6 +53,10 @@ var (
 	yes, no = true, false
 	setUp   = aws.BoundaryStatus{ARN: "arn:aws:iam::123456789012:policy/spore-host/spawn-instance-boundary", Exists: true, Matches: &yes}
 	noSetUp = aws.BoundaryStatus{ARN: "arn:aws:iam::123456789012:policy/spore-host/spawn-instance-boundary"}
+	// stale is a boundary an older spawn wrote; newerSetUp one a newer spawn
+	// wrote, which this spawn's setup-account leaves as it is.
+	stale      = aws.BoundaryStatus{ARN: setUp.ARN, Exists: true, Matches: &no}
+	newerSetUp = aws.BoundaryStatus{ARN: setUp.ARN, Exists: true, Matches: &no, Schema: aws.SpawnInstanceBoundarySchema() + 1}
 )
 
 // stubCreatable answers whether these credentials may create the boundary.
@@ -120,6 +124,22 @@ func TestDryRunUnreadableBoundaryWarns(t *testing.T) {
 	out, err := dryRunOn(t, aws.BoundaryStatus{}, errors.New("AccessDenied"), nil, false)
 	if err != nil || !strings.Contains(out, "⚠ permissions boundary: could not read it") {
 		t.Errorf("an unreadable boundary: %v\n%s", err, out)
+	}
+}
+
+// A boundary that is not this spawn's says which way it differs: an older
+// one is setup-account's to update, a newer one is not (this spawn's
+// setup-account leaves it as it is), so the dry run does not send the user
+// to setup-account for it. Neither blocks the launch.
+func TestDryRunTellsANewerBoundaryFromAnOlderOne(t *testing.T) {
+	out, err := dryRunOn(t, stale, nil, nil, false)
+	if err != nil || !strings.Contains(out, "differs from this spawn's; if an older spawn wrote it, an administrator runs `spawn setup-account`") {
+		t.Errorf("an older boundary: %v\n%s", err, out)
+	}
+	out, err = dryRunOn(t, newerSetUp, nil, nil, false)
+	if err != nil || !strings.Contains(out, "is newer than this spawn's") || !strings.Contains(out, "upgrade spawn") ||
+		strings.Contains(out, "differs from this spawn's") {
+		t.Errorf("a newer boundary: %v\n%s", err, out)
 	}
 }
 
@@ -462,6 +482,8 @@ func TestDryRunAndDoctorAgreeOnTheBoundary(t *testing.T) {
 		creatable *bool
 	}{
 		"aws, current":                         {setUp, nil},
+		"aws, older":                           {stale, nil},
+		"aws, newer":                           {newerSetUp, nil},
 		"aws, missing, may not create it":      {noSetUp, &no},
 		"aws, missing, cannot tell":            {noSetUp, nil},
 		"GovCloud, current":                    {gov(setUp), nil},

@@ -131,6 +131,20 @@ func TestBoundaryVerdict(t *testing.T) {
 	if d, err := boundaryVerdict(aws.BoundaryStatus{ARN: arn, Exists: true, Matches: &yes}, nil, nil, ""); err != nil || !strings.Contains(d, "current") {
 		t.Errorf("current: %q, %v", d, err)
 	}
+	// A boundary a newer spawn wrote is not one setup-account should replace:
+	// "newer than this spawn's", a warning that is not account setup.
+	newer := aws.BoundaryStatus{ARN: arn, Exists: true, Matches: &no, Schema: aws.SpawnInstanceBoundarySchema() + 1}
+	if d, err := boundaryVerdict(newer, nil, nil, ""); err == nil || errors.Is(err, ErrSetupMissing) ||
+		!strings.Contains(d, "newer than this spawn's") || !strings.Contains(err.Error(), "Upgrade spawn") {
+		t.Errorf("a newer boundary: %q, %v; want a newer-than warning that is not account setup", d, err)
+	}
+	// One that declares an older schema, or none, still differs.
+	for _, schema := range []int{0, aws.SpawnInstanceBoundarySchema() - 1} {
+		older := aws.BoundaryStatus{ARN: arn, Exists: true, Matches: &no, Schema: schema}
+		if d, err := boundaryVerdict(older, nil, nil, ""); !errors.Is(err, ErrSetupMissing) || d != "differs from this spawn's" {
+			t.Errorf("an older boundary (schema %d): %q, %v", schema, d, err)
+		}
+	}
 	// #1699 third review, finding 14: unknown is a warning, not a pass, and
 	// not account setup (nothing says it is missing).
 	if _, err := boundaryVerdict(aws.BoundaryStatus{ARN: arn, Exists: true, Unread: "its document could not be read"}, nil, nil, ""); err == nil ||
