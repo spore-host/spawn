@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **The permissions boundary now restricts `iam:PassRole` and
+  `sts:AssumeRole`.** The boundary that caps every role spawn creates
+  (`spore-host/spawn-instance-boundary`, now schema 4) allows `iam:PassRole`
+  only of spawn's own instance roles (`spored-instance-role`,
+  `spawn-instance-*` and `spawnd-role`), and only to EC2
+  (`iam:PassedToService` `ec2.amazonaws.com`). It denies `sts:AssumeRole`
+  into any role, in the capped role's own account as well as any other, and
+  denies `sts:AssumeRoleWithWebIdentity`, `sts:AssumeRoleWithSAML`,
+  `sts:GetWebIdentityToken` and `sts:GetDelegatedAccessToken`. Every role
+  spawn passes from a capped role is one of those, to EC2: nested spawn
+  passes `spored-instance-role` and its own role to a child, and the
+  detached-sweep role passes `spored-instance-role`, `spawnd-role` and
+  `spawn-instance-*` roles to a member. No spawn role assumes a role. So
+  launches, tasks, pools, pipelines, nested spawn and detached sweeps behave
+  as before. The other Denies are unchanged.
+- **A workload whose own policy let it pass a role, or assume one, is now
+  refused that**, however the grant reached the role: by `--iam-policy-file`,
+  by a policy attached with `--iam-managed-policies`, or by an existing role
+  named with `--iam-role`. That covers passing a role to SageMaker, Lambda,
+  ECS or any service but EC2, passing a role outside spawn's names to EC2,
+  and assuming any role. Launch such a workload with `--instance-profile`,
+  naming a profile an administrator manages; spawn does not touch its role.
+- **An administrator must re-run `spawn setup-account` in each account** to
+  roll the new boundary out, with this spawn or a newer one. It writes the
+  new document as the boundary's default version, and every existing role is
+  capped by it at once. Until then the account keeps the old boundary:
+  launches do not upgrade it, and `spawn doctor` and `spawn launch --dry-run`
+  report it as differing from this spawn's. `spawn setup-account` from
+  v0.178.0 leaves a schema 4 boundary as it is; one from an earlier release
+  replaces it with that release's document.
+
 ## [0.178.0] - 2026-12-18
 
 ### Fixed

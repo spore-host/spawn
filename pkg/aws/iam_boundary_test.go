@@ -16,7 +16,9 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	"github.com/aws/aws-sdk-go-v2/service/iam/types"
 	smithy "github.com/aws/smithy-go"
+	"github.com/spore-host/spawn/pkg/instancerole"
 	"github.com/spore-host/spawn/pkg/pipeline"
+	"github.com/spore-host/spawn/pkg/sweep"
 	"github.com/spore-host/spawn/pkg/taskiam"
 	"github.com/spore-host/spawn/pkg/testutil"
 )
@@ -403,7 +405,8 @@ func TestSpawnInstanceBoundaryDocument_Golden(t *testing.T) {
 	if pol.Version != "2012-10-17" {
 		t.Errorf("Version %q", pol.Version)
 	}
-	ceiling, iamAllowlist, denyIAM, denyOrg, denyAccount, denyAssume, denyRoot := false, false, false, false, false, false, false
+	ceiling, iamAllowlist, passOnly, denyIAM, denyOrg, denyAccount, denyAssume, denyRoot, denyAnyAssume :=
+		false, false, false, false, false, false, false, false, false
 	ceilingSid := fmt.Sprintf("%s%dCeilingEveryServiceButIAM", boundarySchemaSidPrefix, spawnInstanceBoundarySchema)
 	for _, st := range pol.Statement {
 		for _, r := range asStrings(st.Resource) {
@@ -424,7 +427,26 @@ func TestSpawnInstanceBoundaryDocument_Golden(t *testing.T) {
 				if !strings.HasPrefix(a, "iam:") {
 					t.Errorf("the IAM allowlist names %s, which is not an IAM action", a)
 				}
+				// On "*", PassRole would reach every role (schema 3): it has a
+				// statement of its own, scoped to spawn's roles and to EC2.
+				if strings.EqualFold(a, "iam:PassRole") {
+					t.Error("the IAM allowlist, on \"*\", admits iam:PassRole: any role could be passed to any service")
+				}
 			}
+		case "AllowPassingOnlySpawnInstanceRolesToEC2":
+			acts := asStrings(st.Action)
+			svc, _ := st.Condition["StringEquals"]["iam:PassedToService"].(string)
+			passOnly = st.Effect == "Allow" && st.NotAction == nil && len(acts) == 1 && acts[0] == "iam:PassRole" &&
+				len(st.Condition) == 1 && len(st.Condition["StringEquals"]) == 1 && svc == "ec2.amazonaws.com"
+			for _, r := range asStrings(st.Resource) {
+				if !strings.HasPrefix(r, "arn:aws:iam::*:role/") || r == "arn:aws:iam::*:role/*" {
+					t.Errorf("the PassRole statement names %q, which is not one family of roles", r)
+				}
+			}
+		case "DenyAssumingRolesAndMintingFederationTokens":
+			acts := asStrings(st.Action)
+			denyAnyAssume = st.Effect == "Deny" && st.Condition == nil && len(asStrings(st.Resource)) == 1 &&
+				asStrings(st.Resource)[0] == "*" && len(acts) > 0 && acts[0] == "sts:AssumeRole"
 		case "DenyIAMAdministration":
 			denyIAM = st.Effect == "Deny"
 			// PassRole and CreateServiceLinkedRole must NOT be denied: the
@@ -461,8 +483,12 @@ func TestSpawnInstanceBoundaryDocument_Golden(t *testing.T) {
 	if !iamAllowlist {
 		t.Error("the boundary has no IAM allowlist statement")
 	}
-	if !denyIAM || !denyOrg || !denyAccount || !denyAssume || !denyRoot {
-		t.Errorf("a Deny is missing (iam %v, org %v, account %v, assume %v, assume root %v)", denyIAM, denyOrg, denyAccount, denyAssume, denyRoot)
+	if !passOnly {
+		t.Error("the boundary has no iam:PassRole statement of its own, conditioned on iam:PassedToService ec2.amazonaws.com")
+	}
+	if !denyIAM || !denyOrg || !denyAccount || !denyAssume || !denyRoot || !denyAnyAssume {
+		t.Errorf("a Deny is missing (iam %v, org %v, account %v, cross-account assume %v, assume root %v, any assume %v)",
+			denyIAM, denyOrg, denyAccount, denyAssume, denyRoot, denyAnyAssume)
 	}
 }
 
@@ -512,26 +538,59 @@ func boundaryActionMatches(t *testing.T, st policyStatement, action string) bool
 	return matched
 }
 
+// boundaryResources is a statement's Resource values, or its NotResource
+// values with inverted true. A statement has exactly one of the two.
+func boundaryResources(t *testing.T, st policyStatement) (values []string, inverted bool) {
+	t.Helper()
+	res, hasRes := st["Resource"]
+	notRes, hasNot := st["NotResource"]
+	if hasRes == hasNot {
+		t.Fatalf("statement %v has %s; a statement has exactly one of Resource and NotResource", st["Sid"],
+			map[bool]string{true: "both", false: "neither"}[hasRes])
+	}
+	if hasNot {
+		return asStrings(notRes), true
+	}
+	return asStrings(res), false
+}
+
+// boundaryResourceMatches reports whether a statement's Resource (or,
+// inverted, NotResource) covers resource, with IAM's wildcards.
+func boundaryResourceMatches(t *testing.T, st policyStatement, resource string) bool {
+	t.Helper()
+	values, inverted := boundaryResources(t, st)
+	matched := false
+	for _, r := range values {
+		matched = matched || globMatch(r, resource)
+	}
+	return matched != inverted
+}
+
+// boundaryEveryResource reports whether a statement covers every resource:
+// Resource "*", not a narrower Resource or any NotResource.
+func boundaryEveryResource(t *testing.T, st policyStatement) bool {
+	t.Helper()
+	values, inverted := boundaryResources(t, st)
+	return !inverted && len(values) == 1 && values[0] == "*"
+}
+
 // boundaryDecide is IAM's evaluation of action, on any resource, under the
 // boundary's statements: an explicit Deny beats an Allow, and nothing allowed
-// is denied. It models Resource "*" only, and fails the test on anything
-// else, so a document that narrows a resource cannot be judged by a model that
-// ignores it. A statement with a Condition counts only when applies says it
-// does; the condition-free modes below decide it without a request context.
+// is denied. A statement that is narrower than every request for action — it
+// has a Condition, or a Resource other than "*", or a NotResource — counts
+// only when applies says it does; the request-free modes below decide it
+// without a request context, so a document that narrows a resource or a
+// condition is never judged by a model that ignores the narrowing.
+// boundaryDecideRequest decides one request exactly.
 func boundaryDecide(t *testing.T, stmts []policyStatement, action string, applies func(policyStatement) bool) boundaryVerdict {
 	t.Helper()
 	allowed := false
 	for _, st := range stmts {
-		if _, ok := st["NotResource"]; ok {
-			t.Fatalf("statement %v: NotResource is not modelled by this evaluator; extend it", st["Sid"])
-		}
-		if res := asStrings(st["Resource"]); len(res) != 1 || res[0] != "*" {
-			t.Fatalf("statement %v: Resource %v; this evaluator models Resource \"*\" only; extend it", st["Sid"], st["Resource"])
-		}
 		if !boundaryActionMatches(t, st, action) {
 			continue
 		}
-		if _, conditional := st["Condition"]; conditional && !applies(st) {
+		_, conditional := st["Condition"]
+		if (conditional || !boundaryEveryResource(t, st)) && !applies(st) {
 			continue
 		}
 		switch st["Effect"] {
@@ -549,10 +608,39 @@ func boundaryDecide(t *testing.T, stmts []policyStatement, action string, applie
 	return boundaryImplicitDeny
 }
 
-// mostPermissive and leastPermissive decide conditional statements without a
-// request: the first lets every conditional Allow apply and no conditional
-// Deny, so an action it denies is denied in every request; the second the
-// reverse, so an action it allows is allowed in every request.
+// boundaryDecideRequest is IAM's evaluation of one request under the
+// boundary's statements: its action, its resource and its condition keys, with
+// conditionHolds (which fails the test on an operator it does not model).
+func boundaryDecideRequest(t *testing.T, stmts []policyStatement, req evalRequest) boundaryVerdict {
+	t.Helper()
+	allowed := false
+	for _, st := range stmts {
+		if !boundaryActionMatches(t, st, req.action) || !boundaryResourceMatches(t, st, req.resource) {
+			continue
+		}
+		if c, ok := st["Condition"]; ok && !conditionHolds(t, c.(map[string]interface{}), req) {
+			continue
+		}
+		switch st["Effect"] {
+		case "Deny":
+			return boundaryExplicitDeny
+		case "Allow":
+			allowed = true
+		default:
+			t.Fatalf("statement %v: Effect %v", st["Sid"], st["Effect"])
+		}
+	}
+	if allowed {
+		return boundaryAllowed
+	}
+	return boundaryImplicitDeny
+}
+
+// mostPermissive and leastPermissive decide narrowed statements (a Condition,
+// or a Resource short of "*") without a request: the first lets every narrowed
+// Allow apply and no narrowed Deny, so an action it denies is denied in every
+// request; the second the reverse, so an action it allows is allowed in every
+// request.
 func mostPermissive(st policyStatement) bool  { return st["Effect"] == "Allow" }
 func leastPermissive(st policyStatement) bool { return st["Effect"] == "Deny" }
 
@@ -640,8 +728,15 @@ func TestSpawnInstanceBoundaryDeniesEveryOtherIAMOperation(t *testing.T) {
 		t.Error(e)
 	}
 	stmts := parsePolicy(t, "the boundary", spawnInstanceBoundaryDocument)
-	if v := boundaryDecide(t, stmts, "iam:PassRole", leastPermissive); v != boundaryAllowed {
-		t.Errorf("iam:PassRole is %s; the nested-spawn and sweep roles pass spawn's roles to EC2", v)
+	// iam:PassRole, an action with no operation, is admitted in some request
+	// (the nested-spawn and sweep roles pass spawn's roles to EC2) and not in
+	// every one: which roles, to which service, is
+	// TestSpawnInstanceBoundaryPassesOnlySpawnRolesToEC2's.
+	if v := boundaryDecide(t, stmts, "iam:PassRole", mostPermissive); v != boundaryAllowed {
+		t.Errorf("iam:PassRole is %s in every request; the nested-spawn and sweep roles pass spawn's roles to EC2", v)
+	}
+	if v := boundaryDecide(t, stmts, "iam:PassRole", leastPermissive); v == boundaryAllowed {
+		t.Error("iam:PassRole is allowed in every request: on any role, to any service")
 	}
 	// An IAM action that is in no SDK yet is outside the ceiling too.
 	if v := boundaryDecide(t, stmts, "iam:SomeActionAWSAddsLater", mostPermissive); v == boundaryAllowed {
@@ -651,7 +746,8 @@ func TestSpawnInstanceBoundaryDeniesEveryOtherIAMOperation(t *testing.T) {
 
 // Everything outside IAM stays under the ceiling, except what the explicit
 // Denies refuse: --iam-policy-file workloads depend on the first, and the
-// cross-account pivot the boundary exists to stop on the second.
+// organization and account settings the boundary exists to keep out of reach
+// on the second. STS is TestSpawnInstanceBoundaryDeniesAssumingAnyRole's.
 func TestSpawnInstanceBoundaryKeepsTheOtherServicesAndTheirDenies(t *testing.T) {
 	stmts := parsePolicy(t, "the boundary", spawnInstanceBoundaryDocument)
 	for _, action := range []string{"s3:GetObject", "s3:PutObject", "ec2:RunInstances", "ec2:CreateTags", "sts:GetCallerIdentity", "fsx:CreateDataRepositoryAssociation"} {
@@ -664,37 +760,207 @@ func TestSpawnInstanceBoundaryKeepsTheOtherServicesAndTheirDenies(t *testing.T) 
 			t.Errorf("%s is %s; organizations:* and account:* are denied", action, v)
 		}
 	}
+}
 
-	// STS, decided in a request, within the account and into another:
-	// sts:AssumeRole is denied into another account and not within it (a
-	// residual, for the owner); sts:AssumeRoot is denied in both; and the two
-	// token actions the Residual section leaves open are allowed in both, so
-	// a change to either is a deliberate one.
-	const own, other = "111122223333", "444455556666"
-	sts := func(action, resourceAccount string) boundaryVerdict {
-		req := evalRequest{action: action, resource: "arn:aws:iam::" + resourceAccount + ":role/r",
-			single: map[string]string{"aws:principalaccount": own, "aws:resourceaccount": resourceAccount}}
-		return boundaryDecide(t, stmts, req.action, func(st policyStatement) bool {
-			return conditionHolds(t, st["Condition"].(map[string]interface{}), req)
-		})
+// boundaryOwnAccount and boundaryOtherAccount are the capped role's account and
+// another one, for requests decided by boundaryDecideRequest.
+const boundaryOwnAccount, boundaryOtherAccount = "111122223333", "444455556666"
+
+// roleARN is role name's ARN in account, at IAM's default path, the one spawn
+// creates every role at.
+func roleARN(account, name string) string { return "arn:aws:iam::" + account + ":role/" + name }
+
+// passRequest is a capped role in boundaryOwnAccount passing role (an ARN) to
+// service; "" is a request that carries no iam:PassedToService.
+func passRequest(role, service string) evalRequest {
+	single := map[string]string{"aws:principalaccount": boundaryOwnAccount}
+	if service != "" {
+		single["iam:passedtoservice"] = service
 	}
-	for _, c := range []struct {
-		action, account string
-		want            boundaryVerdict
-		why             string
+	return evalRequest{action: "iam:PassRole", resource: role, single: single}
+}
+
+// boundaryPassCase is one iam:PassRole request and the verdict the design (the
+// "Shape" comment on spawnInstanceBoundaryDocument) gives it.
+type boundaryPassCase struct {
+	role, service string // role is a name in boundaryOwnAccount, or a whole ARN
+	want          boundaryVerdict
+	why           string
+}
+
+// boundaryPassCases are the passes the design admits, every role spawn names
+// to EC2, and those it refuses: any other role, and any role to another
+// service. Written from the design, not read from the document.
+func boundaryPassCases() []boundaryPassCase {
+	perPolicy := PredictedInstanceRoleName(IAMRoleConfig{Policies: []string{"s3:ReadOnly"}})
+	const ec2 = "ec2.amazonaws.com"
+	ok := func(role, why string) boundaryPassCase { return boundaryPassCase{role, ec2, boundaryAllowed, why} }
+	no := func(role, service, why string) boundaryPassCase {
+		return boundaryPassCase{role, service, boundaryImplicitDeny, why}
+	}
+	return []boundaryPassCase{
+		ok(SporedRoleName, "the shared default identity: the nested-spawn role passes it to a child, the sweep role to a member"),
+		ok(NestedSpawnRoleName(), "the nested-spawn role passes itself to a nested child"),
+		ok(perPolicy, "the sweep role passes the per-policy roles to members"),
+		ok(instancerole.PoolWorkerRoleName("run-1"), "a pool worker role is in the spawn-instance-* family the sweep role passes"),
+		ok(AppRoleName, "the app role is in the spawn-instance-* family the sweep role passes"),
+		ok("spawnd-role", "a detached sweep may name spawnd-role, so the sweep role passes it"),
+
+		no("Admin", ec2, "a role spawn does not name; passing it would act with its permissions, uncapped"),
+		no("OrganizationAccountAccessRole", ec2, "a role spawn does not name"),
+		no("my-team-role", ec2, "a role named with --iam-role: only the caller's own credentials pass it"),
+		no(sweep.CrossAccountRoleName, ec2, "no capped role passes the sweep role"),
+		no(instancerole.LegacyPoolWorkerRoleName("run-1"), ec2, "a pre-#1319 pool role: only the CLI passes it"),
+		no(SporedRoleName+"-admin", ec2, "spored-instance-role is named exactly, not as a prefix"),
+		no("x"+perPolicy, ec2, "spawn-instance-* is a prefix of the name"),
+		no(roleARN(boundaryOwnAccount, "team/"+perPolicy), ec2, "spawn's roles are at the default path"),
+
+		no(SporedRoleName, "lambda.amazonaws.com", "spawn passes its roles to EC2 only"),
+		no(perPolicy, "sagemaker.amazonaws.com", "spawn passes its roles to EC2 only"),
+		no(perPolicy, "ecs-tasks.amazonaws.com", "spawn passes its roles to EC2 only"),
+		no(NestedSpawnRoleName(), "lambda.amazonaws.com", "spawn passes its roles to EC2 only"),
+		no(SporedRoleName, "", "a pass that names no service is not a pass to EC2"),
+	}
+}
+
+// passRoleErrors is the PassRole gate's verdict on doc: every boundaryPassCase
+// it decides otherwise.
+func passRoleErrors(t *testing.T, doc string) []string {
+	t.Helper()
+	stmts := parsePolicy(t, "the boundary", doc)
+	var errs []string
+	for _, c := range boundaryPassCases() {
+		role := c.role
+		if !strings.HasPrefix(role, "arn:") {
+			role = roleARN(boundaryOwnAccount, role)
+		}
+		if v := boundaryDecideRequest(t, stmts, passRequest(role, c.service)); v != c.want {
+			to := c.service
+			if to == "" {
+				to = "no service"
+			}
+			errs = append(errs, fmt.Sprintf("iam:PassRole of %s to %s is %s, want %s: %s", role, to, v, c.want, c.why))
+		}
+	}
+	return errs
+}
+
+// A capped role may pass spawn's own instance roles, and only to EC2: the
+// roles the nested-spawn and sweep roles pass, and the rest of the family they
+// are in. Any other role, to EC2 or anywhere, and any of spawn's to another
+// service, is outside the boundary, whatever the role's own policy grants.
+func TestSpawnInstanceBoundaryPassesOnlySpawnRolesToEC2(t *testing.T) {
+	for _, e := range passRoleErrors(t, spawnInstanceBoundaryDocument) {
+		t.Error(e)
+	}
+}
+
+// stsRequest is a capped role in boundaryOwnAccount making action on a role
+// named name in account.
+func stsRequest(action, account, name string) evalRequest {
+	return evalRequest{action: action, resource: roleARN(account, name),
+		single: map[string]string{"aws:principalaccount": boundaryOwnAccount, "aws:resourceaccount": account}}
+}
+
+// assumeRoleErrors is the STS gate's verdict on doc. Written from the design:
+// a capped role assumes no role, in its own account or another, by any of
+// STS's assume calls, and mints no federation token; its identity calls stay
+// under the ceiling.
+func assumeRoleErrors(t *testing.T, doc string) []string {
+	t.Helper()
+	stmts := parsePolicy(t, "the boundary", doc)
+	own, other := boundaryOwnAccount, boundaryOtherAccount
+	cases := []struct {
+		action, account, role string
+		want                  boundaryVerdict
+		why                   string
 	}{
-		{"sts:AssumeRole", other, boundaryExplicitDeny, "DenyCrossAccountAssumeRole must refuse it"},
-		{"sts:AssumeRole", own, boundaryAllowed, "the documented residual is that it is allowed"},
-		{"sts:AssumeRoot", other, boundaryExplicitDeny, "DenyAssumeRoot must refuse it"},
-		{"sts:AssumeRoot", own, boundaryExplicitDeny, "DenyAssumeRoot must refuse it"},
-		{"sts:GetWebIdentityToken", other, boundaryAllowed, "the documented residual is that it is allowed (open, for the owner)"},
-		{"sts:GetWebIdentityToken", own, boundaryAllowed, "the documented residual is that it is allowed (open, for the owner)"},
-		{"sts:GetDelegatedAccessToken", other, boundaryAllowed, "the documented residual is that it is allowed (open, for the owner)"},
-		{"sts:GetDelegatedAccessToken", own, boundaryAllowed, "the documented residual is that it is allowed (open, for the owner)"},
-	} {
+		{"sts:AssumeRole", own, "Admin", boundaryExplicitDeny, "a same-account role whose trust delegates to the account"},
+		{"sts:AssumeRole", own, "OrganizationAccountAccessRole", boundaryExplicitDeny, "a same-account role"},
+		{"sts:AssumeRole", own, SporedRoleName, boundaryExplicitDeny, "no capped role assumes even spawn's own roles"},
+		{"sts:AssumeRole", own, NestedSpawnRoleName(), boundaryExplicitDeny, "no capped role assumes even spawn's own roles"},
+		{"sts:AssumeRole", own, sweep.CrossAccountRoleName, boundaryExplicitDeny, "the orchestrator, uncapped, assumes the sweep role"},
+		{"sts:AssumeRole", other, "Admin", boundaryExplicitDeny, "a role in another account"},
+		{"sts:AssumeRole", other, sweep.CrossAccountRoleName, boundaryExplicitDeny, "a role in another account"},
+		{"sts:AssumeRoot", own, "root", boundaryExplicitDeny, "the root user of a member account"},
+		{"sts:AssumeRoot", other, "root", boundaryExplicitDeny, "the root user of a member account"},
+		{"sts:AssumeRoleWithWebIdentity", own, "Admin", boundaryExplicitDeny, "a request the capped role signs"},
+		{"sts:AssumeRoleWithSAML", own, "Admin", boundaryExplicitDeny, "a request the capped role signs"},
+		{"sts:GetWebIdentityToken", own, "Admin", boundaryExplicitDeny, "a token a role trusting the account's issuer would accept"},
+		{"sts:GetDelegatedAccessToken", own, "Admin", boundaryExplicitDeny, "credentials traded for a delegation token"},
+		{"sts:GetCallerIdentity", own, "Admin", boundaryAllowed, "spored and the CLI ask who they are"},
+	}
+	var errs []string
+	for _, c := range cases {
 		where := map[bool]string{true: "within the account", false: "into another account"}[c.account == own]
-		if v := sts(c.action, c.account); v != c.want {
-			t.Errorf("%s %s is %s; %s", c.action, where, v, c.why)
+		if v := boundaryDecideRequest(t, stmts, stsRequest(c.action, c.account, c.role)); v != c.want {
+			errs = append(errs, fmt.Sprintf("%s of role/%s %s is %s, want %s: %s", c.action, c.role, where, v, c.want, c.why))
+		}
+	}
+	return errs
+}
+
+// A capped role assumes no role, in its own account or another: no spawn role
+// does (every AssumeRole spawn makes is an uncapped principal's), so the
+// boundary excepts none, and a same-account role whose trust delegates to the
+// account is out of a capped role's reach. sts:AssumeRoot stays denied.
+func TestSpawnInstanceBoundaryDeniesAssumingAnyRole(t *testing.T) {
+	for _, e := range assumeRoleErrors(t, spawnInstanceBoundaryDocument) {
+		t.Error(e)
+	}
+}
+
+// The PassRole and STS gates can fail (CLAUDE.md, "Writing a gate", rule 1):
+// schema 3, released in v0.178.0, allowed iam:PassRole on any role to any
+// service and sts:AssumeRole within the account, and each gate reports those
+// and only those.
+func TestSpawnInstanceBoundaryPassAndAssumeGatesFailOnSchema3(t *testing.T) {
+	v3, err := os.ReadFile(filepath.Join("testdata", "spawn-instance-boundary.v3.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, ok := boundaryDocumentSchema(string(v3)); !ok || n != 3 {
+		t.Fatalf("the schema 3 fixture declares schema %d (%v); it has been edited", n, ok)
+	}
+	reported := func(errs []string) map[string]bool {
+		out := map[string]bool{}
+		for _, e := range errs {
+			head, _, _ := strings.Cut(e, ", want")
+			out[head] = true
+		}
+		return out
+	}
+	pass := reported(passRoleErrors(t, string(v3)))
+	for _, want := range []string{
+		"iam:PassRole of " + roleARN(boundaryOwnAccount, "Admin") + " to ec2.amazonaws.com is allowed",
+		"iam:PassRole of " + roleARN(boundaryOwnAccount, "my-team-role") + " to ec2.amazonaws.com is allowed",
+		"iam:PassRole of " + roleARN(boundaryOwnAccount, SporedRoleName) + " to lambda.amazonaws.com is allowed",
+		"iam:PassRole of " + roleARN(boundaryOwnAccount, SporedRoleName) + " to no service is allowed",
+	} {
+		if !pass[want] {
+			t.Errorf("the PassRole gate does not report %q under schema 3; it reported %v", want, pass)
+		}
+	}
+	for head := range pass {
+		if !strings.HasSuffix(head, " is allowed") {
+			t.Errorf("the PassRole gate reports %q under schema 3, which allowed every pass", head)
+		}
+	}
+	assume := reported(assumeRoleErrors(t, string(v3)))
+	for _, want := range []string{
+		"sts:AssumeRole of role/Admin within the account is allowed",
+		"sts:AssumeRoleWithWebIdentity of role/Admin within the account is allowed",
+		"sts:GetWebIdentityToken of role/Admin within the account is allowed",
+		"sts:GetDelegatedAccessToken of role/Admin within the account is allowed",
+	} {
+		if !assume[want] {
+			t.Errorf("the STS gate does not report %q under schema 3; it reported %v", want, assume)
+		}
+	}
+	// And not what schema 3 already denied.
+	for head := range assume {
+		if strings.Contains(head, "into another account") || strings.HasPrefix(head, "sts:AssumeRoot ") {
+			t.Errorf("the STS gate reports %q under schema 3, which denied it", head)
 		}
 	}
 }
@@ -769,30 +1035,18 @@ func TestSpawnInstanceBoundaryKeepsSchema1sDenies(t *testing.T) {
 // admits it. The roles are the ones the boundary's comment names, with the
 // policies this package and its importable siblings render for them;
 // cmd's pool-worker and batch-queue policies are held by
-// cmd TestCappedFeatureRolesHoldNoIAMGrant.
+// cmd TestCappedFeatureRolesHoldNoIAMGrant. An iam:PassRole grant is judged
+// per role it names and service it names (passGrantErrors), since the
+// boundary admits PassRole only of some roles to one service.
 func TestSpawnInstanceBoundaryAllowsTheIAMGrantsOfTheRolesItCaps(t *testing.T) {
-	sweep, err := SweepCrossAccountPolicyDocument(testAccount)
-	if err != nil {
-		t.Fatal(err)
-	}
-	app, err := appRolePolicyDoc(testAccount)
-	if err != nil {
-		t.Fatal(err)
-	}
-	roles := map[string]string{
-		"spawn-instance-* (spored baseline)":        (&Client{}).sporedBaselinePolicyDoc(),
-		"spored-instance-role":                      sporedDCVRolePolicy,
-		"spawn-instance-nested-* (nested spawn)":    nestedSpawnPolicyDoc(),
-		"spawn-instance-nested-* (nested baseline)": (&Client{}).nestedSpawnBaselinePolicyDoc(),
-		"spawn-instance-app":                        app,
-		"SpawnSweepCrossAccountRole":                sweep,
-		"task role (taskiam.TaskRunPolicyFor)":      taskiam.TaskRunPolicyFor([]string{"in"}, []string{"out"}, "results", []string{"rw"}, "staging"),
-		"pipeline stage (pipeline.StageDataPolicy)": pipeline.StageDataPolicy("bucket", "prefix"),
-	}
+	roles := cappedRolePolicies(t)
 	boundary := parsePolicy(t, "the boundary", spawnInstanceBoundaryDocument)
 	seen := map[string]bool{}
+	passers := 0
 	for role, doc := range roles {
-		for _, st := range parsePolicy(t, role, doc) {
+		stmts := parsePolicy(t, role, doc)
+		passes := false
+		for _, st := range stmts {
 			if st["Effect"] != "Allow" {
 				continue
 			}
@@ -808,54 +1062,201 @@ func TestSpawnInstanceBoundaryAllowsTheIAMGrantsOfTheRolesItCaps(t *testing.T) {
 					t.Errorf("%s grants %s, a wildcard over IAM; name the actions", role, a)
 					continue
 				}
+				if strings.EqualFold(a, "iam:PassRole") {
+					passes = true
+					for _, e := range passGrantErrors(t, boundary, role, stmts, st) {
+						t.Error(e)
+					}
+					continue
+				}
 				if v := boundaryDecide(t, boundary, a, leastPermissive); v != boundaryAllowed {
 					t.Errorf("%s grants %s, which the boundary capping it makes %s: either the role does not need it, "+
 						"or the boundary's IAM allowlist must admit it, deliberately (spawnInstanceBoundaryDocument)", role, a, v)
 				}
 			}
 		}
+		if passes {
+			passers++
+		}
 	}
-	// The discovery found the two IAM grants spawn's capped roles hold today.
+	// The discovery found the two IAM grants spawn's capped roles hold today,
+	// and the two roles that pass (nested spawn, the sweep role).
 	for _, a := range []string{"iam:PassRole", "iam:CreateServiceLinkedRole"} {
 		if !seen[a] {
 			t.Errorf("no capped role's policy grants %s, which the nested-spawn, sweep and spored roles do: the discovery has broken", a)
 		}
 	}
+	if passers < 2 {
+		t.Errorf("%d capped roles' policies grant iam:PassRole; the nested-spawn and sweep roles both do: the discovery has broken", passers)
+	}
 }
 
-// A boundary whose document is schema 1's is stale: spawn doctor and spawn
-// launch --dry-run read it so (boundaryStatus), and spawn setup-account
-// writes this spawn's as a new default version, without touching the policy's
-// name or ARN.
-func TestSchema1BoundaryIsStaleAndUpgraded(t *testing.T) {
-	v1, err := os.ReadFile(filepath.Join("testdata", "spawn-instance-boundary.v1.json"))
+// cappedRolePolicies is every policy document spawn writes onto a role the
+// boundary caps, that this package can render, bound to testAccount: the
+// roles the boundary's comment names. cmd's pool-worker and batch-queue
+// policies are held by cmd TestCappedFeatureRolesHoldNoIAMGrant.
+func cappedRolePolicies(t *testing.T) map[string]string {
+	t.Helper()
+	sweepDoc, err := SweepCrossAccountPolicyDocument(testAccount)
 	if err != nil {
 		t.Fatal(err)
 	}
-	arn := spawnInstanceBoundaryARN(testAccount)
-	present := map[string]*types.Policy{arn: {DefaultVersionId: aws.String("v1")}}
-	s, err := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present, documents: map[string]string{arn: string(v1)}}, testAccount)
-	if err != nil || !s.Exists || s.Matches == nil || *s.Matches || s.Current() {
-		t.Fatalf("a schema 1 boundary reads as %+v, %v; want existing and not current", s, err)
+	app, err := appRolePolicyDoc(testAccount)
+	if err != nil {
+		t.Fatal(err)
 	}
+	roles := map[string]string{
+		"spawn-instance-* (spored baseline)":        (&Client{}).sporedBaselinePolicyDoc(),
+		"spored-instance-role":                      sporedDCVRolePolicy,
+		"spawn-instance-nested-* (nested spawn)":    nestedSpawnPolicyDoc(),
+		"spawn-instance-nested-* (nested baseline)": (&Client{}).nestedSpawnBaselinePolicyDoc(),
+		"spawn-instance-app":                        app,
+		"SpawnSweepCrossAccountRole":                sweepDoc,
+		"task role (taskiam.TaskRunPolicyFor)":      taskiam.TaskRunPolicyFor([]string{"in"}, []string{"out"}, "results", []string{"rw"}, "staging"),
+		"pipeline stage (pipeline.StageDataPolicy)": pipeline.StageDataPolicy("bucket", "prefix"),
+	}
+	for role, doc := range roles {
+		bound, err := bindPolicyAccount(doc, testAccount)
+		if err != nil {
+			t.Fatalf("%s: %v", role, err)
+		}
+		roles[role] = bound
+	}
+	return roles
+}
 
-	f := newBoundaryFake()
-	f.policyExists = true
-	f.versions = []types.PolicyVersion{{VersionId: aws.String("v1"), IsDefaultVersion: true}}
-	f.docs["v1"] = string(v1)
-	out, err := EnsureSpawnInstanceBoundary(context.Background(), f, testAccount, noWarnB(t))
-	if err != nil || !out.Updated || out.ARN != arn {
-		t.Fatalf("setup-account on a schema 1 boundary: %+v, %v; want Updated at %s", out, err, arn)
+// passGrantServices is the services an iam:PassRole Allow passes to: the
+// values of its StringEquals iam:PassedToService, or nil when it names none,
+// which is a grant to pass to any service.
+func passGrantServices(t *testing.T, role string, st policyStatement) []string {
+	t.Helper()
+	cond, _ := st["Condition"].(map[string]interface{})
+	for op, body := range cond {
+		for key, v := range body.(map[string]interface{}) {
+			if !strings.EqualFold(key, "iam:PassedToService") {
+				continue
+			}
+			if op != "StringEquals" {
+				t.Fatalf("%s: iam:PassRole is conditioned on %s %s; this check models StringEquals only", role, op, key)
+			}
+			return asStrings(v)
+		}
 	}
-	if got := f.defaultVersion(); got != "v2" || f.docs[got] != spawnInstanceBoundaryDocument {
-		t.Errorf("the default version is %s; want v2 holding this spawn's document", got)
+	return nil
+}
+
+// passGrantErrors judges one iam:PassRole Allow of a capped role against the
+// boundary: every role its Resource names (a wildcard stood in for by a
+// sample name), passed to every service it names, that the role's own policy
+// (stmts, its Denies included) allows, the boundary must allow too. A grant
+// that names no service grants passes the boundary refuses, so it is reported
+// as such.
+func passGrantErrors(t *testing.T, boundary []policyStatement, role string, stmts []policyStatement, st policyStatement) []string {
+	t.Helper()
+	services := passGrantServices(t, role, st)
+	if len(services) == 0 {
+		return []string{fmt.Sprintf("%s grants iam:PassRole with no iam:PassedToService condition, a pass to any service; "+
+			"the boundary admits passes to EC2 only: condition the grant on the service it passes to", role)}
 	}
-	if _, ok := f.docs["v1"]; !ok {
-		t.Error("the schema 1 version was deleted although it was under the five-version cap")
+	var errs []string
+	for _, res := range asStrings(st["Resource"]) {
+		sample := strings.ReplaceAll(res, "*", "abc12345")
+		for _, svc := range services {
+			req := passRequest(sample, svc)
+			if !policyAllows(t, stmts, req) {
+				continue // the role's own policy denies this sample (the sweep role's nested Deny)
+			}
+			if v := boundaryDecideRequest(t, boundary, req); v != boundaryAllowed {
+				errs = append(errs, fmt.Sprintf("%s may pass %s to %s, which the boundary capping it makes %s: either the role "+
+					"does not pass it, or the boundary's PassRole statement must admit it, deliberately "+
+					"(spawnInstanceBoundaryDocument)", role, sample, svc, v))
+			}
+		}
 	}
-	// Re-running is a no-op.
-	if out, err := EnsureSpawnInstanceBoundary(context.Background(), f, testAccount, noWarnB(t)); err != nil || !out.Unchanged {
-		t.Errorf("a second setup-account: %+v, %v; want Unchanged", out, err)
+	return errs
+}
+
+// The passes spawn makes from a capped role, by name, are each allowed by the
+// role's own policy and by the boundary: the nested-spawn role passes
+// spored-instance-role and itself to a child (cmd nestedChildProfile), and the
+// sweep role passes spored-instance-role, spawnd-role and the spawn-instance-*
+// family to a member (cmd orchestratorPassableProfiles), all to EC2 (the
+// "Shape" comment on spawnInstanceBoundaryDocument).
+// TestSpawnInstanceBoundaryAllowsTheIAMGrantsOfTheRolesItCaps derives them
+// from the policies; this pins the ones the code passes.
+func TestSpawnInstanceBoundaryAdmitsEveryPassACappedRoleMakes(t *testing.T) {
+	roles := cappedRolePolicies(t)
+	boundary := parsePolicy(t, "the boundary", spawnInstanceBoundaryDocument)
+	perPolicy := PredictedInstanceRoleName(IAMRoleConfig{Policies: []string{"s3:ReadOnly"}})
+	for _, c := range []struct {
+		passer string
+		passes []string
+	}{
+		{"spawn-instance-nested-* (nested spawn)", []string{SporedRoleName, NestedSpawnRoleName()}},
+		{"SpawnSweepCrossAccountRole", []string{SporedRoleName, "spawnd-role", perPolicy,
+			instancerole.PoolWorkerRoleName("run-1"), AppRoleName}},
+	} {
+		doc, ok := roles[c.passer]
+		if !ok {
+			t.Fatalf("no policy for %s", c.passer)
+		}
+		stmts := parsePolicy(t, c.passer, doc)
+		for _, name := range c.passes {
+			req := passRequest(roleARN(testAccount, name), "ec2.amazonaws.com")
+			req.single["aws:principalaccount"] = testAccount
+			if !policyAllows(t, stmts, req) {
+				t.Errorf("%s's own policy does not let it pass %s to EC2, which spawn does", c.passer, name)
+			}
+			if v := boundaryDecideRequest(t, boundary, req); v != boundaryAllowed {
+				t.Errorf("%s passes %s to EC2, which the boundary capping it makes %s", c.passer, name, v)
+			}
+		}
+	}
+}
+
+// A boundary whose document is an older schema's (1, which declares none, or
+// 3, the last released) is stale: spawn doctor and spawn launch --dry-run read
+// it so (boundaryStatus), not as newer, and spawn setup-account writes this
+// spawn's as a new default version, without touching the policy's name or ARN.
+func TestOlderBoundaryIsStaleAndUpgraded(t *testing.T) {
+	for _, c := range []struct {
+		fixture string
+		schema  int
+	}{
+		{"spawn-instance-boundary.v1.json", 0},
+		{"spawn-instance-boundary.v3.json", 3},
+	} {
+		t.Run(c.fixture, func(t *testing.T) {
+			old, err := os.ReadFile(filepath.Join("testdata", c.fixture))
+			if err != nil {
+				t.Fatal(err)
+			}
+			arn := spawnInstanceBoundaryARN(testAccount)
+			present := map[string]*types.Policy{arn: {DefaultVersionId: aws.String("v1")}}
+			s, err := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present, documents: map[string]string{arn: string(old)}}, testAccount)
+			if err != nil || !s.Exists || s.Matches == nil || *s.Matches || s.Current() || s.Newer() || s.Schema != c.schema {
+				t.Fatalf("a %s boundary reads as %+v, %v; want existing, not current, not newer, schema %d", c.fixture, s, err, c.schema)
+			}
+
+			f := newBoundaryFake()
+			f.policyExists = true
+			f.versions = []types.PolicyVersion{{VersionId: aws.String("v1"), IsDefaultVersion: true}}
+			f.docs["v1"] = string(old)
+			out, err := EnsureSpawnInstanceBoundary(context.Background(), f, testAccount, noWarnB(t))
+			if err != nil || !out.Updated || out.Newer || out.ARN != arn || out.DeployedSchema != c.schema {
+				t.Fatalf("setup-account on a %s boundary: %+v, %v; want Updated from schema %d at %s", c.fixture, out, err, c.schema, arn)
+			}
+			if got := f.defaultVersion(); got != "v2" || f.docs[got] != spawnInstanceBoundaryDocument {
+				t.Errorf("the default version is %s; want v2 holding this spawn's document", got)
+			}
+			if _, ok := f.docs["v1"]; !ok {
+				t.Error("the old version was deleted although it was under the five-version cap")
+			}
+			// Re-running is a no-op.
+			if out, err := EnsureSpawnInstanceBoundary(context.Background(), f, testAccount, noWarnB(t)); err != nil || !out.Unchanged {
+				t.Errorf("a second setup-account: %+v, %v; want Unchanged", out, err)
+			}
+		})
 	}
 }
 
@@ -879,7 +1280,8 @@ func TestSpawnInstanceBoundaryFitsTheManagedPolicyLimit(t *testing.T) {
 // the document, so that adding an action — one with an SDK operation, which
 // TestSpawnInstanceBoundaryDeniesEveryOtherIAMOperation would also judge, or a
 // permission-only one, which no SDK enumeration can see — fails until it is
-// added here with its reason.
+// added here with its reason. iam:PassRole is not in it: it has a statement
+// of its own (boundaryPassableRoles).
 var boundaryIAMAllowlist = map[string]string{
 	"iam:Get*":                               "read-only (iam:GetContextKeysFor* among them)",
 	"iam:List*":                              "read-only",
@@ -887,23 +1289,67 @@ var boundaryIAMAllowlist = map[string]string{
 	"iam:SimulateCustomPolicy":               "a read-only evaluation",
 	"iam:GenerateCredentialReport":           "starts a report a Get* call reads; changes nothing",
 	"iam:GenerateServiceLastAccessedDetails": "starts a report a Get* call reads; changes nothing",
-	"iam:PassRole":                           "the nested-spawn and sweep roles pass spawn's roles to EC2",
 	"iam:CreateServiceLinkedRole":            "an account's first FSx data-repository association and first Spot launch",
 }
 
-// The boundary's Allows are exactly two: the ceiling of every service but
-// IAM, and the pinned IAM allowlist, both on "*" and unconditioned. Any other
-// Allow, or any change to either, fails here.
+// boundaryPassableRoles is the Resource of the boundary's iam:PassRole
+// statement, pinned, each with why a capped role may pass it. The names are
+// built from the constants spawn names its roles with, so a rename fails here
+// until the boundary follows it.
+var boundaryPassableRoles = map[string]string{
+	"arn:aws:iam::*:role/" + SporedRoleName: "the shared default identity: the nested-spawn role passes it to a " +
+		"child, the sweep role to a member",
+	"arn:aws:iam::*:role/" + instancerole.NamePrefix + "*": "the family spawn names its own instance roles in: the " +
+		"sweep role passes the per-policy roles, and the nested-spawn role (" + NestedSpawnRolePrefix + "*) itself",
+	"arn:aws:iam::*:role/spawnd-role": "scripts/setup-spawnd-iam-role.sh's role, which a detached sweep may name, " +
+		"so the sweep role passes it",
+}
+
+// boundaryPassCondition is the Condition of the boundary's iam:PassRole
+// statement, pinned: every pass spawn makes from a capped role is to EC2.
+const boundaryPassCondition = `{"StringEquals":{"iam:PassedToService":"ec2.amazonaws.com"}}`
+
+// The boundary's Allows are exactly three: the ceiling of every service but
+// IAM and the pinned IAM allowlist, both on "*" and unconditioned, and the
+// iam:PassRole statement, of the pinned roles to EC2 only. Any other Allow, or
+// any change to one of them, fails here.
 func TestSpawnInstanceBoundaryIAMAllowlistIsPinned(t *testing.T) {
 	ceilingSid := fmt.Sprintf("%s%dCeilingEveryServiceButIAM", boundarySchemaSidPrefix, spawnInstanceBoundarySchema)
-	sawCeiling, sawAllowlist := false, false
+	sawCeiling, sawAllowlist, sawPass := false, false, false
 	for _, st := range parsePolicy(t, "the boundary", spawnInstanceBoundaryDocument) {
 		if st["Effect"] != "Allow" {
 			continue
 		}
 		sid, _ := st["Sid"].(string)
+		if _, ok := st["NotResource"]; ok {
+			t.Errorf("Allow %s has a NotResource", sid)
+		}
+		if sid == "AllowPassingOnlySpawnInstanceRolesToEC2" {
+			sawPass = true
+			if a := asStrings(st["Action"]); st["NotAction"] != nil || len(a) != 1 || a[0] != "iam:PassRole" {
+				t.Errorf("the PassRole statement is Action %v NotAction %v, want exactly Action [\"iam:PassRole\"]", st["Action"], st["NotAction"])
+			}
+			got := map[string]bool{}
+			for _, r := range asStrings(st["Resource"]) {
+				got[r] = true
+				if _, ok := boundaryPassableRoles[r]; !ok {
+					t.Errorf("the PassRole statement admits %s, which is not pinned: if a capped role passes it, add it to "+
+						"boundaryPassableRoles with the reason, and to the Shape comment", r)
+				}
+			}
+			for r, why := range boundaryPassableRoles {
+				if !got[r] {
+					t.Errorf("the PassRole statement no longer admits %s (pinned: %s)", r, why)
+				}
+			}
+			cond, _ := json.Marshal(st["Condition"])
+			if string(cond) != boundaryPassCondition {
+				t.Errorf("the PassRole statement's Condition is %s, want %s", cond, boundaryPassCondition)
+			}
+			continue
+		}
 		if _, ok := st["Condition"]; ok {
-			t.Errorf("Allow %s has a Condition; the boundary's Allows are unconditioned", sid)
+			t.Errorf("Allow %s has a Condition; the boundary's Allows but PassRole's are unconditioned", sid)
 		}
 		if res := asStrings(st["Resource"]); len(res) != 1 || res[0] != "*" {
 			t.Errorf("Allow %s has Resource %v, want \"*\"", sid, st["Resource"])
@@ -933,11 +1379,11 @@ func TestSpawnInstanceBoundaryIAMAllowlistIsPinned(t *testing.T) {
 				}
 			}
 		default:
-			t.Errorf("Allow %s is neither the ceiling nor the IAM allowlist; the boundary has exactly those two", sid)
+			t.Errorf("Allow %s is neither the ceiling, the IAM allowlist nor the PassRole statement; the boundary has exactly those three", sid)
 		}
 	}
-	if !sawCeiling || !sawAllowlist {
-		t.Errorf("the boundary lacks the ceiling (%v) or the IAM allowlist (%v)", sawCeiling, sawAllowlist)
+	if !sawCeiling || !sawAllowlist || !sawPass {
+		t.Errorf("the boundary lacks the ceiling (%v), the IAM allowlist (%v) or the PassRole statement (%v)", sawCeiling, sawAllowlist, sawPass)
 	}
 }
 
