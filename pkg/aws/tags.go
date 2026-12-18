@@ -37,7 +37,8 @@ func propagatableSnapshotTags(snapTags []types.Tag) []types.Tag {
 
 // tagClock is the instant buildTags records as the launch, a variable so a test
 // can render the same config at two instants and see which tags move
-// (TestAnchorLaunchTagsMovesEveryInstant).
+// (TestAnchorLaunchTagsMovesEveryInstant). The instance profile's
+// spawn:last-launch stamp records it too (createOrGetInstanceProfile).
 var tagClock = time.Now
 
 // buildTags returns an error, rather than a partial tag set, when a lifecycle

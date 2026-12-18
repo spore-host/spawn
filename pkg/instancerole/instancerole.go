@@ -512,10 +512,18 @@ func Inspect(ctx context.Context, api API, name string, inUse map[string]bool, r
 	return d, f.ProfileExists, nil
 }
 
+// ErrRoleGone is wrapped by Inspect's error when the role does not exist.
+// For a same-name instance profile that does, that is an orphaned profile:
+// InspectOrphan decides it.
+var ErrRoleGone = errors.New("the role does not exist")
+
 // gather reads the Facts for one role.
 func gather(ctx context.Context, api API, name string, inUse map[string]bool, refs References) (Facts, error) {
 	f := Facts{Name: name, InUse: inUse[name], ReferencedBy: refs.For(name)}
 	got, err := api.GetRole(ctx, &iam.GetRoleInput{RoleName: aws.String(name)})
+	if isNoSuchEntity(err) {
+		return f, fmt.Errorf("get role: %w: %w", ErrRoleGone, err)
+	}
 	if err != nil {
 		return f, fmt.Errorf("get role: %w", err)
 	}

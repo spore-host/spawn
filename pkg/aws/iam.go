@@ -18,6 +18,7 @@ import (
 	"github.com/spore-host/libs/tags/iamtags"
 	spawnconfig "github.com/spore-host/spawn/pkg/config"
 	"github.com/spore-host/spawn/pkg/elasticip"
+	"github.com/spore-host/spawn/pkg/instancerole"
 	"github.com/spore-host/spawn/pkg/launchconfig"
 	"github.com/spore-host/spawn/pkg/lifecyclemark"
 	"github.com/spore-host/spawn/pkg/sporetags"
@@ -586,12 +587,24 @@ func (c *Client) createOrGetInstanceProfile(ctx context.Context, config IAMRoleC
 		return "", err
 	}
 
-	if !profileExists {
-		// Create instance profile (idempotent under concurrency — #64).
+	// The launch's time, written on the profile whether it is created or
+	// reused (spawn#1739): a teardown's grace for a profile whose role is
+	// gone counts from it, since the profile's CreateDate does not show a
+	// launch reusing it.
+	launched := instancerole.FormatLastLaunch(tagClock())
+	if profileExists {
+		// Before the role is put back in it (ensureRoleInProfile below), so
+		// that a teardown's last read before its delete sees this launch.
+		stampLastLaunch(ctx, iamClient, profileName, launched)
+	} else {
+		// Create instance profile (idempotent under concurrency — #64),
+		// stamped as it is created.
+		profileTags := c.iamTagMap(config.Tags)
+		profileTags[instancerole.LastLaunchTagKey] = launched
 		err := retryIAM(func() error {
 			_, e := iamClient.CreateInstanceProfile(ctx, &iam.CreateInstanceProfileInput{
 				InstanceProfileName: aws.String(profileName),
-				Tags:                c.buildIAMTags(config.Tags),
+				Tags:                iamtags.FromMap(profileTags),
 			})
 			return e
 		})

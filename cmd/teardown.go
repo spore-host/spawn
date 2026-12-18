@@ -61,6 +61,15 @@ non-zero. Dependents go first: an
 instance before its security group and profile, a profile before its role, a
 role before its policies.
 
+A spawn-instance-* instance profile whose role is gone is deleted only when no
+launch has used it for 24 hours, by the spawn:last-launch tag each launch that
+creates or reuses it writes, and nothing else keeps it: no live instance holds
+it and no schedule names it. Inside the 24 hours it is refused, left for now.
+One with no spawn:last-launch tag, which an older spawn left, is refused too:
+nothing shows that a launch is not reusing it. Right before the delete, its
+instances, its role and the profile are read again, and the delete never takes
+a role out of it, so IAM refuses it if a launch has put its role back.
+
 --mode report (the default) re-checks everything and deletes nothing: it says
 what reap would do. --mode reap deletes, and needs --yes.
 

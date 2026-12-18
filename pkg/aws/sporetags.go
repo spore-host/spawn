@@ -19,6 +19,7 @@ import (
 	"github.com/spore-host/libs/tags/iamtags"
 	"github.com/spore-host/libs/tags/s3tags"
 
+	"github.com/spore-host/spawn/pkg/instancerole"
 	"github.com/spore-host/spawn/pkg/sporetags"
 )
 
@@ -129,6 +130,44 @@ func convergeProfileTags(ctx context.Context, api any, profile string, existing 
 	if _, err := t.TagInstanceProfile(ctx, &iam.TagInstanceProfileInput{InstanceProfileName: aws.String(profile), Tags: iamtags.FromMap(add)}); err != nil {
 		warnConverge("iam:TagInstanceProfile", "instance profile "+profile, err)
 	}
+}
+
+// stampLastLaunch writes instancerole.LastLaunchTagKey=launched on the
+// existing instance profile a launch is reusing (spawn#1739), which a
+// teardown's grace for a profile whose role is gone counts from. It is
+// best-effort, as the converge is: the profile works the same without it,
+// and a profile that holds its role is never deleted as orphaned however old
+// its stamp, so a launch is not failed for it. IAM's ConcurrentModification
+// is not waited out: another tag write on this profile is in flight, in
+// practice a concurrent launch writing the same stamp, and a fan-out of
+// launches (#648) would otherwise queue behind each other here.
+func stampLastLaunch(ctx context.Context, api profileTagger, profile, launched string) {
+	err := retryIAM(func() error {
+		_, e := api.TagInstanceProfile(ctx, &iam.TagInstanceProfileInput{InstanceProfileName: aws.String(profile),
+			Tags: iamtags.FromMap(map[string]string{instancerole.LastLaunchTagKey: launched})})
+		if isConcurrentModification(e) {
+			return nil
+		}
+		return e
+	})
+	if err != nil {
+		warnStamp(profile, err)
+	}
+}
+
+// stampWarned is set once warnStamp has printed.
+var stampWarned sync.Once
+
+// warnStamp reports, once, that a launch could not stamp the profile it
+// reuses. Unlike warnConverge it reports an AccessDenied too: a principal
+// that may not tag the profile leaves its stamp behind every launch, and
+// that is worth knowing once.
+var warnStamp = func(profile string, err error) {
+	stampWarned.Do(func() {
+		fmt.Fprintf(os.Stderr, "⚠️  could not record this launch on instance profile %s (iam:TagInstanceProfile: %v); "+
+			"the launch goes on, but if the profile's role is later deleted, teardown judges it by its previous %s (#1739)\n",
+			profile, err, instancerole.LastLaunchTagKey)
+	})
 }
 
 // convergePolicyTags is convergeRoleTags for a managed policy.

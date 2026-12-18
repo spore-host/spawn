@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`spawn teardown` deletes a `spawn-instance-*` instance profile whose role
+  is gone, once no launch has used it for 24 hours** (#1739). An earlier
+  teardown that deleted a per-task role and not its profile left the profile
+  for good: teardown refused it, "its role is gone; a launch with the same
+  policies may reuse it", because profile names are deterministic and a
+  launch reuses an empty one and puts the role back, so the profile's age
+  says nothing. Now every launch that creates or reuses a per-task profile
+  tags it `spawn:last-launch=<RFC 3339 time>`, and teardown deletes a profile
+  whose role is gone only when every rule holds: the tag is at least 24 hours
+  old (the per-task grace), the profile is tagged spawn's and is not
+  spore.host's own service or permanent, no live instance holds it, and no
+  schedule names it.
+
+  - Inside the 24 hours the profile is `refused`, left for now, and is not a
+    failure: `at the re-check: its role is gone, but a launch used it within
+    the 24h grace (spawn:last-launch=<time>); a later teardown deletes it
+    after <time>`.
+  - A profile with no `spawn:last-launch` tag, which an older spawn last
+    launched with, is still `refused`, with exit 0, and not deleted: nothing
+    shows that a launch is not reusing it. A launch that reuses it tags it.
+    A tag that is not a time is refused the same way.
+  - Right before the delete, teardown reads the instances that may hold the
+    profile again, then the role and the profile, and refuses the delete if
+    the role exists again or the profile holds a role. The delete never
+    takes a role out of the profile, so IAM itself refuses it if a launch
+    puts the role back after that read (`at the delete: in use: IAM reports
+    a role in it: a launch with the same policies is reusing it`).
+  - `spawn footprint` says what the rule makes of such a profile's tags in
+    its row's reason; teardown's re-check still decides.
+  - The tag is written in `CreateInstanceProfile` itself for a new profile,
+    and with `iam:TagInstanceProfile` for one a launch reuses. That second
+    write is best effort: when it fails, the launch goes on with a warning,
+    and teardown judges the profile by its previous `spawn:last-launch`.
+    Every launch command already needs `iam:TagInstanceProfile` to tag the
+    profiles it creates, so there are no IAM changes.
+
+  The TTL reaper's account-idle report now logs such a profile past the grace
+  as `would-delete`. To deploy, update the reaper's Lambda code: the operated
+  reaper's SAM stack, and `spawn reaper deploy` for a self-hosted one.
+
 ### Security
 
 - **The test-only `github.com/go-chi/chi/v5` requirement is raised from v5.3.2
@@ -14,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only through the Substrate emulator in `pkg/testutil`, and no spawn binary
   links it, so govulncheck listed both as imported, not called. It now lists
   neither.
+
 
 ## [0.177.0] - 2026-12-17
 

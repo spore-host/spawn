@@ -191,9 +191,14 @@ func (f *EC2) DescribeInstances(context.Context, *ec2.DescribeInstancesInput, ..
 
 // IAM is the account's roles, each with its same-name profile. Deleted
 // records the roles DeleteRole removed.
+//
+// Orphans are profiles whose same-name role is gone (spawn#1739), by name:
+// their tags. They hold no role, ListRoles does not list them, and
+// DeleteInstanceProfile removes them.
 type IAM struct {
 	mu      sync.Mutex
 	Roles   map[string]time.Time // name -> created (and last used)
+	Orphans map[string]map[string]string
 	Deleted []string
 	Mutated []string
 }
@@ -248,6 +253,15 @@ func (f *IAM) GetInstanceProfile(_ context.Context, in *iam.GetInstanceProfileIn
 	defer f.mu.Unlock()
 	c, ok := f.Roles[aws.ToString(in.InstanceProfileName)]
 	if !ok {
+		if t, orphan := f.Orphans[aws.ToString(in.InstanceProfileName)]; orphan {
+			var ts []iamtypes.Tag
+			for k, v := range t {
+				ts = append(ts, iamtypes.Tag{Key: aws.String(k), Value: aws.String(v)})
+			}
+			return &iam.GetInstanceProfileOutput{InstanceProfile: &iamtypes.InstanceProfile{
+				InstanceProfileName: in.InstanceProfileName, Tags: ts, CreateDate: aws.Time(time.Now().Add(-30 * 24 * time.Hour)),
+			}}, nil
+		}
 		return nil, &iamtypes.NoSuchEntityException{Message: aws.String("no profile")}
 	}
 	return &iam.GetInstanceProfileOutput{InstanceProfile: &iamtypes.InstanceProfile{
@@ -290,7 +304,11 @@ func (f *IAM) RemoveRoleFromInstanceProfile(_ context.Context, in *iam.RemoveRol
 
 // DeleteInstanceProfile implements instancerole.API.
 func (f *IAM) DeleteInstanceProfile(_ context.Context, in *iam.DeleteInstanceProfileInput, _ ...func(*iam.Options)) (*iam.DeleteInstanceProfileOutput, error) {
-	f.mutate("DeleteInstanceProfile", aws.ToString(in.InstanceProfileName))
+	n := aws.ToString(in.InstanceProfileName)
+	f.mutate("DeleteInstanceProfile", n)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.Orphans, n)
 	return &iam.DeleteInstanceProfileOutput{}, nil
 }
 

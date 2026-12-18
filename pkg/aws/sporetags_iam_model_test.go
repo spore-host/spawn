@@ -29,7 +29,9 @@ type iamModel struct {
 	// denyTaggedCreatePolicy refuses a CreatePolicy that carries tags, as
 	// IAM does for a principal without iam:TagPolicy.
 	denyTaggedCreatePolicy bool
-	calls                  []string
+	// tagProfileErr fails every TagInstanceProfile (spawn#1739).
+	tagProfileErr error
+	calls         []string
 }
 
 type modelRole struct {
@@ -218,6 +220,9 @@ func (m *iamModel) answer(service, op string, in any) (any, error) {
 		addTags(p.tags, v.Tags)
 		m.profiles[name] = p
 	case *iam.TagInstanceProfileInput:
+		if m.tagProfileErr != nil {
+			return nil, m.tagProfileErr
+		}
 		p, ok := m.profiles[aws.ToString(v.InstanceProfileName)]
 		if !ok {
 			return nil, sdkanswer.Err("NoSuchEntity")
