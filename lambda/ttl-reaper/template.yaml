@@ -282,9 +282,11 @@ Parameters:
       in the lease table (its users cannot write it, or spawn never ran
       there) is skipped as lease unavailable and never idle-torn-down. A plan
       is HELD (spawn#1684) for the global scope while any scanned region's
-      lease is unavailable, and for any scope whose footprint listings failed
-      where they can keep a resource: 'report' logs it labelled held=true,
-      'reap' does not claim or plan it. The infra account is always refused.
+      lease cannot be read (a region never marked no longer holds it:
+      spawn#1743, every launch on spawn's IAM marks the global scope), and for
+      any scope whose footprint listings failed where they can keep a
+      resource: 'report' logs it labelled held=true, 'reap' does not claim or
+      plan it. The infra account is always refused.
       The member accounts' role stack (ttl-reaper-cross-account-role.yaml)
       must be redeployed for the lease and footprint grants (cloudformation
       ListStacks since spawn#1684, ListStackResources since spawn#1689);

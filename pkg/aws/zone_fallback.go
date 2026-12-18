@@ -295,8 +295,10 @@ type zoneLaunchAPI interface {
 // other zones offering the type. The result's ZoneAttempts are the attempts
 // that failed before the one that launched.
 func (c *Client) LaunchWithZoneFallback(ctx context.Context, launchConfig LaunchConfig, out io.Writer) (*LaunchResult, error) {
-	// As Launch: mark the lifecycle lease before anything is created (spawn#1654).
-	if err := lifecyclemark.Mark(ctx, c.cfg, c.regionalConfig(launchConfig.Region).Region); err != nil {
+	// As Launch: mark the lifecycle lease before anything is created
+	// (spawn#1654), the global scope too when the instance runs on spawn's
+	// IAM (spawn#1743).
+	if err := lifecyclemark.Mark(ctx, c.cfg, lifecyclemark.LaunchScopes(c.regionalConfig(launchConfig.Region).Region, launchConfig.IamInstanceProfile)...); err != nil {
 		return nil, err
 	}
 	p, err := c.prepareLaunch(ctx, launchConfig)

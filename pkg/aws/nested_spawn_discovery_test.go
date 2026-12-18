@@ -113,17 +113,24 @@ var nestedSpawnNotGranted = map[string]string{
 const nestedBPANotGranted = "the VPC Block Public Access read (#1691): denied, the launch warns and goes on; the role's inline fallback has no room left"
 
 // nestedLeaseMarkNotGranted is why the nested role holds no grant on the
-// lifecycle lease table (spawn#1672). A child's mark is refused, silently by
-// design (one line in spawn's diagnostic log), and the launch goes on. A
-// child is launched by a live head, a spawn:managed instance, which keeps its
-// own region and the global scope active, so no idle teardown can claim
-// them; only a child launched into another region than its head's is not
-// fenced by the lease. Granting it would let an instance's workload write the
-// account's lease: forge a lease or a closing sentinel that makes every
-// spawn create in the account wait up to 10 minutes, or reset another
-// tool's item.
+// lifecycle lease table (spawn#1672, kept by spawn#1743). A child's launch
+// marks its region and, as it runs on spawn's IAM, the global scope
+// (lifecyclemark.LaunchScopes); both marks are refused, silently by design
+// (one line in spawn's diagnostic log), and the launch goes on. A child is
+// launched by a live head, a spawn:managed instance, which keeps its own
+// region active and the global scope too: the reaper's global verdict counts
+// a live spawn instance in any enabled region. So no idle teardown can claim
+// the global scope while a child launches, which is what the idle teardown
+// relies on now that it no longer holds the global scope for an unmarked
+// region (spawn#1743), and the grace covers a head that terminates
+// mid-launch. Only a child launched into another region than its head's is
+// not fenced in that region by the lease. Granting it would let an
+// instance's workload write the account's lease: forge a lease or a closing
+// sentinel that makes every spawn create in the account wait up to 10
+// minutes, or reset another tool's item. (Nor is there room for it: the
+// role's inline fallback is within a few bytes of IAM's limit.)
 const nestedLeaseMarkNotGranted = "the lease mark on table/spore-host-lifecycle (pkg/lifecyclemark); a nested child's " +
-	"region is kept active by its live head, and the grant would let a workload write the account's lease (spawn#1672)"
+	"region and the global scope are kept active by its live head, and the grant would let a workload write the account's lease (spawn#1672, spawn#1743)"
 
 // nestedSpawnNeedsNoGrant are calls IAM does not authorize.
 var nestedSpawnNeedsNoGrant = map[string]bool{

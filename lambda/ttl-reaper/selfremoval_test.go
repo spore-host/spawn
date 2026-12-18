@@ -453,16 +453,34 @@ func TestSelfRemovalHoldOnlyWhenNothingIsActive(t *testing.T) {
 	}
 }
 
-// A scope no creator has marked is never torn down, and while a covered
-// region is unmarked the global scope is held (spawn#1684, owner decision): a
-// launch there would not fence a teardown. The reaper's removal is planned
-// under the global scope's lease, so it waits too, and is planned once a
-// creator has marked the region and it, too, has been idle past the grace.
-// (Before #1684 an unmarked idle region did not block the removal.)
-func TestSelfRemovalWaitsForEveryRegionToBeMarked(t *testing.T) {
+// A scope no creator has marked is never torn down, and since spawn#1743 it
+// does not hold the global scope either: every launch on spawn's IAM marks
+// the global scope itself. So the reaper's removal, planned under the global
+// scope's lease, is planned once every marked scope is reported, an unmarked
+// idle region notwithstanding. (Under spawn#1684 it waited for every covered
+// region to be marked, which in a real account never happened.) A covered
+// region whose lease cannot be read still holds the global scope, and so the
+// removal, until it can be read.
+func TestSelfRemovalDoesNotWaitForAnUnmarkedRegion(t *testing.T) {
 	w, f := selfWorld(t)
 	w.r.regions = []string{"us-east-1", "us-west-2"}
-	w.markActive("us-east-1", lifecycle.ScopeGlobal)
+	w.markActive("us-east-1", lifecycle.ScopeGlobal) // us-west-2 never marked
+	w.run()
+	w.clock.add(25 * time.Hour)
+	sum := w.run()
+	if sum.SelfRemovalPlanned != 1 || sum.SelfRemovalBlocked != 0 || sum.AccountIdleHeldUnmarked != 0 {
+		t.Fatalf("want the removal planned with us-west-2 never marked: %+v\n%s", sum, w.logs.String())
+	}
+	if len(f.writes) != 0 {
+		t.Fatalf("wrote %v", f.writes)
+	}
+}
+
+func TestSelfRemovalWaitsForAnUnreadableRegion(t *testing.T) {
+	w, f := selfWorld(t)
+	w.r.regions = []string{"us-east-1", "us-west-2"}
+	w.markActive("us-east-1", "us-west-2", lifecycle.ScopeGlobal)
+	w.unreadable["us-west-2"] = true
 	w.run()
 	w.clock.add(25 * time.Hour)
 	sum := w.run()
@@ -470,14 +488,14 @@ func TestSelfRemovalWaitsForEveryRegionToBeMarked(t *testing.T) {
 		t.Fatalf("want the removal blocked by the held global scope: %+v\n%s", sum, w.logs.String())
 	}
 	if !strings.Contains(w.logs.String(), "reaper-selfremoval: account="+idleAcct+": not planned: the global scope is held: "+
-		"lease unavailable in 1 of 2 covered regions (no spawn creator has marked us-west-2)") {
-		t.Errorf("the block does not name the unmarked region:\n%s", w.logs.String())
+		"lease unreadable in 1 of 2 covered regions (the lease of us-west-2 could not be read or updated)") {
+		t.Errorf("the block does not name the unreadable region:\n%s", w.logs.String())
 	}
-	w.markActive("us-west-2")
+	delete(w.unreadable, "us-west-2")
 	w.run()
 	w.clock.add(25 * time.Hour)
 	if sum := w.run(); sum.SelfRemovalPlanned != 1 || sum.AccountIdleHeldUnmarked != 0 {
-		t.Fatalf("once every region is marked and idle: %+v\n%s", sum, w.logs.String())
+		t.Fatalf("once the lease is readable and every scope idle: %+v\n%s", sum, w.logs.String())
 	}
 	if len(f.writes) != 0 {
 		t.Fatalf("wrote %v", f.writes)

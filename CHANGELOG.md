@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Idle teardown can now plan the removal of spawn's global IAM. Every
+  launch that runs on spawn's IAM marks the global lease** (#1743). The
+  reaper's account-idle sweep held the global scope (IAM) while any covered
+  region had no spawn lease mark (#1684). In a real account that hold never
+  lifted: users launch in only a few regions, and a regional teardown that
+  finishes removes spawn's item in its region, leaving it unmarked again.
+  The dev account's first report after the grace held global for the 10 of
+  11 regions nobody had launched in. Under `REAPER_ACCOUNT_IDLE=reap`,
+  spawn's global IAM would never have been removed.
+
+  - **Launches mark the global scope when they reuse IAM, not only when they
+    create it.** Launches marked their region, and the global scope was
+    marked only inside the IAM setup calls (`SetupSporedIAMRole`,
+    `CreateOrGetInstanceProfile`). Some launches skip those calls:
+    - a nested spore's children;
+    - `--instance-profile` naming a spawn profile;
+    - any launch whose profile was resolved earlier.
+
+    Those launches marked only their region, so a global teardown could
+    delete a role a new instance was about to use. `Launch` and
+    `LaunchWithZoneFallback` (every CLI launch path, and `pkg/launcher`'s
+    callers) now also mark the global scope whenever the instance's profile
+    is one spawn's teardown may delete (`spored-instance-profile`, or any
+    `spawn-instance-*`). The egress proxy's launch does the same, before it
+    sets up its profile. As with every mark, a launch fails only while a
+    teardown holds the lease, after waiting up to 10 minutes.
+  - **A profile that isn't spawn's** (`--instance-profile` naming your own)
+    marks only its region. spawn's teardown never deletes it, so the global
+    lease would protect nothing, and the launch would only wait on, or be
+    refused by, a teardown that can't touch it.
+  - **The hold for regions that were never marked is gone.** A region whose
+    lease can't be read still holds the global scope, and so does an
+    incomplete footprint. The summary counter `account_idle_held_unmarked`
+    keeps its name, so existing queries and alarms still work, but it now
+    counts global scopes held because a region's lease couldn't be read. The
+    self-hosted reaper's removal of itself follows the same rule.
+  - **Launches whose global mark fails still keep global IAM safe:**
+    - a `--nested-spawn` child (its role still has no lease grant; #1672
+      stands);
+    - spawn-ts, or a spawn older than this release, reusing spawn's IAM;
+    - any identity that can't write the lease table.
+
+    Each of these is launched by, or is, a live spawn instance. The global
+    verdict counts live spawn instances in every enabled region, scanned or
+    not.
+  - **CI now fails on any launch path that doesn't mark the global scope.**
+    `internal/iamcoverage`'s `TestEveryLaunchMarksTheGlobalLease` fails on
+    any path from a command to `RunInstances`, to an orchestrator handoff or
+    to an IAM create that doesn't first pass a mark that can include the
+    global scope.
+
 ### Security
 
 - **The permissions boundary now restricts `iam:PassRole` and

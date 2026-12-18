@@ -148,10 +148,10 @@ func TestAccountIdleJudgesAMixedFleetByTheTimedRules(t *testing.T) {
 	}
 }
 
-// spawn#1684's holds stand under the timed judgment: a region an older spawn
-// marked, or one in use by a creator's pulse, is marked and holds nothing;
-// one no creator has marked holds the global scope, and the hold lifts once
-// it is marked, by a spawn of either version.
+// spawn#1684's remaining hold stands under the timed judgment: a region an
+// older spawn marked, one in use by a creator's pulse, and one no creator
+// has marked hold nothing (spawn#1743); one whose lease cannot be read holds
+// the global scope, and the hold lifts once it can be read.
 func TestAccountIdleHoldsUnderTheTimedJudgment(t *testing.T) {
 	w := newIdleWorld(t).withRegions("us-east-1", "us-west-2", "eu-west-1")
 	w.markActive(lifecycle.ScopeGlobal, "us-east-1")
@@ -160,19 +160,30 @@ func TestAccountIdleHoldsUnderTheTimedJudgment(t *testing.T) {
 	w.clock.add(leasejudge.MarkBound + 25*time.Hour)
 	w.markActive("us-east-1") // in use again
 
-	sum := w.run()
-	if sum.AccountIdleHeldUnmarked != 1 || sum.AccountIdleReported != 1 {
-		t.Fatalf("%+v: want global held for eu-west-1 alone, us-west-2 reported\n%s", sum, w.logs.String())
+	sum := w.run() // eu-west-1 never marked
+	if sum.AccountIdleHeldUnmarked != 0 || sum.AccountIdleReported != 2 || sum.AccountIdleActive != 1 {
+		t.Fatalf("%+v: want global and us-west-2 reported, us-east-1 in use, eu-west-1 holding nothing\n%s", sum, w.logs.String())
 	}
-	w.has(`region=global held=true reason="lease unavailable in 1 of 3 covered regions (no spawn creator has marked eu-west-1): `)
+	w.has("account-idle REPORT account="+idleAcct+" region=global would_delete=1 kept=0",
+		"region=eu-west-1: lease unavailable: no spawn creator has marked this scope active")
 
-	w.v055MarkActive("eu-west-1") // an older spawn marks the last region
-	w.run()
-	w.clock.add(leasejudge.MarkBound + 25*time.Hour)
+	w.unreadable["us-west-2"] = true
+	w.run() // the first idle observation since the release
+	w.clock.add(25 * time.Hour)
 	from := w.logs.Len()
 	sum = w.run()
+	if sum.AccountIdleHeldUnmarked != 1 {
+		t.Fatalf("us-west-2 unreadable: %+v, want global held\n%s", sum, w.logs.String()[from:])
+	}
+	w.has(`region=global held=true reason="lease unreadable in 1 of 3 covered regions (the lease of us-west-2 could not be read or updated): `)
+
+	delete(w.unreadable, "us-west-2")
+	w.run()
+	w.clock.add(25 * time.Hour)
+	from = w.logs.Len()
+	sum = w.run()
 	if sum.AccountIdleHeldUnmarked != 0 || !strings.Contains(w.logs.String()[from:], "account-idle REPORT account="+idleAcct+" region=global would_delete=1 kept=0") {
-		t.Fatalf("every region marked: %+v, want the global plan reported, not held\n%s", sum, w.logs.String()[from:])
+		t.Fatalf("readable again: %+v, want the global plan reported, not held\n%s", sum, w.logs.String()[from:])
 	}
 }
 

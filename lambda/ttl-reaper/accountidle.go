@@ -83,6 +83,30 @@ import (
 // all (the member role predates this grant, or DynamoDB failed) is skipped
 // the same way.
 //
+// Each scope is judged on its own item. The global scope's is marked by
+// every spawn create of IAM and, since spawn#1743, by every launch whose
+// instance runs on spawn's IAM, created or reused, in any region
+// (lifecyclemark.LaunchScopes; internal/iamcoverage
+// TestEveryLaunchMarksTheGlobalLease holds every launch path to it). So the
+// global lease fences a launch in a region no creator has marked as well as
+// in any other, and the global scope needs no region to have been marked
+// (see Held plans).
+//
+// What that rests on, for the launches whose global mark does not take (a
+// nested spore's children: the nested role has no lease grant, spawn#1672; a
+// spawn-ts, or a spawn older than spawn#1743 reusing spawn's IAM, or any
+// creator whose identity may not write the table, whose mark fails
+// silently): each is launched by, or is, a live spawn instance, and the
+// global verdict counts a spawn instance pending through stopped in every
+// region enabled in the account, scanned or not (accountVerdict). A nested
+// child's head is one for as long as it can launch, and the grace covers a
+// head that ends mid-launch, so no global teardown is claimed while it
+// launches. An unfenced launch from a workstation is one from the moment its
+// RunInstances returns: the re-check after the claim and the deleter's
+// in-use check before each delete (teardown.InUse) see it. What remains is
+// what has always remained for a creator that cannot mark, in any scope: a
+// launch whose RunInstances lands between that last check and the delete.
+//
 // Each run records what the signals say with lifecycle Observe, as the one
 // component that sees every activity signal of spawn: ACTIVE while one is
 // live, IDLE (with idleSince) when none is. That record is also what ends an
@@ -119,14 +143,20 @@ import (
 //
 // A plan is HELD, never run, while either of these holds:
 //
-//   - for the global scope, any region the reaper covers has its lease
-//     unavailable (no creator has marked it, or it cannot be read). A launch
-//     there marks nothing, so nothing would fence a teardown of the IAM it
-//     uses: today every spawn-ts launch (spawn-ts#143). This is the owner's
-//     decision, and matches setup-account's promise that an account whose
-//     lease is not writable is never idle-torn-down. It lifts by itself once
-//     a creator has marked every covered region. The regional scopes are
-//     judged as before.
+//   - for the global scope, any region the reaper covers has a lease that
+//     cannot be read (the read or the Observe failed: a member role without
+//     the grant there, DynamoDB failing, a closer still deleting the table).
+//     The reaper cannot tell what that region's item holds (a creator's live
+//     mark, a teardown's lease), and a read that fails counts against a
+//     teardown here as everywhere in this sweep. It lifts by itself once the
+//     lease can be read. A region no creator has marked does not hold the
+//     global scope any more (spawn#1743, the owner's decision of
+//     2026-12-18, amending spawn#1684's): it never lifted in a real account,
+//     as users launch in a few of the covered regions, and a regional
+//     teardown that finishes removes spawn's item from its region, leaving
+//     it unmarked again. Every launch on spawn's IAM marks the global scope
+//     instead (The lease). The regional scopes are judged as before: one no
+//     creator has marked is skipped, never torn down.
 //   - the footprint is incomplete for the scope: a listing failed whose rows
 //     can keep a resource from deletion (pkg/aws FootprintGap; a gap in a
 //     region holds that region's plan and the global one).
@@ -137,9 +167,11 @@ import (
 // report mode the full plan is still logged, every line labelled held=true,
 // after a line giving the reason, so reports stay informative. A held plan is
 // counted once (spawn#1689), in account_idle_held_unmarked when it is held for
-// an unmarked region, else in account_idle_held_incomplete, and the same in
-// both modes: unmarked before the claim, incomplete once the footprint is
-// read, whether or not a plan is then logged. It is not counted in
+// an unreadable region (the metric's name predates spawn#1743, when it also
+// counted regions never marked, and is kept so that queries and alarms on it
+// still read it), else in account_idle_held_incomplete, and the same in both
+// modes: unreadable before the claim, incomplete once the footprint is read,
+// whether or not a plan is then logged. It is not counted in
 // account_idle_reported or account_idle_would_delete, and the self-hosted
 // reaper never plans its own removal under one.
 //
@@ -150,12 +182,12 @@ import (
 // grace: it stays due, and its hold is logged and counted on every run (every
 // Schedule, 10 minutes by default) until the hold lifts. It is not
 // rate-limited: the Lambda keeps no state between runs to limit it with, and
-// a held reap is an account the owner has to act on (a covered region no
-// creator has marked), which a once-per-grace line would leave looking
-// resolved for a day. So under reap, account_idle_held_unmarked is how many global scopes
-// are held now, not how many holds began; alarm on it being non-zero, not on
-// its sum. A scope held for an incomplete footprint is claimed and released
-// in either mode, so it is once per grace in both.
+// a held reap is an account the owner has to act on (a covered region whose
+// lease the member role cannot read), which a once-per-grace line would leave
+// looking resolved for a day. So under reap, account_idle_held_unmarked is how
+// many global scopes are held now, not how many holds began; alarm on it being
+// non-zero, not on its sum. A scope held for an incomplete footprint is
+// claimed and released in either mode, so it is once per grace in both.
 const (
 	accountIdleOff    = reaperconfig.ModeOff
 	accountIdleReport = reaperconfig.ModeReport
@@ -748,7 +780,7 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 	if selfRemoval {
 		held, waiting = holdForSelfRemoval(judged)
 	}
-	unmarked := unmarkedHold(judged)
+	unreadable := unreadableHold(judged)
 	var fp *idleFootprint
 	reported, heldScopes := map[string]bool{}, map[string]bool{}
 	for _, j := range judged {
@@ -764,23 +796,23 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 		}
 		h := planHold{}
 		if scope == lifecycle.ScopeGlobal {
-			h.unmarked = unmarked
+			h.unreadable = unreadable
 		}
-		if h.unmarked != "" {
+		if h.unreadable != "" {
 			// Counted here, before the claim, in either mode, so report and
 			// reap count the same holds whatever follows (spawn#1689): a
 			// claim that fails, activity at the re-check, no footprint.
 			sum.AccountIdleHeldUnmarked++
 		}
-		if h.unmarked != "" && r.accountIdle == accountIdleReap {
+		if h.unreadable != "" && r.accountIdle == accountIdleReap {
 			// Reap holds before the claim: nothing is claimed, planned or
-			// deleted while a covered region cannot fence a launch.
+			// deleted while a covered region's lease cannot be read.
 			heldScopes[scope] = true
 			log.Printf("account-idle: account=%s region=%s: idle for %s, past the grace; held: %s; not claimed, nothing planned or deleted",
-				acct.accountID, scope, j.idleFor.Round(time.Minute), h.unmarked)
+				acct.accountID, scope, j.idleFor.Round(time.Minute), h.unreadable)
 			if selfRemoval {
 				sum.SelfRemovalBlocked++
-				log.Printf("reaper-selfremoval: account=%s: not planned: the global scope is held: %s", acct.accountID, h.unmarked)
+				log.Printf("reaper-selfremoval: account=%s: not planned: the global scope is held: %s", acct.accountID, h.unreadable)
 			}
 			continue
 		}
@@ -810,8 +842,8 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 		if fp != nil {
 			h.incomplete = incompleteHold(scope, fp.gaps)
 		}
-		if h.unmarked == "" && h.incomplete != "" {
-			// Each held plan is counted once: as unmarked (above) when it
+		if h.unreadable == "" && h.incomplete != "" {
+			// Each held plan is counted once: as unreadable (above) when it
 			// is, else here, before reportScope, whose early returns would
 			// otherwise leave it uncounted in report mode (spawn#1689).
 			sum.AccountIdleHeldIncomplete++
@@ -857,18 +889,18 @@ type idleFootprint struct {
 	deleter footprint.Deleter
 }
 
-// planHold is why a due scope's plan is held (spawn#1684): unmarked for the
-// global scope while a covered region's lease is unavailable, incomplete
+// planHold is why a due scope's plan is held (spawn#1684): unreadable for
+// the global scope while a covered region's lease cannot be read, incomplete
 // while its footprint has a gap in the scope. Empty strings: not held.
 type planHold struct {
-	unmarked, incomplete string
+	unreadable, incomplete string
 }
 
-func (h planHold) none() bool { return h.unmarked == "" && h.incomplete == "" }
+func (h planHold) none() bool { return h.unreadable == "" && h.incomplete == "" }
 
 func (h planHold) String() string {
 	var why []string
-	for _, w := range []string{h.unmarked, h.incomplete} {
+	for _, w := range []string{h.unreadable, h.incomplete} {
 		if w != "" {
 			why = append(why, w)
 		}
@@ -876,39 +908,30 @@ func (h planHold) String() string {
 	return strings.Join(why, "; ")
 }
 
-// unmarkedHold is why the global scope is held while a region the reaper
-// covers has its lease unavailable: never marked by a creator, or unreadable
-// (spawn#1684). "" once every covered region is marked.
-func unmarkedHold(js []scopeJudgment) string {
-	var unmarked, unreadable []string
+// unreadableHold is why the global scope is held while a region the reaper
+// covers has a lease that cannot be read or observed (spawn#1684): "" once
+// every covered region's can be. A region no creator has marked does not
+// hold it (spawn#1743): every launch on spawn's IAM marks the global scope
+// itself, so the global lease fences a launch there.
+func unreadableHold(js []scopeJudgment) string {
+	var unreadable []string
 	covered := 0
 	for _, j := range js {
 		if j.scope == lifecycle.ScopeGlobal {
 			continue
 		}
 		covered++
-		switch j.state {
-		case scopeUnmarked:
-			unmarked = append(unmarked, j.scope)
-		case scopeUnavailable:
+		if j.state == scopeUnavailable {
 			unreadable = append(unreadable, j.scope)
 		}
 	}
-	if len(unmarked)+len(unreadable) == 0 {
+	if len(unreadable) == 0 {
 		return ""
 	}
-	sort.Strings(unmarked)
 	sort.Strings(unreadable)
-	var which []string
-	if len(unmarked) > 0 {
-		which = append(which, "no spawn creator has marked "+strings.Join(unmarked, ", "))
-	}
-	if len(unreadable) > 0 {
-		which = append(which, "the lease of "+strings.Join(unreadable, ", ")+" could not be read or updated")
-	}
-	return fmt.Sprintf("lease unavailable in %d of %d covered regions (%s): a launch there would not stop this teardown, "+
-		"so the global scope is held until a creator has marked every covered region (spawn#1684)",
-		len(unmarked)+len(unreadable), covered, strings.Join(which, "; "))
+	return fmt.Sprintf("lease unreadable in %d of %d covered regions (the lease of %s could not be read or updated): "+
+		"what is in use there cannot be told, so the global scope is held until it can be read (spawn#1684)",
+		len(unreadable), covered, strings.Join(unreadable, ", "))
 }
 
 // incompleteHold is why scope's plan is held for its footprint's gaps: any

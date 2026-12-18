@@ -6,12 +6,15 @@
 // (an instance, a security group, a key pair, a placement group, an Elastic
 // IP, an IAM role, instance profile or managed policy, a bucket, a pool queue,
 // an FSx filesystem) calls Mark first, in the account it creates in, with the
-// region it creates in, or ScopeGlobal for IAM. Mark is lifecycle.MarkActive:
+// region it creates in, or ScopeGlobal for IAM. A launch marks ScopeGlobal
+// too whenever its instance runs on spawn's IAM, created or reused
+// (LaunchScopes, spawn#1743). Mark is lifecycle.MarkActive:
 // it records spawn ACTIVE in that scope's item of the spore-host-lifecycle
 // table, after any teardown that holds the lease has finished or given it up
 // (it waits for one, up to lifecycle's 10 minutes), and takes over a lease
 // whose holder has gone. internal/iamcoverage holds every creating path to
-// it (TestEveryCreatorMarksTheLease).
+// it (TestEveryCreatorMarksTheLease), and every launch and IAM create to a
+// mark that includes ScopeGlobal (TestEveryLaunchMarksTheGlobalLease).
 //
 // # A pulse, not a mark that ends (spawn#1705)
 //
@@ -79,9 +82,14 @@
 // whose creators can never mark it is never torn down for idleness. In a
 // shared account where some users can mark and some cannot, a launch by one
 // who cannot is still seen by the teardown's own activity re-check, but not
-// fenced by the lease. `spawn setup-account` provisions these actions as the
-// customer-managed policy UserPolicy (spawn#1666); an account is lease-enabled
-// for the users an administrator attaches it to.
+// fenced by the lease. The same holds for the global scope once anyone has
+// marked it (an administrator's `spawn setup-account` does): it is judged
+// on its own item, whichever regions are marked (spawn#1743), and a launch
+// whose global mark fails is seen as the live spawn instance it makes, by
+// the global verdict, which counts one in every enabled region, and by the
+// re-checks before any delete. `spawn setup-account` provisions these
+// actions as the customer-managed policy UserPolicy (spawn#1666); an account
+// is lease-enabled for the users an administrator attaches it to.
 //
 // Outside the aws partition (GovCloud, China, the ISO partitions) ScopeGlobal
 // is not marked: its table is in ControlRegion, which those credentials
@@ -172,6 +180,48 @@ func tableRegion(scope string) string {
 
 // ScopeGlobal is the scope of spawn's account-wide resources.
 const ScopeGlobal = lifecycle.ScopeGlobal
+
+// LaunchScopes are what a launch in region, of an instance with the instance
+// profile profile, marks before it runs the instance (spawn#1743): region,
+// and ScopeGlobal when the profile is spawn's (UsesSpawnIAM), whether this
+// launch created it or reuses it. The global lease then fences every launch
+// that runs on spawn's IAM, in every region, so a global teardown never
+// deletes a role or profile a launch is about to hand to an instance, and the
+// idle teardown needs no covered region to have been marked before it judges
+// the global scope.
+//
+// A profile that is not spawn's (--instance-profile naming the user's own)
+// marks only region: spawn's teardown never deletes it (it matches none of
+// footprintspawn.Patterns, which are what a plan is made with, and it carries
+// no spore-host:managed-by=spawn tag), so the global lease would fence
+// nothing, and the launch would only wait on, and be refused by, a teardown
+// that cannot touch what it uses. No profile at all is the same: the instance
+// runs with no IAM.
+func LaunchScopes(region, profile string) []string {
+	if UsesSpawnIAM(profile) {
+		return []string{region, ScopeGlobal}
+	}
+	return []string{region}
+}
+
+// UsesSpawnIAM reports whether an instance profile is one spawn's teardown
+// may delete: its name matches footprintspawn.Patterns for instance profiles
+// (the shared spored-instance-profile, and the spawn-instance-* family:
+// per-task, pool and nested profiles). The rule is the teardown's own, so the
+// two cannot drift apart. It is matched without case: IAM names are unique
+// regardless of case, so a profile named in another case can only be spawn's.
+func UsesSpawnIAM(profile string) bool {
+	if profile == "" {
+		return false
+	}
+	name := strings.ToLower(profile)
+	for _, p := range footprintspawn.Patterns {
+		if p.Type == footprintspawn.TypeInstanceProfile && p.Pattern.MatchString(name) {
+			return true
+		}
+	}
+	return false
+}
 
 // Owner is how a CLI's marks identify themselves in the table's tags.
 const Owner = "spawn-cli"
