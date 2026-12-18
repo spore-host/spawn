@@ -158,6 +158,13 @@ func egressProxyNeed(ctx context.Context, awsClient *aws.Client, cfg *aws.Launch
 	return check.Network, len(check.ViaEgressProxy) > 0, nil
 }
 
+// egressProxyLeaseScopes are what a proxy launch in region marks: the region,
+// and the global scope of the spored profile every proxy runs with
+// (spawn#1743).
+func egressProxyLeaseScopes(region string) []string {
+	return lifecyclemark.LaunchScopes(region, aws.SporedInstanceProfileName)
+}
+
 // egressProxyFor is one VPC's proxy, found or created and ready, the client
 // it was reached through, and the instance profile it runs with.
 type egressProxyFor struct {
@@ -171,15 +178,18 @@ type egressProxyFor struct {
 func findOrCreateEgressProxy(ctx context.Context, awsClient *aws.Client, region string, n aws.PrivateNetwork, idle time.Duration, out io.Writer) (egressProxyFor, error) {
 	client := egressProxyClient(awsClient, region)
 	// The proxy always runs as spored-instance-role, whatever the members
-	// run as: it is shared by every launch in the VPC.
+	// run as: it is shared by every launch in the VPC. So the mark, before
+	// the proxy, its groups and the profile (spawn#1654), is of the region
+	// and the global scope, which fences the shared role whether Profile
+	// sets it up or, on a nested spore, only names it (spawn#1743).
+	if awsClient != nil { // nil only in tests, through the seams
+		if err := lifecyclemark.Mark(ctx, awsClient.Config(), egressProxyLeaseScopes(region)...); err != nil {
+			return egressProxyFor{client: client}, err
+		}
+	}
 	profile, err := client.Profile(ctx)
 	if err != nil {
 		return egressProxyFor{client: client}, err
-	}
-	if awsClient != nil { // nil only in tests, through the seams
-		if err := lifecyclemark.Mark(ctx, awsClient.Config(), region); err != nil { // before the proxy and its groups (spawn#1654)
-			return egressProxyFor{client: client}, err
-		}
 	}
 	result, err := egressProxyFindOrCreate(ctx, client.Deps, deploy.Request{
 		Region: region, VPCID: n.VPCID, AvailabilityZone: n.AvailabilityZone, PublicSubnets: n.PublicSubnets,

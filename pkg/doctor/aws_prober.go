@@ -535,9 +535,10 @@ func (p *awsProber) IdleTeardownLease(ctx context.Context) (string, error) {
 //
 //   - Outside the aws partition it does not pass. Mark never marks ScopeGlobal
 //     there (its table is in ControlRegion, which those credentials cannot
-//     reach: lifecyclemark.GlobalReachable), and the reaper's verdict needs
-//     every scope (pkg/reaperdeploy LeaseIdleness), so the account is never
-//     idle-torn-down.
+//     reach: lifecyclemark.GlobalReachable), so the global scope is never
+//     judged (the sweep skips a scope no creator has marked, and the
+//     reaper's own teardown needs the global scope's verdict: pkg/reaperdeploy
+//     LeaseIdleness), and its IAM is never idle-torn-down.
 //   - The region's table and, for any other region, ControlRegion's are both
 //     probed with the mark's own transaction (lifecyclemark.Probe): a launch
 //     marks the global scope too, and an identity refused there (an SCP that
@@ -605,14 +606,20 @@ func leaseNotChecked(why string) error {
 }
 
 // leaseUnavailable is the idle-teardown check's Warn: the lease table is not
-// writable by principal. It points at the policy `spawn setup-account`
-// provisions for exactly this (spawn#1666).
+// writable by principal, so its launches cannot mark the lease, and nothing
+// holds off an idle teardown of a scope another creator marked while they
+// launch (`spawn setup-account` marks the global one; since spawn#1743 no
+// region left unmarked holds that back). What protects their instances then
+// is only the teardown's check for live instances right before each delete
+// (pkg/teardown). It points at the policy `spawn setup-account` provisions
+// for exactly this (spawn#1666).
 func leaseUnavailable(acct, principal string, err error) error {
-	return fmt.Errorf("idle teardown unavailable: the %s lease table isn't writable by %s (%v). Launches are unaffected, "+
-		"but spawn's idle teardown never tears this account down. An administrator attaches the policy %s "+
-		"(arn:aws:iam::%s:policy/%s, created by `spawn setup-account`) to this identity's group or role; "+
-		"it grants %s on %s", lifecycle.TableName, principal, err, lifecyclemark.UserPolicy, acct, lifecyclemark.UserPolicy,
-		strings.Join(lifecyclemark.UserActions(), ", "), lifecyclemark.TableARNPattern)
+	return fmt.Errorf("launches not fenced against idle teardown: the %s lease table isn't writable by %s (%v). "+
+		"Launches still work, but they can't mark the lease, so nothing holds off an idle teardown of this account "+
+		"while they launch: only the teardown's check for live instances right before each delete protects what they start. "+
+		"Attach the policy %s (arn:aws:iam::%s:policy/%s, created by `spawn setup-account`) to this identity's group or role, "+
+		"or ask an administrator to; it grants %s on %s", lifecycle.TableName, principal, err, lifecyclemark.UserPolicy, acct,
+		lifecyclemark.UserPolicy, strings.Join(lifecyclemark.UserActions(), ", "), lifecyclemark.TableARNPattern)
 }
 
 func (p *awsProber) ReaperConfigured(ctx context.Context) (string, error) {

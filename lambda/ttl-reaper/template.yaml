@@ -278,13 +278,19 @@ Parameters:
       the teardown lease, re-checks, and logs the full teardown plan
       ('account-idle REPORT account=... region=... would_delete=N kept=M'),
       then releases the lease. It NEVER deletes: 'reap' behaves as 'report'
-      until spawn#1657. 'off' skips it. An account no spawn creator has marked
-      in the lease table (its users cannot write it, or spawn never ran
-      there) is skipped as lease unavailable and never idle-torn-down. A plan
-      is HELD (spawn#1684) for the global scope while any scanned region's
-      lease is unavailable, and for any scope whose footprint listings failed
-      where they can keep a resource: 'report' logs it labelled held=true,
-      'reap' does not claim or plan it. The infra account is always refused.
+      until spawn#1657. 'off' skips it. A scope no spawn creator has marked
+      in the lease table (spawn never ran there, or no one who ran it could
+      write the table) is skipped as lease unavailable. 'spawn setup-account'
+      marks the global scope, so the global scope of an account set up with
+      it is judged even when its users cannot write the table: their
+      launches are then not fenced against its teardown, and only the
+      teardown's check for live instances right before each delete protects
+      what they start. A plan is HELD (spawn#1684) for the global scope while
+      any scanned region's lease cannot be read (a region never marked no
+      longer holds it: spawn#1743, every launch on spawn's IAM marks the
+      global scope), and for any scope whose footprint listings failed where
+      they can keep a resource: 'report' logs it labelled held=true, 'reap'
+      does not claim or plan it. The infra account is always refused.
       The member accounts' role stack (ttl-reaper-cross-account-role.yaml)
       must be redeployed for the lease and footprint grants (cloudformation
       ListStacks since spawn#1684, ListStackResources since spawn#1689);

@@ -318,9 +318,11 @@ type Prober interface {
 	Route53Available(ctx context.Context) (detail string, err error)
 	// IdleTeardownLease reports whether this identity can write the
 	// shared-account lifecycle lease (spore-host-lifecycle, spawn#1654).
-	// Launches never depend on it: a refused mark is silent, and only makes
-	// the account "lease unavailable", never idle-torn-down. This check is
-	// where that is said.
+	// Launches never depend on it: a refused mark is silent. But a launch
+	// that cannot mark is not fenced by the lease: an idle teardown of a
+	// scope another creator marked (`spawn setup-account` marks the global
+	// one) is not held off while it launches (spawn#1743). This check is
+	// where that is said, and where the user is told to attach the policy.
 	IdleTeardownLease(ctx context.Context) (detail string, err error)
 	// NitroCoverage reports what the resolved region's Nitro fleet looks like.
 	//
@@ -570,8 +572,9 @@ func Run(ctx context.Context, p Prober) *Report {
 		add("TTL reaper backstop", Pass, detail, "")
 	}
 
-	// Leave-no-trace's idle teardown (spawn#1654): informational, never a
-	// Fail, since no launch depends on the lease.
+	// Leave-no-trace's idle teardown (spawn#1654): a Warn, never a Fail,
+	// since no launch depends on the lease; but one that cannot mark it is
+	// not fenced against a teardown.
 	if detail, err := p.IdleTeardownLease(ctx); err != nil {
 		add("idle teardown", Warn, "", errText(err))
 	} else {

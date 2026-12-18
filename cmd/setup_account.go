@@ -174,9 +174,11 @@ func runSetupAccount(cmd *cobra.Command, _ []string) error {
 	default:
 		fmt.Fprintf(out, "The user lifecycle policy %s is already current.\n", up.ARN)
 	}
-	fmt.Fprintf(out, "Attach it to the IAM groups or roles your spawn users sign in with, so idle teardown can see the account in use:\n"+
+	fmt.Fprintf(out, "Attach it to the IAM groups or roles your spawn users sign in with, so their launches mark the account in use:\n"+
 		"    aws iam attach-group-policy --group-name <group> --policy-arn %s\n"+
-		"Without it spawn works as before, but this account is never torn down for idleness ('spawn doctor' checks it).\n", up.ARN)
+		"Without it launches still work, but they cannot mark the lease, so nothing holds off an idle teardown of this\n"+
+		"account while they launch: only the teardown's check for live instances right before each delete protects\n"+
+		"what they start ('spawn doctor' checks it).\n", up.ARN)
 	return nil
 }
 

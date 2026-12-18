@@ -924,7 +924,7 @@ type Summary struct {
 	// until every scope is due (#1655).
 	AccountIdleHeld int `json:"account_idle_held"`
 	// The plans held, never run (#1684): HeldUnmarked counts global scopes
-	// held while a covered region's lease is unavailable (reap: not
+	// held while a covered region's lease cannot be read (reap: not
 	// claimed), HeldIncomplete scopes held because a footprint listing that
 	// can keep a resource failed (reap: released unplanned). Report mode
 	// logs a held plan labelled held=true and counts it here, not in
@@ -932,7 +932,11 @@ type Summary struct {
 	// HeldUnmarked if it is that, and the same in both modes (#1689). Under
 	// reap a held global scope is never claimed, so it is counted on every
 	// run until the hold lifts, not once per grace (accountidle.go, Held
-	// plans).
+	// plans). HeldUnmarked's name predates #1743: until then a covered
+	// region no creator had marked held the global scope too, and was
+	// counted here. It no longer holds it (every launch on spawn's IAM marks
+	// the global scope), and the name is kept so that queries and alarms on
+	// account_idle_held_unmarked still read it.
 	AccountIdleHeldUnmarked   int `json:"account_idle_held_unmarked"`
 	AccountIdleHeldIncomplete int `json:"account_idle_held_incomplete"`
 

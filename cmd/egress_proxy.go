@@ -757,11 +757,13 @@ func runEgressProxyUpgrade(cmd *cobra.Command, _ []string) error {
 	if !egressProxyConfirm(egressProxyUpgradeYes, "Upgrade the egress proxy?") {
 		return newAborted("Aborted: no egress proxy was launched or terminated.")
 	}
-	profile, err := client.Profile(ctx)
-	if err != nil {
+	// Before the new proxy and the spored profile it runs with: the region
+	// and the global scope (spawn#1654, spawn#1743).
+	if err := lifecyclemark.Mark(ctx, env.awsCfg, egressProxyLeaseScopes(region)...); err != nil {
 		return err
 	}
-	if err := lifecyclemark.Mark(ctx, env.awsCfg, region); err != nil { // before the new proxy (spawn#1654)
+	profile, err := client.Profile(ctx)
+	if err != nil {
 		return err
 	}
 	res, err := egressProxyUpgrade(ctx, client.Deps, deploy.Request{

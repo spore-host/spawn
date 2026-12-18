@@ -149,10 +149,16 @@ func TestMarkDeniedIsSilentLogsOnceAndContinues(t *testing.T) {
 	if n := strings.Count(log, "could not mark spawn active"); n != 1 {
 		t.Fatalf("%d diagnostic lines, want exactly 1:\n%s", n, log)
 	}
-	for _, want := range append([]string{lifecycle.TableName, "never tears it down", "spawn doctor", TableARNPattern, UserPolicy, "spawn setup-account"}, RequiredActions...) {
+	// Since spawn#1743 it no longer says the account is never torn down: a
+	// scope another identity marked is judged, and torn down once idle.
+	for _, want := range append([]string{lifecycle.TableName, "not fenced from a teardown", "torn down once idle", "spawn doctor",
+		TableARNPattern, UserPolicy, "spawn setup-account"}, RequiredActions...) {
 		if !strings.Contains(log, want) {
 			t.Errorf("the diagnostic line does not say %q:\n%s", want, log)
 		}
+	}
+	if strings.Contains(log, "never tears it down") {
+		t.Errorf("the diagnostic line promises the account is never torn down:\n%s", log)
 	}
 	if calls != 1 {
 		t.Errorf("the lease client was built %d times; a refused identity must not be asked again", calls)
@@ -961,5 +967,59 @@ func TestMarkAfterATeardownFailsOpenOnAnythingElse(t *testing.T) {
 				t.Errorf("the second failure was not logged: %q", debug.String())
 			}
 		})
+	}
+}
+
+// spawn#1743: a launch marks the global scope whenever its instance runs on
+// IAM spawn's teardown may delete, created or reused, and only then. The
+// rule is the teardown's own (footprintspawn.Patterns), so every profile
+// name a plan could delete is held to the global lease, and none other.
+func TestLaunchScopes(t *testing.T) {
+	for _, c := range []struct {
+		profile string
+		global  bool
+	}{
+		{"spored-instance-profile", true},                 // the shared default, reused by every plain launch
+		{"spawn-instance-0123abcd", true},                 // a per-task role's profile
+		{"spawn-instance-pool-0123abcd", true},            // a pool's workers
+		{"spawn-instance-nested-0123abcd", true},          // a nested head, or a nested child naming its parent's
+		{"", false},                                       // no profile: the instance runs with no IAM
+		{"my-team-profile", false},                        // --instance-profile naming the user's own
+		{"spored-instance-profile-copy", false},           // whole-name match only
+		{"x-spawn-instance-abc", false},                   // likewise
+		{"spawn-instance-", false},                        // the prefix alone is no spawn profile
+		{"spored-instance-role", false},                   // a role's name, not a profile's
+		{"SPORED-INSTANCE-PROFILE", true},                 // IAM names are unique regardless of case: this can only be spawn's
+		{"lagotto-spawn-instance-abc", false},             // another tool's
+		{"spawn-ttl-reaper-selfscan-role-profile", false}, // the reaper's own, which its stack or self-removal deletes
+	} {
+		got := LaunchScopes("eu-west-1", c.profile)
+		want := []string{"eu-west-1"}
+		if c.global {
+			want = append(want, ScopeGlobal)
+		}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Errorf("LaunchScopes(eu-west-1, %q) = %v, want %v", c.profile, got, want)
+		}
+		if UsesSpawnIAM(c.profile) != c.global {
+			t.Errorf("UsesSpawnIAM(%q) = %t, want %t", c.profile, !c.global, c.global)
+		}
+	}
+	// Every instance-profile pattern the teardown plans with is one a launch
+	// marks the global scope for: a name each pattern matches is marked.
+	n := 0
+	for _, p := range footprintspawn.Patterns {
+		if p.Type != footprintspawn.TypeInstanceProfile {
+			continue
+		}
+		n++
+		for _, name := range []string{"spored-instance-profile", "spawn-instance-x"} {
+			if p.Pattern.MatchString(name) && !UsesSpawnIAM(name) {
+				t.Errorf("the teardown may delete %q (%s), and a launch with it does not mark the global scope", name, p.Pattern)
+			}
+		}
+	}
+	if n == 0 {
+		t.Fatal("footprintspawn.Patterns has no instance-profile pattern: the teardown deletes none, or the type was renamed")
 	}
 }

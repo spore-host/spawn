@@ -28,9 +28,10 @@ import (
 //
 // When: the account-idle sweep (accountidle.go) has, in one run, claimed,
 // re-checked and reported EVERY scope it judges (each scanned region and
-// global; a scope no creator has marked counts only when nothing in it is
-// active, but while any is unmarked the global scope is held, so the removal
-// is not planned: spawn#1684), and the artifact bucket holds nothing but
+// global; a scope no creator has marked counts when nothing in it is active,
+// and since spawn#1743 it no longer holds the global scope; while any covered
+// region's lease cannot be read the global scope is held, so the removal is
+// not planned: spawn#1684), and the artifact bucket holds nothing but
 // ttl-reaper/ objects. No plan held for an incomplete footprint counts. To
 // make "every scope in one run" reachable, a scope that comes due while
 // another is still inside its grace, with none active, is held until they all
@@ -166,9 +167,9 @@ func holdForSelfRemoval(js []scopeJudgment) (held bool, waiting []string) {
 
 // selfRemovalBlocker says why the self-removal is not planned this run, given
 // the scopes reported and those whose plan was held (spawn#1684): "" when
-// every scope was reported, or has never been marked and is idle. (An
-// unmarked region also holds the global scope, which the caller checks
-// first.)
+// every scope was reported, or has never been marked and is idle. (A region
+// whose lease cannot be read also holds the global scope, which the caller
+// checks first; one never marked does not, since spawn#1743.)
 func selfRemovalBlocker(js []scopeJudgment, reported, held map[string]bool) string {
 	var why []string
 	for _, j := range js {

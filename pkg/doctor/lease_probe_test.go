@@ -2,6 +2,7 @@ package doctor
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -57,7 +58,7 @@ func TestProbeLease(t *testing.T) {
 	}
 	unchecked := []string{"dynamodb:CreateTable", "dynamodb:TagResource", "cannot be checked without creating it"}
 	policy := "arn:aws:iam::" + acct + ":policy/" + lifecyclemark.UserPolicy
-	notChecked, unavailable := "idle teardown not checked", "idle teardown unavailable"
+	notChecked, unavailable := "idle teardown not checked", "launches not fenced against idle teardown"
 	type fakes = map[string]*lifecycletest.Fake // nil entry: no table there
 
 	cases := []struct {
@@ -190,5 +191,27 @@ func refuseLeaseAction(action string) func(op string, in any) error {
 			}
 		}
 		return nil
+	}
+}
+
+// spawn#1743: an identity that cannot write the lease is told what that
+// means since every region's mark stopped holding the global teardown back:
+// its launches are not fenced against an idle teardown (`spawn
+// setup-account` marks the global scope, so one is judged), only the
+// teardown's check for live instances before each delete protects them, and
+// the policy is what to attach. Never that the account is spared.
+func TestLeaseUnavailableSaysLaunchesAreNotFenced(t *testing.T) {
+	got := leaseUnavailable("123456789012", "arn:aws:iam::123456789012:user/u", errors.New("in eu-west-1: AccessDenied")).Error()
+	for _, want := range []string{"launches not fenced against idle teardown", "can't mark the lease",
+		"live instances right before each delete", "Attach the policy " + lifecyclemark.UserPolicy,
+		"arn:aws:iam::123456789012:policy/" + lifecyclemark.UserPolicy} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%q does not say %q", got, want)
+		}
+	}
+	for _, bad := range []string{"never", "unaffected"} {
+		if strings.Contains(got, bad) {
+			t.Errorf("%q says %q: the account is torn down once idle, launches or not", got, bad)
+		}
 	}
 }

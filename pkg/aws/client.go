@@ -689,9 +689,12 @@ func retryStopped(ctxErr error, attempts int, rejected error) error {
 // truffle, the suite's pricing authority (#533). See [resolvePricePerHour].
 func (c *Client) Launch(ctx context.Context, launchConfig LaunchConfig) (*LaunchResult, error) {
 	// Leave no trace (spawn#1654): mark spawn active in the launch region's
-	// lifecycle lease before anything is created. It fails the launch only
-	// while a teardown runs there (spawn#1726).
-	if err := lifecyclemark.Mark(ctx, c.cfg, c.regionalConfig(launchConfig.Region).Region); err != nil {
+	// lifecycle lease before anything is created, and in the global scope
+	// when the instance runs on spawn's IAM, whether this launch created the
+	// profile or reuses it (spawn#1743): a nested child, --instance-profile
+	// naming a spawn profile, or a profile set up earlier in the process. It
+	// fails the launch only while a teardown runs there (spawn#1726).
+	if err := lifecyclemark.Mark(ctx, c.cfg, lifecyclemark.LaunchScopes(c.regionalConfig(launchConfig.Region).Region, launchConfig.IamInstanceProfile)...); err != nil {
 		return nil, err
 	}
 	p, err := c.prepareLaunch(ctx, launchConfig)

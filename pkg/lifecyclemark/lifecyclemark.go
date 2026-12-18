@@ -6,12 +6,15 @@
 // (an instance, a security group, a key pair, a placement group, an Elastic
 // IP, an IAM role, instance profile or managed policy, a bucket, a pool queue,
 // an FSx filesystem) calls Mark first, in the account it creates in, with the
-// region it creates in, or ScopeGlobal for IAM. Mark is lifecycle.MarkActive:
+// region it creates in, or ScopeGlobal for IAM. A launch marks ScopeGlobal
+// too whenever its instance runs on spawn's IAM, created or reused
+// (LaunchScopes, spawn#1743). Mark is lifecycle.MarkActive:
 // it records spawn ACTIVE in that scope's item of the spore-host-lifecycle
 // table, after any teardown that holds the lease has finished or given it up
 // (it waits for one, up to lifecycle's 10 minutes), and takes over a lease
 // whose holder has gone. internal/iamcoverage holds every creating path to
-// it (TestEveryCreatorMarksTheLease).
+// it (TestEveryCreatorMarksTheLease), and every launch and IAM create to a
+// mark that includes ScopeGlobal (TestEveryLaunchMarksTheGlobalLease).
 //
 // # A pulse, not a mark that ends (spawn#1705)
 //
@@ -47,8 +50,8 @@
 // stays current through the later ones.
 //
 // Whatever else goes wrong (the caller's identity may not read or write the
-// table, DynamoDB is throttling, the wait ran out on something else), Mark
-// returns nil and prints nothing a user sees. It writes a line to spawn's
+// table, DynamoDB is throttling or cannot be reached, the wait ran out on
+// something else), Mark returns nil and prints nothing a user sees. It writes a line to spawn's
 // diagnostic log (~/.spawn/spawn.log, and stderr with --verbose: the
 // standard log package, which cmd routes there) and the launch goes on.
 // One line per kind of failure and table region, each worded for what it
@@ -62,10 +65,25 @@
 // about that table again in the same process, so a pool of a hundred
 // workers waits for the lease at most once; a refusal of one table (an SCP
 // that denies us-east-1, say) does not stop the marks in another
-// (spawn#1672). What a user does see is a long wait, and its end: when a
+// (spawn#1672). A table it could not reach is not asked about again for
+// unreachableFor (below). What a user does see is a long wait, and its end: when a
 // teardown really holds the lease, a mark waits (up to lifecycle's 10
 // minutes), after waitNotice it says why on stderr, and if the teardown
 // still holds it then, the command fails with ErrTeardownRunning.
+//
+// Each call to a table is bounded by callTimeout, and a table that could
+// not be reached in it, or at all (a dial or DNS failure), is not asked
+// about again for unreachableFor (spawn#1743). Unlike a refusal, which is
+// the identity's IAM and lasts the process, that may pass: a long-lived
+// process (an MCP server, an embedding of pkg/launcher) tries the table
+// again once the window is over, so one passing blip does not leave every
+// later launch unfenced until it restarts. A launch marks the global
+// scope's table in ControlRegion from any region, and a host with no route
+// there (a nested spore's head on a private subnet with only its own
+// region's endpoints) would otherwise wait the SDK's three attempts at its
+// 30 s dial timeout, about a minute and a half, at every launch. The
+// teardown wait is not bounded by it: that is lifecycle's polling between
+// calls, each of which is.
 //
 // Nothing is marked in spore.host's own infra account
 // (footprintspawn.InfraAccountID): no idle teardown ever runs there (the
@@ -73,15 +91,24 @@
 // table beside the live service. `spawn pipeline launch` and the schedule
 // paths create there.
 //
-// The account is then "lease unavailable" for that user: the idle teardown
-// (the TTL reaper's account-idle sweep) only claims a scope whose item a
-// creator has marked at least once (lifecycle.Item.Epoch > 0), so an account
-// whose creators can never mark it is never torn down for idleness. In a
-// shared account where some users can mark and some cannot, a launch by one
-// who cannot is still seen by the teardown's own activity re-check, but not
-// fenced by the lease. `spawn setup-account` provisions these actions as the
-// customer-managed policy UserPolicy (spawn#1666); an account is lease-enabled
-// for the users an administrator attaches it to.
+// The idle teardown (the TTL reaper's account-idle sweep) only claims a
+// scope whose item a creator has marked at least once (lifecycle.Item.Epoch
+// > 0), so a scope no creator could ever mark is "lease unavailable" and not
+// torn down for idleness. But one mark is enough, and a launch by a user who
+// cannot mark is not fenced by the lease in a scope someone else marked. An
+// administrator's `spawn setup-account` marks the global scope, so the global
+// scope of an account set up with it is judged on its own item, whichever
+// regions are marked (spawn#1743), even when none of its users can mark:
+// their launches are then not fenced against its teardown. What protects
+// them is that a launch is a live spawn instance from the moment its
+// RunInstances returns, which the global verdict counts in every enabled
+// region, the re-check after the claim sees, and the deleter reads again
+// right before it deletes each instance profile, role or pool queue
+// (pkg/teardown); what lands in a region after that last read covered it and
+// before the delete is not seen. `spawn setup-account` provisions these
+// actions as the customer-managed policy UserPolicy (spawn#1666), and `spawn
+// doctor` tells a user without them to have it attached; an account is
+// lease-enabled for the users an administrator attaches it to.
 //
 // Outside the aws partition (GovCloud, China, the ISO partitions) ScopeGlobal
 // is not marked: its table is in ControlRegion, which those credentials
@@ -97,6 +124,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"regexp"
 	"sort"
@@ -173,6 +201,48 @@ func tableRegion(scope string) string {
 // ScopeGlobal is the scope of spawn's account-wide resources.
 const ScopeGlobal = lifecycle.ScopeGlobal
 
+// LaunchScopes are what a launch in region, of an instance with the instance
+// profile profile, marks before it runs the instance (spawn#1743): region,
+// and ScopeGlobal when the profile is spawn's (UsesSpawnIAM), whether this
+// launch created it or reuses it. The global lease then fences every launch
+// that runs on spawn's IAM, in every region, so a global teardown never
+// deletes a role or profile a launch is about to hand to an instance, and the
+// idle teardown needs no covered region to have been marked before it judges
+// the global scope.
+//
+// A profile that is not spawn's (--instance-profile naming the user's own)
+// marks only region: spawn's teardown never deletes it (it matches none of
+// footprintspawn.Patterns, which are what a plan is made with, and it carries
+// no spore-host:managed-by=spawn tag), so the global lease would fence
+// nothing, and the launch would only wait on, and be refused by, a teardown
+// that cannot touch what it uses. No profile at all is the same: the instance
+// runs with no IAM.
+func LaunchScopes(region, profile string) []string {
+	if UsesSpawnIAM(profile) {
+		return []string{region, ScopeGlobal}
+	}
+	return []string{region}
+}
+
+// UsesSpawnIAM reports whether an instance profile is one spawn's teardown
+// may delete: its name matches footprintspawn.Patterns for instance profiles
+// (the shared spored-instance-profile, and the spawn-instance-* family:
+// per-task, pool and nested profiles). The rule is the teardown's own, so the
+// two cannot drift apart. It is matched without case: IAM names are unique
+// regardless of case, so a profile named in another case can only be spawn's.
+func UsesSpawnIAM(profile string) bool {
+	if profile == "" {
+		return false
+	}
+	name := strings.ToLower(profile)
+	for _, p := range footprintspawn.Patterns {
+		if p.Type == footprintspawn.TypeInstanceProfile && p.Pattern.MatchString(name) {
+			return true
+		}
+	}
+	return false
+}
+
 // Owner is how a CLI's marks identify themselves in the table's tags.
 const Owner = "spawn-cli"
 
@@ -222,6 +292,19 @@ func UserActions() []string {
 // creator creates within the grace of its MarkActive).
 const cacheFor = time.Hour
 
+// callTimeout bounds each call a mark makes to a lease table (one
+// TransactWriteItems, CreateTable or DescribeTable, with the SDK's retries
+// inside it): a mark that cannot reach a table gives up on it in this long,
+// and the process does not try that table again for unreachableFor
+// (unreachable). A reachable table answers in well under a second. A
+// variable for tests.
+var callTimeout = 5 * time.Second
+
+// unreachableFor is how long a table a mark could not reach is not tried
+// again (failUnreachable). A one-shot CLI is over well inside it, so it pays
+// callTimeout once; a long-lived process pays it at most once per window.
+const unreachableFor = 10 * time.Minute
+
 // waitNotice is how long a mark waits on the lease before it tells the user
 // on stderr. Creating the table on a region's first mark takes a few seconds
 // and is not worth a line; a teardown holding the lease is.
@@ -242,10 +325,13 @@ type marker struct {
 	now    func() time.Time
 	sleep  func(ctx context.Context, d time.Duration) error
 	// refused: the tables (by region) an identity was refused; none is asked
-	// again this process. refusedAll: no table is (a test binary, or a refusal
-	// that names no table).
+	// again this process. refusedAll: no table is (a test binary, or a
+	// refusal that names no table).
 	refused    map[string]bool
 	refusedAll bool
+	// unreachable: the tables (by region) a mark could not reach, each with
+	// when it may be tried again (unreachableFor). Never refusedAll.
+	unreachable map[string]time.Time
 	// logged: the failures logged, by kind and table region (failKey).
 	logged map[string]bool
 	// loggedGlobal: the skip of an unreachable global scope was logged.
@@ -270,16 +356,17 @@ type caller struct {
 
 func newMarker() *marker {
 	return &marker{
-		factory:   defaultFactory,
-		out:       os.Stderr,
-		debugf:    log.Printf,
-		now:       time.Now,
-		refused:   map[string]bool{},
-		logged:    map[string]bool{},
-		marked:    map[string]time.Time{},
-		held:      map[string]error{},
-		accountOf: defaultAccountOf,
-		accounts:  map[string]caller{},
+		factory:     defaultFactory,
+		out:         os.Stderr,
+		debugf:      log.Printf,
+		now:         time.Now,
+		refused:     map[string]bool{},
+		unreachable: map[string]time.Time{},
+		logged:      map[string]bool{},
+		marked:      map[string]time.Time{},
+		held:        map[string]error{},
+		accountOf:   defaultAccountOf,
+		accounts:    map[string]caller{},
 	}
 }
 
@@ -344,6 +431,7 @@ func Override(f Factory, out io.Writer, debugf func(format string, args ...any))
 	}
 	std.refused, std.refusedAll, std.logged, std.loggedGlobal = map[string]bool{}, false, map[string]bool{}, false
 	std.marked, std.accounts, std.held = map[string]time.Time{}, map[string]caller{}, map[string]error{}
+	std.unreachable = map[string]time.Time{}
 	return func() {
 		std.mu.Lock()
 		defer std.mu.Unlock()
@@ -421,16 +509,90 @@ var errNoWait = errors.New("lifecyclemark: not waiting again for a teardown that
 
 // watchAPI is a lease table's client that records, in blocker, what each
 // activation MarkActive attempts was blocked by (teardownBlocker). Sleep
-// reads it to tell a teardown's wait from any other.
+// reads it to tell a teardown's wait from any other. Each call is bounded
+// by callTimeout.
 type watchAPI struct {
-	lifecycle.API
+	api     lifecycle.API
 	blocker *string
 }
 
 func (w watchAPI) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, opts ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
-	out, err := w.API.TransactWriteItems(ctx, in, opts...)
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	out, err := w.api.TransactWriteItems(ctx, in, opts...)
 	*w.blocker = teardownBlocker(err)
 	return out, err
+}
+
+func (w watchAPI) DescribeTable(ctx context.Context, in *dynamodb.DescribeTableInput, opts ...func(*dynamodb.Options)) (*dynamodb.DescribeTableOutput, error) {
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	return w.api.DescribeTable(ctx, in, opts...)
+}
+
+func (w watchAPI) CreateTable(ctx context.Context, in *dynamodb.CreateTableInput, opts ...func(*dynamodb.Options)) (*dynamodb.CreateTableOutput, error) {
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	return w.api.CreateTable(ctx, in, opts...)
+}
+
+func (w watchAPI) DeleteTable(ctx context.Context, in *dynamodb.DeleteTableInput, opts ...func(*dynamodb.Options)) (*dynamodb.DeleteTableOutput, error) {
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	return w.api.DeleteTable(ctx, in, opts...)
+}
+
+func (w watchAPI) GetItem(ctx context.Context, in *dynamodb.GetItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	return w.api.GetItem(ctx, in, opts...)
+}
+
+func (w watchAPI) PutItem(ctx context.Context, in *dynamodb.PutItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	return w.api.PutItem(ctx, in, opts...)
+}
+
+func (w watchAPI) UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	return w.api.UpdateItem(ctx, in, opts...)
+}
+
+func (w watchAPI) DeleteItem(ctx context.Context, in *dynamodb.DeleteItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error) {
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	return w.api.DeleteItem(ctx, in, opts...)
+}
+
+func (w watchAPI) Scan(ctx context.Context, in *dynamodb.ScanInput, opts ...func(*dynamodb.Options)) (*dynamodb.ScanOutput, error) {
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	return w.api.Scan(ctx, in, opts...)
+}
+
+// unreachableError is a mark's failure to reach a table: its call ran past
+// callTimeout while the mark's own context was live, or the connection
+// could not be made at all (failUnreachable).
+type unreachableError struct{ err error }
+
+func (e *unreachableError) Error() string { return e.err.Error() }
+func (e *unreachableError) Unwrap() error { return e.err }
+
+// unreachable is err as an *unreachableError when it is a table that could
+// not be reached (a call past callTimeout, a failed dial or DNS lookup) and
+// the mark's context ctx is still live, else err.
+func unreachable(ctx context.Context, err error) error {
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	var dns *net.DNSError
+	var op *net.OpError
+	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &dns) || errors.As(err, &op) && op.Op == "dial" {
+		return &unreachableError{err: err}
+	}
+	return err
 }
 
 // teardownBlocker is what a teardown is doing to block an activation, by the
@@ -477,7 +639,7 @@ func (m *marker) mark(ctx context.Context, cfg aws.Config, scopes ...string) err
 	now := m.now()
 	var todo []string
 	for _, s := range scopes {
-		if s == "" || m.refused[tableRegion(s)] {
+		if s == "" || m.skippedLocked(tableRegion(s), now) {
 			continue
 		}
 		if t, ok := m.marked[who+"|"+s]; ok && who != "" && now.Sub(t) < cacheFor {
@@ -515,7 +677,7 @@ func (m *marker) mark(ctx context.Context, cfg aws.Config, scopes ...string) err
 			if err != nil {
 				return nil, err
 			}
-			return watchAPI{API: a, blocker: &blocker}, nil
+			return watchAPI{api: a, blocker: &blocker}, nil
 		},
 		ControlRegion: ControlRegion,
 		Owner:         Owner,
@@ -532,8 +694,8 @@ func (m *marker) mark(ctx context.Context, cfg aws.Config, scopes ...string) err
 		return nil
 	}
 	for _, s := range todo {
-		if m.isRefused(tableRegion(s)) {
-			continue // refused earlier in this mark (a region's scope and global share us-east-1)
+		if m.isSkipped(tableRegion(s)) {
+			continue // refused or unreachable earlier in this mark (a region's scope and global share us-east-1)
 		}
 		key := who + "|" + s
 		held := m.heldError(who, key)
@@ -559,7 +721,7 @@ func (m *marker) mark(ctx context.Context, cfg aws.Config, scopes ...string) err
 			delete(m.held, key)
 			m.mu.Unlock()
 		}
-		if terr := m.fail(s, err); terr != nil {
+		if terr := m.fail(s, unreachable(ctx, err)); terr != nil {
 			if who != "" {
 				m.mu.Lock()
 				m.held[key] = terr
@@ -677,17 +839,25 @@ func (m *marker) caller(ctx context.Context, cfg aws.Config, who string) (caller
 	return id, true
 }
 
-// isRefused reports whether region's table was refused this process.
-func (m *marker) isRefused(region string) bool {
+// isSkipped reports whether region's table is not to be asked now: it was
+// refused this process, or could not be reached within the last
+// unreachableFor.
+func (m *marker) isSkipped(region string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.refusedAll || m.refused[region]
+	return m.skippedLocked(region, m.now())
+}
+
+// skippedLocked is isSkipped at now, with m.mu held.
+func (m *marker) skippedLocked(region string, now time.Time) bool {
+	return m.refusedAll || m.refused[region] || now.Before(m.unreachable[region])
 }
 
 // fail records a failed mark of scope ("" when the failure names no scope
 // or table): nothing the user sees, one diagnostic log line per kind of
-// failure and table region per process (failureLine), and no more marks of
-// that table after a refusal. A teardown that made the mark give up is the
+// failure and table region per process (failureLine), no more marks of
+// that table after a refusal, and none for unreachableFor after it could
+// not be reached. A teardown that made the mark give up is the
 // error it returns, for the caller to refuse its create with; any other
 // kind is nil, other tables are still marked, and the create goes on.
 func (m *marker) fail(scope string, err error) error {
@@ -702,12 +872,15 @@ func (m *marker) fail(scope string, err error) error {
 		region = tableRegion(scope)
 	}
 	kind := failureKind(err)
-	if kind == failRefusal {
-		if region == "" {
-			m.refusedAll = true
-		} else {
-			m.refused[region] = true
-		}
+	switch {
+	case kind == failRefusal && region == "":
+		m.refusedAll = true
+	case kind == failRefusal:
+		m.refused[region] = true
+	case kind == failUnreachable && region != "":
+		// Passing, unlike a refusal: tried again after the window, and
+		// never every table at once.
+		m.unreachable[region] = m.now().Add(unreachableFor)
 	}
 	var terr error
 	var we *lifecycle.WaitError
@@ -728,15 +901,21 @@ const (
 	failTeardown = "teardown" // a teardown held the lease all through the wait
 	failClosing  = "closing"  // the table was being deleted all through the wait
 	failWait     = "wait"     // the wait ran out on anything else (a table transition, contention)
-	failOther    = "other"    // throttling, a timeout, a 5xx, ...
+	// failUnreachable: the table could not be reached in callTimeout, or at
+	// all (unreachableError); not asked again for unreachableFor.
+	failUnreachable = "unreachable"
+	failOther       = "other" // throttling, a 5xx, ...
 )
 
 // failureKind classifies a failed MarkActive.
 func failureKind(err error) string {
 	var we *lifecycle.WaitError
+	var ue *unreachableError
 	switch {
 	case isRefusal(err):
 		return failRefusal
+	case errors.As(err, &ue):
+		return failUnreachable
 	case errors.As(err, &we) && we.Blocker == "lease":
 		return failTeardown
 	case errors.As(err, &we) && we.Blocker == "sentinel":
@@ -779,8 +958,9 @@ func failureLine(kind, scope string, err error) string {
 	switch kind {
 	case failRefusal:
 		return fmt.Sprintf("lifecyclemark: could not mark spawn active in %s in the shared-account lifecycle lease (%s): %v. "+
-			"This identity may not use the lease, so its creates are not recorded there: the create goes on, not fenced from a teardown, "+
-			"and unless another identity marks the scope the idle teardown treats this account's lease as unavailable and never tears it down for idleness. "+
+			"This identity may not use the lease, so its creates are not recorded there: the create goes on, not fenced from a teardown. "+
+			"A scope no identity has marked is lease unavailable to the idle teardown, which skips it; but once one has (`spawn setup-account` "+
+			"marks the global scope), it is judged, and torn down once idle, whatever this identity creates there. "+
 			"It needs %s on %s, which the policy %s grants: `spawn setup-account` creates it, and an administrator attaches it "+
 			"to this identity's group or role. `spawn doctor` checks it.",
 			where(scope), table, err, strings.Join(RequiredActions, ", "), TableARNPattern, UserPolicy)
@@ -797,6 +977,11 @@ func failureLine(kind, scope string, err error) string {
 	case failWait:
 		return fmt.Sprintf("lifecyclemark: gave up marking spawn active in %s: %v. The create goes on unmarked and not fenced from a teardown; "+
 			"the next create tries again. (%s)", where(scope), err, table)
+	case failUnreachable:
+		return fmt.Sprintf("lifecyclemark: could not reach the lease for %s within %s: %v. The create goes on unmarked and not fenced "+
+			"from a teardown, and this process does not try that table again for %s: a host with no route to it (a private subnet "+
+			"with only its own region's endpoints, say) would otherwise wait on it at every create. (%s)",
+			where(scope), callTimeout, err, unreachableFor, table)
 	}
 	return fmt.Sprintf("lifecyclemark: could not mark spawn active in %s: %v. The create goes on unmarked and not fenced from a teardown; "+
 		"the next create tries again. (%s)", where(scope), err, table)
