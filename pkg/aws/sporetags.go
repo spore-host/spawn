@@ -19,6 +19,7 @@ import (
 	"github.com/spore-host/libs/tags/iamtags"
 	"github.com/spore-host/libs/tags/s3tags"
 
+	"github.com/spore-host/spawn/pkg/instancerole"
 	"github.com/spore-host/spawn/pkg/sporetags"
 )
 
@@ -129,6 +130,53 @@ func convergeProfileTags(ctx context.Context, api any, profile string, existing 
 	if _, err := t.TagInstanceProfile(ctx, &iam.TagInstanceProfileInput{InstanceProfileName: aws.String(profile), Tags: iamtags.FromMap(add)}); err != nil {
 		warnConverge("iam:TagInstanceProfile", "instance profile "+profile, err)
 	}
+}
+
+// stampLastLaunch writes instancerole.LastLaunchTagKey=launched on the
+// existing per-task instance profile a launch is reusing (spawn#1739), which
+// teardown's grace for the profile counts from. It is best-effort, as the
+// converge is: the profile works the same without it, so a launch is not
+// failed for it. IAM's ConcurrentModification is not waited out: another tag
+// write on this profile is in flight, in practice a concurrent launch writing
+// the same stamp, and a fan-out of launches (#648) would otherwise queue
+// behind each other here. LimitExceeded, which retryIAM takes for success
+// (isAlreadyExists), is a profile at IAM's 50-tag limit that did not take the
+// stamp, so it is warned about.
+func stampLastLaunch(ctx context.Context, api profileTagger, profile, launched string) {
+	var limit error
+	err := retryIAM(func() error {
+		_, e := api.TagInstanceProfile(ctx, &iam.TagInstanceProfileInput{InstanceProfileName: aws.String(profile),
+			Tags: iamtags.FromMap(map[string]string{instancerole.LastLaunchTagKey: launched})})
+		switch {
+		case isConcurrentModification(e):
+			return nil
+		case isLimitExceeded(e):
+			limit = e
+			return nil
+		}
+		return e
+	})
+	if err == nil {
+		err = limit
+	}
+	if err != nil {
+		warnStamp(profile, err)
+	}
+}
+
+// stampWarned is set once warnStamp has printed.
+var stampWarned sync.Once
+
+// warnStamp reports, once, that a launch could not stamp the profile it
+// reuses. Unlike warnConverge it reports an AccessDenied too: a principal
+// that may not tag the profile leaves its stamp behind every launch, and
+// that is worth knowing once.
+var warnStamp = func(profile string, err error) {
+	stampWarned.Do(func() {
+		fmt.Fprintf(os.Stderr, "⚠️  could not record this launch on instance profile %s (iam:TagInstanceProfile: %v); "+
+			"the launch goes on, but teardown judges the profile by its previous %s, if it has one (#1739)\n",
+			profile, err, instancerole.LastLaunchTagKey)
+	})
 }
 
 // convergePolicyTags is convergeRoleTags for a managed policy.

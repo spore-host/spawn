@@ -113,7 +113,7 @@ func (c *Client) footprintReport(ctx context.Context, in FootprintInput) (*footp
 	if now.IsZero() {
 		now = time.Now()
 	}
-	b := &fpBuilder{c: c, account: in.Account, byARN: map[string]int{}, facts: map[string]*fs.Facts{},
+	b := &fpBuilder{c: c, account: in.Account, now: now, byARN: map[string]int{}, facts: map[string]*fs.Facts{},
 		stackStatus: map[string]string{}, stacksListed: map[string]bool{}, scanned: map[string]bool{}}
 	for _, r := range in.Regions {
 		b.scanned[r] = true
@@ -229,6 +229,7 @@ func (c *Client) AccountFootprintWithGaps(ctx context.Context, account string, r
 type fpBuilder struct {
 	c        *Client
 	account  string
+	now      time.Time
 	res      []footprint.Resource
 	byARN    map[string]int
 	facts    map[string]*fs.Facts
@@ -1325,12 +1326,39 @@ func (b *fpBuilder) enrichIAM(ctx context.Context) {
 		if r.Name == instancerole.SharedProfileName {
 			b.facts[r.ARN].Residue = "spawn's shared spored instance profile"
 		}
+		if b.orphaned(*r) {
+			// What teardown's orphan rule makes of its tags (spawn#1739).
+			// Its re-check decides, with the instances and schedules too.
+			b.facts[r.ARN].Litter = instancerole.DecideOrphan(instancerole.OrphanFacts{Name: r.Name, Tags: r.Tags}, b.now).Reason
+		}
 	}
 	for _, i := range b.ofType(fs.TypeRole, "") {
 		if b.res[i].Name == instancerole.SharedRoleName {
 			b.facts[b.res[i].ARN].Residue = "spawn's shared spored role"
 		}
 	}
+}
+
+// orphaned reports whether r is a per-task instance profile whose same-name
+// role is gone: the profile listing has it holding no role, and the role
+// listing has no role of its name. Not while any account-wide listing
+// failed: the role may be one it missed, and the plan is held anyway.
+func (b *fpBuilder) orphaned(r footprint.Resource) bool {
+	roles, listed := b.profileRoles[r.ARN]
+	if r.Type != fs.TypeInstanceProfile || !instancerole.IsCandidate(r.Name) || !listed || len(roles) > 0 {
+		return false
+	}
+	for _, g := range b.gaps {
+		if g.Region == fs.RegionGlobal {
+			return false
+		}
+	}
+	for _, i := range b.ofType(fs.TypeRole, "") {
+		if b.res[i].Name == r.Name {
+			return false
+		}
+	}
+	return true
 }
 
 // enrichBuckets reads each bucket's tags, and whether a results bucket is

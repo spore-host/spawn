@@ -96,6 +96,14 @@ type account struct {
 	workersErr error
 	// profileCreated is every profile's creation time; zero: long ago.
 	profileCreated time.Time
+	// outOfProfile are the roles taken out of their same-name profile
+	// (RemoveRoleFromInstanceProfile). A profile holds its role while the
+	// role exists and is not here, and IAM refuses to delete a profile
+	// that holds one (DeleteConflict).
+	outOfProfile map[string]bool
+	// before runs, under the lock, before the call it is keyed by
+	// ("IAM.DeleteInstanceProfile"): what changes in the account just then.
+	before map[string]func()
 	// slept are the deleter's waits.
 	slept []time.Duration
 }
@@ -103,9 +111,12 @@ type account struct {
 func newAccount() *account {
 	return &account{gone: map[string]bool{}, tags: map[string]map[string]string{}, eniOn: map[string]bool{},
 		extraSG: map[string]string{"sg-idle": "spawn-mpi-x"}, instances: map[string]string{}, proxies: map[string]bool{},
-		attached: map[string]map[string]bool{}, lagging: map[string][]int{},
+		attached: map[string]map[string]bool{}, lagging: map[string][]int{}, outOfProfile: map[string]bool{}, before: map[string]func(){},
 		workers: poolqueue.InUse{Profiles: map[string]bool{}, RunIDs: map[string]bool{}, Regions: map[string]bool{"us-east-1": true}}}
 }
+
+// inProfile reports whether role n is in its same-name profile.
+func (a *account) inProfile(n string) bool { return !a.gone["role/"+n] && !a.outOfProfile[n] }
 
 // attach attaches policy to role.
 func (a *account) attach(policy, role string) {
@@ -157,6 +168,9 @@ func (a *account) answer(service, op string, in any) (any, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.calls = append(a.calls, service+"."+op)
+	if f := a.before[service+"."+op]; f != nil {
+		f()
+	}
 	noSuch := &iamtypes.NoSuchEntityException{Message: aws.String("gone (fake)")}
 	switch service + "." + op {
 	case "IAM.GetRole":
@@ -176,7 +190,7 @@ func (a *account) answer(service, op string, in any) (any, error) {
 			created = a.profileCreated
 		}
 		var roles []iamtypes.Role
-		if !a.gone["role/"+n] {
+		if a.inProfile(n) {
 			roles = []iamtypes.Role{{RoleName: aws.String(n)}}
 		}
 		return &iam.GetInstanceProfileOutput{InstanceProfile: &iamtypes.InstanceProfile{InstanceProfileName: aws.String(n),
@@ -187,8 +201,17 @@ func (a *account) answer(service, op string, in any) (any, error) {
 			return nil, nil
 		}
 		return &iam.ListInstanceProfilesForRoleOutput{InstanceProfiles: []iamtypes.InstanceProfile{{InstanceProfileName: aws.String(n)}}}, nil
+	case "IAM.RemoveRoleFromInstanceProfile":
+		a.outOfProfile[aws.ToString(in.(*iam.RemoveRoleFromInstanceProfileInput).RoleName)] = true
 	case "IAM.DeleteInstanceProfile":
-		a.gone["profile/"+aws.ToString(in.(*iam.DeleteInstanceProfileInput).InstanceProfileName)] = true
+		n := aws.ToString(in.(*iam.DeleteInstanceProfileInput).InstanceProfileName)
+		switch {
+		case a.gone["profile/"+n]:
+			return nil, noSuch
+		case a.inProfile(n):
+			return nil, &iamtypes.DeleteConflictException{Message: aws.String("must remove roles from instance profile first (fake)")}
+		}
+		a.gone["profile/"+n] = true
 	case "IAM.ListAttachedRolePolicies":
 		if a.listErr != nil {
 			return nil, a.listErr
@@ -589,28 +612,6 @@ func TestUncollectedScheduleReferencesKeepPerTaskRolesInUse(t *testing.T) {
 			wantOutcome(t, "the profile", o[profileARN], footprint.OutcomeRefused, instancerole.ErrReferencesNotCollected.Error())
 			if o[profileARN].Err != nil {
 				t.Errorf("the profile's error: %v, want none (a refusal)", o[profileARN].Err)
-			}
-			noDeletes(t, a)
-		})
-	}
-}
-
-// A per-task profile whose same-name role is gone (a teardown deleted the
-// role and not the profile) is not a failed read, and is not deleted either,
-// however old: it is refused, as released spawn kept it. Profile names are
-// deterministic, and a launch with the same policies reuses the empty profile
-// (#1318), so its age does not show that no launch is about to use it
-// (spawn#1738 review, round 2).
-func TestAProfileWhoseRoleIsGoneIsKeptNotFailed(t *testing.T) {
-	prof := planned(profileARN, fs.TypeInstanceProfile, fs.RegionGlobal, "spawn-instance-abc", spawnTags(), fs.Facts{})
-	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
-		t.Run(string(mode), func(t *testing.T) {
-			a := newAccount() // the profile is 30 days old
-			a.gone["role/spawn-instance-abc"] = true
-			o := executed(t, a, mode, []footprint.Resource{prof})
-			wantOutcome(t, "the orphaned profile", o[profileARN], footprint.OutcomeRefused, "at the re-check: in use: "+OrphanProfileKept)
-			if o[profileARN].Err != nil {
-				t.Errorf("the orphaned profile's error: %v, want none (a refusal, exit 0)", o[profileARN].Err)
 			}
 			noDeletes(t, a)
 		})
