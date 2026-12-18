@@ -23,8 +23,20 @@ a permission check fails only when your credentials are refused, and a
 throttle, a 5xx or a timeout is a warning.
 
 `spawn setup-account` provisions two things. The **permissions boundary**
-(`spore-host/spawn-instance-boundary`) caps every role spawn creates. Without
-it, a launch that creates or updates an instance role is refused, unless your
+(`spore-host/spawn-instance-boundary`) caps every role spawn creates. It
+allows every AWS service except IAM. From IAM it allows only reads, the policy
+simulator, passing a role and creating a service-linked role, so an
+instance's role can't itself change users, groups, roles, policies or
+credentials, whatever policy it carries. A newer spawn can change the boundary. When it does, doctor
+reports the account's boundary as differing from this spawn's, and an
+administrator re-runs `spawn setup-account` to update it. Launches never
+update it. If the account's boundary came from a spawn newer than yours,
+doctor says it's newer, and `spawn setup-account` leaves it alone: upgrade
+spawn instead. Don't edit the boundary by hand, because `spawn setup-account`
+replaces any document that isn't spawn's. For a tighter ceiling on one
+workload, launch it with `--instance-profile`, naming a profile an
+administrator manages. Without
+the boundary, a launch that creates or updates an instance role is refused, unless your
 credentials may create IAM policies, in which case the launch creates it.
 Doctor treats a missing boundary as a blocker only when IAM's policy
 simulator denies your user, or your role with its path (`iam:GetRole`), the

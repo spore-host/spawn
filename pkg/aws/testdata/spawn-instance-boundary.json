@@ -2,9 +2,24 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "AllowAllServicesAsTheCeiling",
+      "Sid": "BoundarySchema3CeilingEveryServiceButIAM",
       "Effect": "Allow",
-      "Action": "*",
+      "NotAction": "iam:*",
+      "Resource": "*"
+    },
+    {
+      "Sid": "AllowIAMReadsAndTheCallsSpawnRolesMake",
+      "Effect": "Allow",
+      "Action": [
+        "iam:Get*",
+        "iam:List*",
+        "iam:SimulatePrincipalPolicy",
+        "iam:SimulateCustomPolicy",
+        "iam:GenerateCredentialReport",
+        "iam:GenerateServiceLastAccessedDetails",
+        "iam:PassRole",
+        "iam:CreateServiceLinkedRole"
+      ],
       "Resource": "*"
     },
     {
@@ -84,6 +99,12 @@
           "aws:ResourceAccount": "${aws:PrincipalAccount}"
         }
       }
+    },
+    {
+      "Sid": "DenyAssumeRoot",
+      "Effect": "Deny",
+      "Action": "sts:AssumeRoot",
+      "Resource": "*"
     }
   ]
 }

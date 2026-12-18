@@ -140,6 +140,8 @@ field BoundaryMissingError.Account string
 field BoundaryMissingError.Cause error
 field BoundaryOutcome.ARN string
 field BoundaryOutcome.Created bool
+field BoundaryOutcome.DeployedSchema int
+field BoundaryOutcome.Newer bool
 field BoundaryOutcome.Pruned int
 field BoundaryOutcome.Tagged bool
 field BoundaryOutcome.Unchanged bool
@@ -148,6 +150,7 @@ field BoundaryStatus.ARN string
 field BoundaryStatus.Exists bool
 field BoundaryStatus.Matches *bool
 field BoundaryStatus.Partition string
+field BoundaryStatus.Schema int
 field BoundaryStatus.Unread string
 field BuildSnapshotInput.Description string
 field BuildSnapshotInput.Encrypted bool
@@ -771,6 +774,7 @@ func (BPACheck) Summary() string
 func (BPACheck) Warning() string
 func (BlockPublicAccess) On() bool
 func (BoundaryStatus) Current() bool
+func (BoundaryStatus) Newer() bool
 func (DisplayPrice) Origin() truffleaws.PriceOrigin
 func (DisplayPrice) SourceLabel() string
 func (EFACapacity) ResolveInterfaces(requested int) (int, error)
@@ -876,6 +880,7 @@ func ResolveDisplayPrice(ctx context.Context, cfg aws.Config, instanceType, regi
 func RetryPlacementGroupDelete(ctx context.Context, name string, del func() error) error
 func SetPGDeleteWaitForTest(budget, interval time.Duration) func()
 func SpawnInstanceBoundaryARN(account string) string
+func SpawnInstanceBoundarySchema() int
 func SpawnUserLifecyclePolicyARN(account string) string
 func SporedBaselinePolicyDocument() string
 func SporedInstanceRolePolicyDocument() string

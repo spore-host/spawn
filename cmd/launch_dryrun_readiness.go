@@ -177,6 +177,10 @@ func checkAccountReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchCo
 	case s.Matches == nil:
 		r.Checks = append(r.Checks, readinessCheck{Name: "permissions boundary", Status: "warn",
 			Detail: "present, but spawn could not tell whether it is this spawn's: " + s.Unread})
+	case s.Newer():
+		r.Checks = append(r.Checks, readinessCheck{Name: "permissions boundary", Status: "warn",
+			Detail: fmt.Sprintf("%s is newer than this spawn's (schema v%d; this spawn's is v%d): the launch uses it as it is, "+
+				"and this spawn's `spawn setup-account` will not replace it; upgrade spawn", s.ARN, s.Schema, aws.SpawnInstanceBoundarySchema())})
 	case !*s.Matches:
 		r.Checks = append(r.Checks, readinessCheck{Name: "permissions boundary", Status: "warn",
 			Detail: s.ARN + "'s document differs from this spawn's; if an older spawn wrote it, an administrator runs `spawn setup-account`"})

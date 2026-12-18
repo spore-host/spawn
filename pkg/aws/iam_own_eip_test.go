@@ -185,6 +185,22 @@ func conditionHolds(t *testing.T, cond map[string]interface{}, r evalRequest) bo
 				if !matched {
 					return false
 				}
+			case "StringNotEquals":
+				// A negated operator holds when the key is absent (IAM's
+				// rule), and otherwise when the value is none of want.
+				got, present := r.single[lk]
+				if !present {
+					continue
+				}
+				for _, w := range want {
+					v, ok := substitute(w, r)
+					if !ok {
+						t.Fatalf("StringNotEquals on %s: %q names a variable this request has no value for; give the request one", key, w)
+					}
+					if got == v {
+						return false
+					}
+				}
 			case "ForAnyValue:StringEquals":
 				any := false
 				for _, g := range r.multi[lk] {

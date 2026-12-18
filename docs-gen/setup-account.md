@@ -18,7 +18,9 @@ These two are the only things spore.host keeps in an account while it is set
 up. Both are permanent account setup, tagged spore-host:managed-by=spawn and
 spore-host:permanent=true: no idle teardown or cleanup deletes them, only
 --remove. Re-running upgrades either when spawn's document has changed, and is
-otherwise a no-op.
+otherwise a no-op. A boundary written by a newer spawn is left as it is, never
+replaced with this spawn's older one. A hand edit to either policy is replaced
+with spawn's document.
 
 --remove takes them away again. It is the only command that deletes either. Without --yes it prints what it would delete and deletes nothing.
 It refuses while any role or user still has the boundary as its permissions

@@ -19,7 +19,8 @@ package cmd
 //
 // Re-running is safe and is how both are upgraded: if spawn's document has
 // changed, a new default version is written (older versions pruned to stay
-// under IAM's five-version cap); if it is already current, nothing changes.
+// under IAM's five-version cap); if it is already current, nothing changes. A
+// boundary that declares a newer schema than this spawn's is left as it is.
 //
 // --remove (#1656) is the only path that deletes them: report first, --yes to
 // delete, refused while any role still has the boundary, and refused in
@@ -75,7 +76,9 @@ These two are the only things spore.host keeps in an account while it is set
 up. Both are permanent account setup, tagged spore-host:managed-by=spawn and
 spore-host:permanent=true: no idle teardown or cleanup deletes them, only
 --remove. Re-running upgrades either when spawn's document has changed, and is
-otherwise a no-op.
+otherwise a no-op. A boundary written by a newer spawn is left as it is, never
+replaced with this spawn's older one. A hand edit to either policy is replaced
+with spawn's document.
 
 --remove takes them away again. It is the only command that deletes either. Without --yes it prints what it would delete and deletes nothing.
 It refuses while any role or user still has the boundary as its permissions
@@ -141,6 +144,9 @@ func runSetupAccount(cmd *cobra.Command, _ []string) error {
 			fmt.Fprintf(out, " (pruned %d superseded version(s))", res.Pruned)
 		}
 		fmt.Fprintln(out, ".")
+	case res.Newer:
+		fmt.Fprintf(out, "Left the spawn permissions boundary %s as it is in account %s: it is schema v%d, newer than this spawn's v%d.\n",
+			res.ARN, account, res.DeployedSchema, spawnaws.SpawnInstanceBoundarySchema())
 	default:
 		fmt.Fprintf(out, "The spawn permissions boundary %s is already current in account %s.\n", res.ARN, account)
 	}

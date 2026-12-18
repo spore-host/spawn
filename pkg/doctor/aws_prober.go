@@ -376,6 +376,13 @@ func boundaryFinding(s aws.BoundaryStatus, err error, creatable *bool, why strin
 		// Unknown, not current (#1699 third review): a warning.
 		return s.ARN + " exists", fmt.Errorf("spawn could not tell whether it is this spawn's: %s. If an older spawn wrote it, "+
 			"an administrator runs `spawn setup-account` to update it", s.Unread)
+	case s.Newer():
+		// Not account setup: this spawn's setup-account leaves a newer
+		// boundary as it is, so the fix is a newer spawn.
+		return fmt.Sprintf("newer than this spawn's (schema v%d; this spawn's is v%d)", s.Schema, aws.SpawnInstanceBoundarySchema()),
+			fmt.Errorf("%s was written by a newer spawn (schema v%d; this spawn's is v%d). Launches use it as it is, and this "+
+				"spawn's `spawn setup-account` will not replace it with an older one. Upgrade spawn", s.ARN, s.Schema,
+				aws.SpawnInstanceBoundarySchema())
 	case !*s.Matches:
 		return "differs from this spawn's", fmt.Errorf("%w: %s's document differs from this spawn's. If an older spawn wrote it, "+
 			"an administrator runs `spawn setup-account` to update it", ErrSetupMissing, s.ARN)
