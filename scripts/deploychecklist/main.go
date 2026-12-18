@@ -7,7 +7,8 @@
 // files, but both orchestrators compile pkg/aws and pkg/launcher, which #1433
 // changed. Only `go list -deps` caught it. This tool is that `go list -deps`,
 // for every operated Lambda, plus every non-code deploy input (role, policy,
-// table, stream and mapping scripts, CloudFormation templates).
+// table, stream and mapping scripts, CloudFormation templates), plus the Go
+// toolchain the CI deploy builds them with (#1717), which `go list` cannot see.
 //
 // Usage (from the repo root, or anywhere in it):
 //
@@ -89,6 +90,7 @@ func checklist(repo, from, to string, compile compileFunc) (*Report, error) {
 
 	trees := make([]*Tree, 2)
 	invs := make([]*Inventory, 2)
+	tcs := make([]*Toolchain, 2)
 	commits := make([]string, 2)
 	for i, ref := range []string{from, to} {
 		c, err := git(top, "rev-parse", "--verify", ref+"^{commit}")
@@ -106,8 +108,15 @@ func checklist(repo, from, to string, compile compileFunc) (*Report, error) {
 		if invs[i], err = discover(trees[i]); err != nil {
 			return nil, fmt.Errorf("%s: %w", ref, err)
 		}
+		if tcs[i], err = deployToolchain(trees[i]); err != nil {
+			return nil, fmt.Errorf("%s: %w", ref, err)
+		}
 	}
-	rep, err := buildReport(trees[0], trees[1], invs[0], invs[1], compile)
+	tc, err := compareToolchains(from, to, tcs[0], tcs[1])
+	if err != nil {
+		return nil, err
+	}
+	rep, err := buildReport(trees[0], trees[1], invs[0], invs[1], compile, tc)
 	if err != nil {
 		return nil, err
 	}

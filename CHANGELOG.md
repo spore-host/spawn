@@ -9,6 +9,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The deploy checklist counts the Go toolchain, so a Go security release
+  redeploys every Lambda** (#1717). `scripts/deploychecklist` compared each
+  operated Lambda's compiled files, linked module versions and `go`
+  directive between two tags, but not the Go that builds it: the
+  `go-version` pin of the CI deploy job, the job in
+  `.github/workflows/deploy-lambdas.yaml` that runs `scripts/deploylambdas`.
+  A release that changed only that pin read as unchanged for every Lambda,
+  so the deploy job skipped them all. v0.163.2 (Go 1.27.3 to 1.27.4) and
+  v0.172.0 (1.27.4 to 1.27.5, for standard-library advisories every Lambda
+  called) were both such releases; v0.172.0's six skipped Lambdas were
+  redeployed by hand.
+
+  - A change to that pin now marks every Lambda changed, with a `toolchain`
+    change whose detail is the move (`1.27.4 -> 1.27.5`). It is code-only,
+    so the CI deploy ships it, unless something else already makes that
+    Lambda manual; a manual Lambda stays manual.
+  - The markdown checklist names the toolchain above the Lambdas, changed or
+    not, and each Lambda's reasons say `built with Go 1.27.4 -> 1.27.5`. The
+    JSON gains a `toolchain` object (`status`, `from`, `to`); the schema
+    version is unchanged, since the deployer still selects on `status` and
+    `deploy_kind`.
+  - Only the deploy job's pin counts. The other workflows' pins (CI, the
+    release build of the CLI, the jobs that run the checklist itself) do
+    not build the deployed Lambdas.
+  - It refuses, rather than reading as unchanged, when a deploy job is found
+    at only one of the two refs, when that job has no `actions/setup-go`
+    step or more than one, or when its pin is not an exact `X.Y.Z`: `1.27`,
+    `stable` or an expression is resolved only when the job runs. A
+    `go-version-file` pin is read the way setup-go reads it. Refs from
+    before the CI deploy existed (v0.151.0 and earlier) have no pin to
+    compare, and the checklist says so.
+
 - **`spawn teardown` deletes a `spawn-instance-*` instance profile whose role
   is gone, once no launch has used it for 24 hours** (#1739). An earlier
   teardown that deleted a per-task role and not its profile left the profile
