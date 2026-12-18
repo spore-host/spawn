@@ -2,7 +2,7 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "BoundarySchema3CeilingEveryServiceButIAM",
+      "Sid": "BoundarySchema4CeilingEveryServiceButIAM",
       "Effect": "Allow",
       "NotAction": "iam:*",
       "Resource": "*"
@@ -17,10 +17,24 @@
         "iam:SimulateCustomPolicy",
         "iam:GenerateCredentialReport",
         "iam:GenerateServiceLastAccessedDetails",
-        "iam:PassRole",
         "iam:CreateServiceLinkedRole"
       ],
       "Resource": "*"
+    },
+    {
+      "Sid": "AllowPassingOnlySpawnInstanceRolesToEC2",
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": [
+        "arn:aws:iam::*:role/spored-instance-role",
+        "arn:aws:iam::*:role/spawn-instance-*",
+        "arn:aws:iam::*:role/spawnd-role"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "iam:PassedToService": "ec2.amazonaws.com"
+        }
+      }
     },
     {
       "Sid": "DenyIAMAdministration",
@@ -104,6 +118,20 @@
       "Sid": "DenyAssumeRoot",
       "Effect": "Deny",
       "Action": "sts:AssumeRoot",
+      "Resource": "*"
+    },
+    {
+      "Sid": "DenyAssumingRolesAndMintingFederationTokens",
+      "Effect": "Deny",
+      "Action": [
+        "sts:AssumeRole",
+        "sts:AssumeRoleWithWebIdentity",
+        "sts:AssumeRoleWithSAML",
+        "sts:GetWebIdentityToken",
+        "sts:GetDelegatedAccessToken",
+        "sts:GetFederationToken",
+        "sts:GetSessionToken"
+      ],
       "Resource": "*"
     }
   ]

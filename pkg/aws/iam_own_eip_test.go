@@ -123,9 +123,21 @@ type evalRequest struct {
 	multi    map[string][]string // multi-valued context keys (lower-cased)
 }
 
+// globMatch is IAM's wildcard match (* any run, ? any one character), case
+// sensitive, as IAM matches a Resource ARN and a StringLike or ArnLike value.
 func globMatch(pattern, s string) bool {
+	return globRegexp(pattern, "").MatchString(s)
+}
+
+// actionMatch is globMatch for an action name, which IAM matches without
+// regard to case.
+func actionMatch(pattern, action string) bool {
+	return globRegexp(pattern, "(?i)").MatchString(action)
+}
+
+func globRegexp(pattern, flags string) *regexp.Regexp {
 	re := "^" + strings.NewReplacer(`\*`, ".*", `\?`, ".").Replace(regexp.QuoteMeta(pattern)) + "$"
-	return regexp.MustCompile("(?i)" + re).MatchString(s)
+	return regexp.MustCompile(flags + re)
 }
 
 func asStrings(v interface{}) []string {
@@ -231,7 +243,7 @@ func statementMatches(t *testing.T, st policyStatement, r evalRequest) bool {
 	}
 	actionOK := false
 	for _, a := range asStrings(st["Action"]) {
-		if globMatch(a, r.action) {
+		if actionMatch(a, r.action) {
 			actionOK = true
 		}
 	}

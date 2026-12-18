@@ -28,8 +28,8 @@ import (
 // boundary, so a caller who can write a role's policies — which spawn does by
 // design, with caller-chosen documents (--iam-policy-file, the task staging
 // policy, --iam-managed-policies) — still cannot give the role itself IAM
-// writes, or a way into another account (Residual says what a role it passes
-// can do).
+// writes, a way into another account, a role assumed through STS, or a role
+// to pass but spawn's own instance roles to EC2 (Residual says what remains).
 //
 // Shape. A boundary that allows "*" is no containment; one that enumerates
 // only what spawn's own roles need breaks the user workloads that pass a broad
@@ -44,14 +44,38 @@ import (
 //   - iam:GenerateCredentialReport and iam:GenerateServiceLastAccessedDetails:
 //     each starts a report that a Get* call reads; neither changes a
 //     principal, a policy or a credential.
-//   - iam:PassRole: the nested-spawn role passes spored-instance-role and
-//     itself to EC2 (nested_spawn.go), and the cross-account sweep role passes
-//     spawn's instance roles to EC2 (sweep_role.go). Which roles is scoped by
-//     those identity policies, not here (see Residual).
 //   - iam:CreateServiceLinkedRole: an account's first FSx data-repository
 //     association (spored-instance-role and the spored baseline, #622) and its
 //     first Spot launch (the sweep role) create a service-linked role, whose
 //     trust and permissions AWS defines.
+//   - iam:PassRole, in a statement of its own (schema 4), of spawn's instance
+//     roles only, and to EC2 only (iam:PassedToService ec2.amazonaws.com):
+//     role/spored-instance-role, role/spawn-instance-* and role/spawnd-role, in
+//     any account (a Resource takes no policy variable, below; a role passed to
+//     EC2 is in the instance's own account). Those are the passes spawn makes
+//     from a capped role, every one to EC2: the nested-spawn role passes
+//     spored-instance-role and itself, a spawn-instance-nested-* role, to a
+//     child (nested_spawn.go), and the cross-account sweep role passes
+//     spored-instance-role, spawnd-role and spawn-instance-* to a member
+//     (sweep_role.go). spawn-instance-* is the family spawn names its own
+//     instance roles in: the per-policy roles (--iam-policy, --iam-policy-file,
+//     --iam-managed-policies, --s3-read/--s3-write) and the task,
+//     pipeline-stage and batch-queue roles (all spawn-instance-<hash>), the
+//     pool workers (spawn-instance-pool-*), the app role
+//     (spawn-instance-app) and the nested-spawn roles. spored and every other
+//     capped role pass no role (internal/iamcoverage discovers each
+//     principal's passes). spawnd-role is the one name spawn does not create:
+//     scripts/setup-spawnd-iam-role.sh does, and a detached sweep may name it
+//     (cmd orchestratorPassableProfiles), so the sweep role passes it. A role
+//     spawn creates under another name is not passable from a capped role:
+//     SpawnSweepCrossAccountRole, a pre-#1319 pool role (spawn-pool-worker-*),
+//     and a role a caller names with --iam-role, each of which only the
+//     caller's own credentials pass.
+//     TestSpawnInstanceBoundaryAllowsTheIAMGrantsOfTheRolesItCaps derives the
+//     passes from the capped roles' policies,
+//     TestSpawnInstanceBoundaryAdmitsEveryPassACappedRoleMakes pins the ones
+//     the code makes, and TestSpawnInstanceBoundaryPassesOnlySpawnRolesToEC2
+//     holds the rest out.
 //
 // Every other IAM action is outside the ceiling, so it is implicitly denied
 // however a role is granted it: every write to a user, group, role, instance
@@ -60,12 +84,13 @@ import (
 // writes it names, which is why the ceiling is no longer "*" plus Denies
 // (schema 2). TestSpawnInstanceBoundaryDeniesEveryOtherIAMOperation holds the
 // allowlist against every operation in the IAM SDK, and
-// TestSpawnInstanceBoundaryIAMAllowlistIsPinned pins its exact actions, so an
-// addition (an action with no SDK operation included) is a decision with a
-// reason, not an edit.
+// TestSpawnInstanceBoundaryIAMAllowlistIsPinned pins its exact actions and the
+// roles PassRole reaches, so an addition (an action with no SDK operation
+// included) is a decision with a reason, not an edit.
 //
-// No role this boundary caps needs an IAM write, so the allowlist has none
-// beyond PassRole and CreateServiceLinkedRole. spored and every feature role
+// No role this boundary caps needs an IAM write, so the boundary admits none
+// beyond CreateServiceLinkedRole (in the allowlist) and PassRole (in its own
+// statement, of spawn's instance roles to EC2). spored and every feature role
 // (pool worker, pipeline stage, task, batch queue, app) call no IAM API
 // (internal/iamcoverage discovers their calls). The nested-spawn role writes no
 // IAM by design: a child launches on an existing profile, never a new role
@@ -86,34 +111,77 @@ import (
 //     organization or account-level settings.
 //   - sts:AssumeRole into another account (aws:ResourceAccount !=
 //     aws:PrincipalAccount), so an instance cannot be used as a pivot into
-//     accounts the caller is trusted into.
+//     accounts the caller is trusted into. The Deny below now covers it too;
+//     it stays, whole, because schema 1 carried it.
 //   - sts:AssumeRoot (schema 3), which no spawn role calls. It acts from an
 //     organization's management or delegated-administrator account on a
 //     member account's root user, which no role spawn creates has a reason to
 //     reach.
+//   - sts:AssumeRole into any role, in the account too (schema 4), with the
+//     STS calls that trade a token for credentials or mint one. No capped
+//     role assumes a role: every AssumeRole in spawn is made by an uncapped
+//     principal (the sweep orchestrator's execution role assumes
+//     SpawnSweepCrossAccountRole, the TTL reaper's function role its target
+//     roles, and the CLI the sweep role with the caller's own credentials,
+//     pkg/sweep), so there is no role to except, and a capped role cannot
+//     assume, through STS, a same-account role whose trust delegates to the
+//     account. sts:GetWebIdentityToken and sts:GetDelegatedAccessToken, which
+//     no spawn role calls either, are denied with it: the first mints a web
+//     identity token, which a role trusting the account's own token issuer
+//     would accept, and the second trades a delegation token for credentials.
+//     sts:GetFederationToken and sts:GetSessionToken are named so that, with
+//     DenyAssumeRoot, every STS call that returns credentials is denied; STS
+//     refuses both to a role session already, so naming them changes nothing.
+//     sts:AssumeRoleWithWebIdentity and sts:AssumeRoleWithSAML are named for
+//     a request a capped role signs; neither needs a signature, and an
+//     unsigned call has no caller for any boundary to cap (Residual).
 //
-// Residual (stated in the IAM reference). Open, for the owner to decide:
+// Residual (stated in the IAM reference):
 //
-//   - iam:PassRole is allowed on any role. The boundary does not narrow which
-//     role a capped role may pass; its identity policy alone does. The
-//     nested-spawn and sweep roles name spawn's own roles, but a caller-chosen
-//     --iam-policy-file may grant more, and what a passed role does is capped
-//     by that role's own permissions, not by this boundary.
-//   - sts:AssumeRole within the account is allowed. Which same-account roles a
-//     capped role may assume is decided by those roles' trust policies alone.
-//   - sts:GetWebIdentityToken and sts:GetDelegatedAccessToken are allowed
-//     (under NotAction "iam:*"). No spawn role calls either; whether the
-//     boundary should deny them is not decided here.
+//   - PassRole reaches every role at those names, not only the roles spawn
+//     capped. A role spawn creates carries this boundary, and the documented
+//     user baseline's PermissionsBoundary condition holds a user's to it; one
+//     an administrator makes under one of the names (or at an IAM path
+//     beginning /spawn-instance-, which role/spawn-instance-* also matches),
+//     and spawnd-role, which its script makes, are passable with whatever
+//     permissions they carry. And a capped role that passes another of
+//     spawn's roles acts with that role's grants, capped by this boundary but
+//     not by the passer's own policy.
+//   - sts:AssumeRoleWithWebIdentity and sts:AssumeRoleWithSAML, unsigned. A
+//     process holding an OpenID Connect token or a SAML assertion from an
+//     identity provider the account trusts can exchange it for any role whose
+//     trust accepts it, whatever role it runs as: only that role's trust
+//     policy is evaluated. sts:GetWebIdentityToken, STS's own way to mint
+//     such a token, is denied above; others stay under the ceiling where an
+//     account has set them up (cognito-identity:GetOpenIdTokenForDeveloperIdentity
+//     on an identity pool, an EKS service-account token on a cluster the
+//     instance can reach), and whether a role trusts their tokens is that
+//     role's trust policy's to decide.
+//   - Acting through another principal's credentials without STS. The ceiling
+//     is every service but IAM, by design, so a capped role granted, say,
+//     ssm:SendCommand to an instance with a broader role,
+//     lambda:UpdateFunctionCode on a function with one, or codebuild:StartBuild
+//     of a project with one runs code under that role. The boundary does not
+//     reach what another role's code does; the grants that let a capped role
+//     run it are the caller's choice (--iam-policy-file and the rest).
 //
 // And one by design: within the boundary a caller can still grant an instance
 // data-plane access the caller does not hold themselves — e.g. S3 on a bucket
 // their own identity cannot read, via --iam-policy-file. IAM cannot express
 // "role ⊆ caller". What the boundary removes is the capped role's own IAM
-// writes and account/organization/cross-account reach: even a role with
-// AdministratorAccess attached, capped by this boundary, cannot itself create a
-// user, change a group's members, attach a policy, delete a credential, edit
-// its own boundary, or read the organization. "Itself": a role it passes is
-// not capped by this boundary (the PassRole residual above).
+// writes, account/organization/cross-account reach, role assumption through
+// STS, and passing any role but spawn's instance roles to EC2: even a role
+// with AdministratorAccess attached, capped by this boundary, cannot itself
+// create a user, change a group's members, attach a policy, delete a
+// credential, edit its own boundary, read the organization, assume a role
+// through STS, or pass a role to anything but EC2, and to EC2 only spawn's own
+// instance roles (the PassRole residual above). It does not stop a capped
+// role running code under another role through a data-plane service (the
+// last residual above).
+//
+// A workload that passed its own roles (to SageMaker, Lambda, ECS, or to EC2
+// under another name) or assumed roles through STS, under an
+// --iam-policy-file or --iam-managed-policies grant, is refused from schema 4.
 //
 // An account that needs a tighter ceiling launches with --instance-profile,
 // naming a profile an administrator manages. Editing this policy by hand does
@@ -123,7 +191,8 @@ import (
 // No policy variable appears in a Resource (PutRolePolicy/CreatePolicy reject
 // them, #1069); the one variable, ${aws:PrincipalAccount}, is a Condition
 // value, where it is accepted. Every Condition key belongs to its action's
-// service or is a global key (aws:ResourceAccount, valid on sts:AssumeRole).
+// service or is a global key (iam:PassedToService on iam:PassRole;
+// aws:ResourceAccount, valid on sts:AssumeRole).
 //
 // Versioning. The boundary's name is fixed (it is named literally in the
 // documented user baseline's PermissionsBoundary condition and its Deny on
@@ -155,7 +224,14 @@ import (
 //     IAM calls spawn's roles make. The Denies of schema 1 are unchanged.
 //     Never released: superseded by 3 in the same change.
 //  3. Schema 2, plus a Deny of sts:AssumeRoot and the schema marker in the
-//     ceiling's Sid.
+//     ceiling's Sid. Released in v0.178.0.
+//  4. Schema 3, with iam:PassRole moved out of the IAM allowlist into a
+//     statement of its own, of spored-instance-role, spawn-instance-* and
+//     spawnd-role to EC2 only, and a Deny of sts:AssumeRole into any role
+//     (within the account too), sts:AssumeRoleWithWebIdentity,
+//     sts:AssumeRoleWithSAML, sts:GetWebIdentityToken,
+//     sts:GetDelegatedAccessToken, sts:GetFederationToken and
+//     sts:GetSessionToken. The Denies of schema 3 are unchanged.
 
 // spawnInstanceBoundaryName is the boundary policy's name at
 // sporedPolicyPath. It is referenced literally in the documented user
@@ -172,14 +248,14 @@ const spawnInstanceBoundaryName = "spawn-instance-boundary"
 // shows the schema it was created at there: what a deployed boundary is, is
 // read from its document (boundaryDocumentSchema), never from its
 // Description.
-const spawnInstanceBoundarySchema = 3
+const spawnInstanceBoundarySchema = 4
 
 // SpawnInstanceBoundarySchema is the schema of the boundary this spawn
 // writes, for messages that compare it with a deployed one (spawn doctor).
 func SpawnInstanceBoundarySchema() int { return spawnInstanceBoundarySchema }
 
 // boundarySchemaSidPrefix starts the Sid of the statement that declares the
-// boundary document's schema: "BoundarySchema3Ceiling..." is schema 3.
+// boundary document's schema: "BoundarySchema4Ceiling..." is schema 4.
 const boundarySchemaSidPrefix = "BoundarySchema"
 
 // boundarySchemaSid matches a Sid that declares a schema, and captures it.
@@ -234,13 +310,13 @@ func spawnInstanceBoundaryARN(account string) string {
 
 // spawnInstanceBoundaryDocument is the boundary's policy document. It takes no
 // account: the Deny on cross-account assume compares aws:ResourceAccount to
-// ${aws:PrincipalAccount} at evaluation time, so the same document caps a role
-// in any account.
+// ${aws:PrincipalAccount} at evaluation time, and the roles PassRole reaches
+// are named in any account, so the same document caps a role in any account.
 const spawnInstanceBoundaryDocument = `{
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "BoundarySchema3CeilingEveryServiceButIAM",
+      "Sid": "BoundarySchema4CeilingEveryServiceButIAM",
       "Effect": "Allow",
       "NotAction": "iam:*",
       "Resource": "*"
@@ -255,10 +331,24 @@ const spawnInstanceBoundaryDocument = `{
         "iam:SimulateCustomPolicy",
         "iam:GenerateCredentialReport",
         "iam:GenerateServiceLastAccessedDetails",
-        "iam:PassRole",
         "iam:CreateServiceLinkedRole"
       ],
       "Resource": "*"
+    },
+    {
+      "Sid": "AllowPassingOnlySpawnInstanceRolesToEC2",
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": [
+        "arn:aws:iam::*:role/spored-instance-role",
+        "arn:aws:iam::*:role/spawn-instance-*",
+        "arn:aws:iam::*:role/spawnd-role"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "iam:PassedToService": "ec2.amazonaws.com"
+        }
+      }
     },
     {
       "Sid": "DenyIAMAdministration",
@@ -342,6 +432,20 @@ const spawnInstanceBoundaryDocument = `{
       "Sid": "DenyAssumeRoot",
       "Effect": "Deny",
       "Action": "sts:AssumeRoot",
+      "Resource": "*"
+    },
+    {
+      "Sid": "DenyAssumingRolesAndMintingFederationTokens",
+      "Effect": "Deny",
+      "Action": [
+        "sts:AssumeRole",
+        "sts:AssumeRoleWithWebIdentity",
+        "sts:AssumeRoleWithSAML",
+        "sts:GetWebIdentityToken",
+        "sts:GetDelegatedAccessToken",
+        "sts:GetFederationToken",
+        "sts:GetSessionToken"
+      ],
       "Resource": "*"
     }
   ]

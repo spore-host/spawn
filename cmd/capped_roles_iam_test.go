@@ -7,8 +7,9 @@ import (
 )
 
 // The pool-worker and batch-queue roles are capped by the spawn-instance
-// permissions boundary, whose IAM ceiling admits only reads, iam:PassRole and
-// iam:CreateServiceLinkedRole (pkg/aws spawnInstanceBoundaryDocument). Their
+// permissions boundary, whose IAM ceiling admits only reads,
+// iam:CreateServiceLinkedRole, and iam:PassRole of spawn's own instance roles
+// to EC2 (pkg/aws spawnInstanceBoundaryDocument). Their
 // policies are rendered here, which pkg/aws cannot import, so pkg/aws
 // TestSpawnInstanceBoundaryAllowsTheIAMGrantsOfTheRolesItCaps does not see
 // them. Today they grant no IAM action at all; one added to either must be
