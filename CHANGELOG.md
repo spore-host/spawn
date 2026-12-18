@@ -33,13 +33,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Only the deploy job's pin counts. The other workflows' pins (CI, the
     release build of the CLI, the jobs that run the checklist itself) do
     not build the deployed Lambdas.
-  - It refuses, rather than reading as unchanged, when a deploy job is found
-    at only one of the two refs, when that job has no `actions/setup-go`
-    step or more than one, or when its pin is not an exact `X.Y.Z`: `1.27`,
-    `stable` or an expression is resolved only when the job runs. A
-    `go-version-file` pin is read the way setup-go reads it. Refs from
-    before the CI deploy existed (v0.151.0 and earlier) have no pin to
-    compare, and the checklist says so.
+  - The deploy job is the one whose `run:` script runs `go run` of the
+    deployer, read as a shell reads it (assignments such as
+    `GOFLAGS=-trimpath`, `exec`, build flags and `-C` before the package
+    are all seen; an `echo` or a comment naming it is not).
+  - It refuses, rather than reading as unchanged:
+    - when a ref holds `scripts/deploylambdas` but no workflow job it can
+      read runs it;
+    - when a deploy job is found at only one of the two refs;
+    - when that job has no `actions/setup-go` step, or more than one;
+    - when its pin is not an exact `X.Y.Z`: `1.27`, `stable` or an
+      expression is resolved only when the job runs;
+    - when the workflow, the deploy job or one of its steps sets
+      `GOTOOLCHAIN`, which could override the pin (setup-go already sets it
+      to `local`).
+
+    A `go-version-file` pin (`go.mod`, `go.work`, `.tool-versions` or a
+    plain version file) is read the way setup-go reads it. Refs from before
+    the CI deploy existed (v0.151.0 and earlier, which have no deployer
+    either) have no pin to compare, and the checklist says so.
 
 - **`spawn teardown` deletes a `spawn-instance-*` instance profile whose role
   is gone, once no launch has used it for 24 hours** (#1739). An earlier

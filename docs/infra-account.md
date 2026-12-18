@@ -328,9 +328,16 @@ job that runs `scripts/deploylambdas`, today the **deploy** job of
 deploys. The other `go-version` pins build other things. When that pin moves,
 every Lambda is changed, code-only unless something else makes it manual,
 and the checklist names the move above the Lambdas. A Go security release
-therefore reaches every function. The tool refuses rather than guess when the
-job is found at only one ref, has no or several setup-go steps, or pins
-anything but an exact `X.Y.Z`.
+therefore reaches every function. The job is the one whose `run:` script
+runs `go run` of the deployer, read as a shell would read it, so a comment or
+an `echo` naming the deployer does not count. The tool refuses rather than
+guess when:
+
+- a ref holds `scripts/deploylambdas` but no job it can read runs it;
+- the job is found at only one ref;
+- the job has no setup-go step, or several;
+- the job pins anything but an exact `X.Y.Z`;
+- the workflow, the job or one of its steps sets `GOTOOLCHAIN`.
 
 **How to read each line.**
 

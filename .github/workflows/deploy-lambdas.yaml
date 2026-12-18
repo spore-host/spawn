@@ -114,8 +114,9 @@ jobs:
 
       # This pin is the Go every CI-deployed Lambda is built with, and
       # scripts/deploychecklist reads it as such (#1717): a bump marks every
-      # Lambda changed, code-only. Keep it an exact X.Y.Z, and keep this the
-      # job's only setup-go step; the checklist refuses anything else.
+      # Lambda changed, code-only. Keep it an exact X.Y.Z, keep this the job's
+      # only setup-go step, and set no GOTOOLCHAIN in this workflow's or this
+      # job's env; the checklist refuses anything else.
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:

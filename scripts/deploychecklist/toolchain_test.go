@@ -13,7 +13,6 @@ import (
 func deployWorkflow(planGo, deployGo string) string {
 	return `name: Deploy Lambdas
 
-# The deploy job runs go run ./deploylambdas; this comment must not count.
 on:
   workflow_call:
 
@@ -30,6 +29,9 @@ jobs:
         run: |
           # Not the deployer, though it reads like it: (cd scripts && go run ./deploylambdas)
           (cd scripts && go run ./deploychecklist --from "$prev" --to "$GITHUB_REF_NAME")
+          # Neither of these runs it: an echo's argument, and a trailing comment.
+          echo "::notice::approve to run: go run ./deploylambdas --checklist checklist.json"
+          echo planned # (cd scripts && go run ./deploylambdas)
 
   deploy:
     needs: plan
@@ -368,5 +370,183 @@ func TestSpawnDeployJobPinIsRead(t *testing.T) {
 	}
 	if tc == nil || tc.Workflow != ".github/workflows/deploy-lambdas.yaml" || tc.Job != "deploy" || tc.Input != "go-version" {
 		t.Fatalf("got %+v, want go-version of job deploy in .github/workflows/deploy-lambdas.yaml", tc)
+	}
+}
+
+// toolchainOf is deployToolchain over a tree of files: keys under
+// .github/workflows/ unless they start with /.
+func toolchainOf(t *testing.T, files map[string]string) (*Toolchain, error) {
+	t.Helper()
+	dir := t.TempDir()
+	tree := map[string]string{}
+	for p, c := range files {
+		if strings.HasPrefix(p, "/") {
+			tree[p[1:]] = c
+		} else {
+			tree[".github/workflows/"+p] = c
+		}
+	}
+	writeFiles(t, dir, tree)
+	tr, err := newTree(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return deployToolchain(tr)
+}
+
+// deployerCode stands in for scripts/deploylambdas in a fixture tree.
+const deployerCode = "package main\n\nfunc main() {}\n"
+
+// deployJobWith is a deploy workflow whose deploy job runs script.
+func deployJobWith(script string) string {
+	return "jobs:\n  deploy:\n    steps:\n      - uses: actions/setup-go@v7\n        with:\n          go-version: '1.27.5'\n      - run: |\n" + script
+}
+
+// The layouts a deploy job may take, each read as the job that runs the
+// deployer, with its pin (#1746 review: every one of these used to hide it).
+func TestDeployJobLayoutsAreRead(t *testing.T) {
+	setup := "      - uses: actions/setup-go@v7\n        with:\n          go-version: '1.27.5'\n"
+	for name, wf := range map[string]string{
+		"jobs: with a comment": "jobs: # the CI deploy\n  deploy:\n    steps:\n" + setup + "      - run: go run ./deploylambdas\n",
+		"quoted job key":       "jobs:\n  \"deploy\":\n    steps:\n" + setup + "      - run: go run ./deploylambdas\n",
+		"steps: and with: with comments": "jobs:\n  deploy:\n    steps: # in order\n      - uses: actions/setup-go@v7\n        with: # the pin\n" +
+			"          go-version: '1.27.5'\n      - run: go run ./deploylambdas\n",
+		"an env prefix and a continuation": deployJobWith("          (cd scripts && GOFLAGS=-trimpath go run ./deploylambdas \\\n            --tag \"$GITHUB_REF_NAME\")\n"),
+		"exec":                             deployJobWith("          cd scripts\n          exec go run ./deploylambdas --tag x\n"),
+		"a flag before the package":        deployJobWith("          go -C scripts run -trimpath ./deploylambdas\n"),
+		"a flag with a value":              deployJobWith("          go -C scripts run -tags lambda.norpc ./deploylambdas\n"),
+		"a trailing slash":                 deployJobWith("          go -C scripts run ./deploylambdas/ --tag x\n"),
+		"if and an env wrapper":            deployJobWith("          if env DRY=1 go run ./scripts/deploylambdas; then echo ok; fi\n"),
+		"inline, with -C":                  "jobs:\n  deploy:\n    steps:\n" + setup + "      - run: go -C scripts run ./deploylambdas --tag x\n",
+		"folded":                           "jobs:\n  deploy:\n    steps:\n" + setup + "      - run: >\n          go -C scripts run\n          ./deploylambdas --tag x\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := toolchainOf(t, map[string]string{"deploy.yaml": wf, "/scripts/deploylambdas/main.go": deployerCode})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got == nil || got.Go != "1.27.5" || got.Job != "deploy" {
+				t.Fatalf("got %+v, want go-version 1.27.5 of job deploy", got)
+			}
+		})
+	}
+}
+
+// Text that names the deployer without running it does not make a job a
+// deploy job: with one real deploy job beside it, there is still one.
+func TestADeployerMentionIsNotARun(t *testing.T) {
+	for name, decoy := range map[string]string{
+		"an echo's argument":   "          echo \"::notice::approve to run: go run ./deploylambdas --checklist c.json\"\n",
+		"a trailing comment":   "          echo planned # (cd scripts && go run ./deploylambdas)\n",
+		"printf":               "          printf '%s\\n' \"(cd scripts && go run ./deploylambdas --tag x)\"\n",
+		"an unquoted echo":     "          echo then go run ./deploylambdas\n",
+		"another go command":   "          go vet ./deploylambdas && go build ./deploylambdas && go run ./deploychecklist\n",
+		"a step name, a with:": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			plan := "  plan:\n    steps:\n      - name: go run ./deploylambdas\n        uses: actions/github-script@v7\n        with:\n          script: go run ./deploylambdas\n"
+			if decoy != "" {
+				plan += "      - run: |\n" + decoy
+			}
+			wf := deployJobWith("          go -C scripts run ./deploylambdas\n") + plan
+			got, err := toolchainOf(t, map[string]string{"deploy.yaml": wf, "/scripts/deploylambdas/main.go": deployerCode})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got == nil || got.Job != "deploy" {
+				t.Fatalf("got %+v, want job deploy", got)
+			}
+		})
+	}
+}
+
+// A tree holding the deployer with no job this tool can see running it
+// refuses, at either ref: otherwise a layout the reader misses at both refs
+// hides the toolchain at both and a bump reads as unchanged (#1746 review).
+func TestADeployerNoJobIsSeenRunningRefuses(t *testing.T) {
+	_, err := toolchainOf(t, map[string]string{"deploy.yaml": deployJobWith("          make deploy-lambdas\n"), "/scripts/deploylambdas/main.go": deployerCode})
+	if err == nil || !strings.Contains(err.Error(), "no workflow job this tool can read runs it") {
+		t.Errorf("want a refusal, got %v", err)
+	}
+	// Without the deployer (a tree from before #1445) there is nothing to read.
+	if got, err := toolchainOf(t, map[string]string{"deploy.yaml": deployJobWith("          make deploy-lambdas\n")}); got != nil || err != nil {
+		t.Errorf("no deployer: got %+v, %v; want nothing found", got, err)
+	}
+
+	// End to end: both refs carry the deployer and a deploy job in a form the
+	// reader cannot see, and v2 bumps Go.
+	hidden := func(goVersion string) string {
+		return "jobs:\n  deploy:\n    steps:\n      - uses: actions/setup-go@v7\n        with:\n          go-version: '" + goVersion + "'\n      - run: make deploy-lambdas\n"
+	}
+	v1 := fixtureBase()
+	v1[".github/workflows/deploy.yaml"] = hidden("1.27.4")
+	v1["scripts/deploylambdas/main.go"] = deployerCode
+	dir := newFixtureFrom(t, v1, map[string]string{".github/workflows/deploy.yaml": hidden("1.27.5")})
+	if _, err := checklist(dir, "v1", "v2", goListCompile); err == nil || !strings.Contains(err.Error(), "no workflow job this tool can read runs it") {
+		t.Errorf("want the checklist refused, got %v", err)
+	}
+}
+
+// The review's reproduction, end to end: a deploy job in three layouts the
+// first reader missed, at both refs, and a Go bump. It must mark every Lambda
+// changed, not compare the toolchain as nothing.
+func TestAToolchainBumpIsSeenThroughOtherLayouts(t *testing.T) {
+	wf := func(goVersion string) string {
+		return "jobs: # deploy\n  \"deploy\":\n    steps:\n      - uses: actions/setup-go@v7\n        with:\n          go-version: '" + goVersion + "'\n" +
+			"      - run: |\n          (cd scripts && GOFLAGS=-trimpath go run ./deploylambdas \\\n            --tag \"$GITHUB_REF_NAME\")\n"
+	}
+	v1 := fixtureBase()
+	v1[".github/workflows/deploy.yaml"] = wf("1.27.4")
+	v1["scripts/deploylambdas/main.go"] = deployerCode
+	dir := newFixtureFrom(t, v1, map[string]string{".github/workflows/deploy.yaml": wf("1.27.5")})
+	r, err := checklist(dir, "v1", "v2", goListCompile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Toolchain.Status != StatusChanged {
+		t.Errorf("toolchain = %+v, want changed", r.Toolchain)
+	}
+	for _, l := range r.Lambdas {
+		wantLambda(t, r, l.ID, StatusChanged, KindCodeOnly)
+	}
+}
+
+// GOTOOLCHAIN set by the workflow, the deploy job or one of its steps can
+// override the pin; it refuses. Set in another job it cannot, and does not.
+func TestGOTOOLCHAINInTheDeployJobRefuses(t *testing.T) {
+	setup := "      - uses: actions/setup-go@v7\n        with:\n          go-version: '1.27.5'\n"
+	for name, wf := range map[string]string{
+		"workflow env": "env:\n  GOTOOLCHAIN: go1.27.6\njobs:\n  deploy:\n    steps:\n" + setup + "      - run: go run ./deploylambdas\n",
+		"job env":      "jobs:\n  deploy:\n    env:\n      GOTOOLCHAIN: go1.27.6\n    steps:\n" + setup + "      - run: go run ./deploylambdas\n",
+		"step env":     "jobs:\n  deploy:\n    steps:\n" + setup + "      - run: go run ./deploylambdas\n        env:\n          GOTOOLCHAIN: go1.27.6\n",
+		"an export":    deployJobWith("          export GOTOOLCHAIN=go1.27.6\n          go run ./deploylambdas\n"),
+		"GITHUB_ENV":   deployJobWith("          echo \"GOTOOLCHAIN=go1.27.6\" >> \"$GITHUB_ENV\"\n          go run ./deploylambdas\n"),
+		"a prefix":     deployJobWith("          GOTOOLCHAIN=go1.27.6 go run ./deploylambdas\n"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := toolchainOf(t, map[string]string{"deploy.yaml": wf})
+			if err == nil || !strings.Contains(err.Error(), "sets GOTOOLCHAIN") {
+				t.Fatalf("want a GOTOOLCHAIN refusal, got %v", err)
+			}
+		})
+	}
+	other := deployJobWith("          go run ./deploylambdas\n") + "  test:\n    env:\n      GOTOOLCHAIN: go1.27.6\n    steps:\n      - run: go test ./...\n"
+	if got, err := toolchainOf(t, map[string]string{"deploy.yaml": other}); err != nil || got == nil || got.Go != "1.27.5" {
+		t.Errorf("GOTOOLCHAIN in another job: got %+v, %v; want the deploy job's 1.27.5", got, err)
+	}
+}
+
+// .tool-versions is read as setup-go reads it: its golang line.
+func TestToolVersionsGoVersionFile(t *testing.T) {
+	wf := "jobs:\n  deploy:\n    steps:\n      - uses: actions/setup-go@v7\n        with:\n          go-version-file: .tool-versions\n      - run: go run ./deploylambdas\n"
+	got, err := toolchainOf(t, map[string]string{"deploy.yaml": wf, "/.tool-versions": "nodejs 22.1.0\ngolang 1.27.5 # pinned\n"})
+	if err != nil || got == nil || got.Go != "1.27.5" || got.Source != ".tool-versions" {
+		t.Errorf("got %+v, %v; want 1.27.5 from .tool-versions", got, err)
+	}
+	if _, err := toolchainOf(t, map[string]string{"deploy.yaml": wf, "/.tool-versions": "golang 1.27\n"}); err == nil || !strings.Contains(err.Error(), `pins Go "1.27"`) {
+		t.Errorf("a floating golang line: want a refusal, got %v", err)
+	}
+	if _, err := toolchainOf(t, map[string]string{"deploy.yaml": wf, "/.tool-versions": "nodejs 22.1.0\n"}); err == nil || !strings.Contains(err.Error(), "no golang line") {
+		t.Errorf("no golang line: want a refusal, got %v", err)
 	}
 }
