@@ -443,7 +443,7 @@ func ScanSelfStatements() []Statement {
 			Action:   []string{"s3:DeleteObject"},
 			Resource: LaunchConfigObjectARN,
 		},
-	}, AccountIdleStatements()...)
+	}, append(AccountIdleStatements(), AccountIdleReapStatements()...)...)
 }
 
 // LifecycleTableARN is the shared-account lifecycle lease table
@@ -459,10 +459,11 @@ const (
 	CalqueQueueARN = "arn:aws:sqs:*:*:calque-*"
 )
 
-// AccountIdleStatements are what the account-idle sweep (#1654, report mode)
-// needs in a member account, beyond the sweeps above: the lifecycle lease,
-// and the reads of `spawn footprint`'s scan and of calque's footprint, with
-// which it plans and re-checks a teardown it only reports.
+// AccountIdleStatements are what the account-idle sweep (#1654) needs in a
+// member account, beyond the sweeps above, in either mode: the lifecycle
+// lease, and the reads of `spawn footprint`'s scan and of calque's footprint,
+// with which it plans and re-checks a teardown. What its reap deletes
+// (#1657) is AccountIdleReapStatements.
 //
 // None of them deletes anything spawn or a user made. The writes are all on
 // the lease table: GetItem, UpdateItem and the item actions of the
@@ -471,11 +472,13 @@ const (
 // are all listed), Observe's DeleteItem of a closing sentinel a dead closer
 // left (libs v0.57.0), and creating that table, tagged, if it went missing
 // between the sweep's read of it and its write. The claim is
-// ClaimIfUnchanged (GetItem, UpdateItem; spawn#1705); the sweep calls no
-// CloseTableIfEmpty, so it needs neither DeleteTable nor that call's GetItem
-// of the sentinel. The sweep never creates the
-// table for an account no spawn creator has marked; and it never calls
-// Lease.Finish, the one call that deletes the lease item.
+// ClaimIfUnchanged (GetItem, UpdateItem; spawn#1705). In reap mode a scope
+// whose teardown is complete is finished (Lease.Finish, a DeleteItem of the
+// scope's item) and its table closed if no tool's item is left in it
+// (CloseTableIfEmpty: a PutItem of the closing sentinel, a strongly
+// consistent Scan of the table, a GetItem of the sentinel, and DeleteTable).
+// So Scan and DeleteTable are granted, on this one table. The sweep never
+// creates the table for an account no spawn creator has marked.
 //
 // The reads are Resource '*' where the footprint scan spans every spore.host
 // name prefix (IAM metadata and tags, CloudFormation, whose listing of every
@@ -502,6 +505,9 @@ func AccountIdleStatements() []Statement {
 				"dynamodb:DescribeTable",
 				"dynamodb:CreateTable",
 				"dynamodb:TagResource",
+				// CloseTableIfEmpty, once a reap finishes (#1657).
+				"dynamodb:Scan",
+				"dynamodb:DeleteTable",
 			},
 			Resource: LifecycleTableARN,
 		},
@@ -568,8 +574,10 @@ func AccountIdleStatements() []Statement {
 			Resource: CalqueRoleARN,
 		},
 		{
+			// GetQueueUrl is the reap's re-check of a queue (#1657,
+			// calquefootprint's deleter); read-only like the other two.
 			Effect:   "Allow",
-			Action:   []string{"sqs:GetQueueAttributes", "sqs:ListQueueTags"},
+			Action:   []string{"sqs:GetQueueAttributes", "sqs:ListQueueTags", "sqs:GetQueueUrl"},
 			Resource: CalqueQueueARN,
 		},
 		{
@@ -577,6 +585,176 @@ func AccountIdleStatements() []Statement {
 			Effect:   "Allow",
 			Action:   []string{"s3:ListAllMyBuckets"},
 			Resource: "*",
+		},
+	}
+}
+
+// The resources the account-idle reap (#1657) may delete beyond the sweeps'
+// own, and the rails on them.
+//
+// SporedRoleARN and SporedProfileARN are spawn's shared default identity
+// (pkg/aws SporedRoleName and SporedInstanceProfileName): residue, which
+// pkg/footprintspawn classes deletable once the account is idle. No sweep
+// deletes them; only the account-idle teardown does.
+//
+// SporedPolicyARN is spawn's versioned managed policies at /spore-host/
+// (spored-policy-vN, spored-baseline-policy-vN,
+// spored-nested-baseline-policy-vN). SetupPolicyARN is what `spawn
+// setup-account` provisions beside them (spawn-instance-boundary and
+// spawn-user-lifecycle), which no copy of this policy may delete: it is
+// denied explicitly (spawn#1664), whatever else is granted.
+//
+// CalqueProfileARN is calque's instance profiles, beside CalqueRoleARN.
+// SecurityGroupARN and SecurityGroupRuleARN are EC2's resource ARNs for a
+// group and for one of its rules: calque revokes a rule by its ID, which EC2
+// authorizes against the rule as well as the group, and a rule has no tags
+// for a condition to match.
+const (
+	SporedRoleARN        = "arn:aws:iam::*:role/spored-instance-role"
+	SporedProfileARN     = "arn:aws:iam::*:instance-profile/spored-instance-profile"
+	SporedPolicyARN      = "arn:aws:iam::*:policy/spore-host/spored-*"
+	SetupPolicyARN       = "arn:aws:iam::*:policy/spore-host/spawn-*"
+	CalqueProfileARN     = "arn:aws:iam::*:instance-profile/calque-*"
+	SecurityGroupARN     = "arn:aws:ec2:*:*:security-group/*"
+	SecurityGroupRuleARN = "arn:aws:ec2:*:*:security-group-rule/*"
+)
+
+// The calque rails (calque#229): calque tags what it owns
+// spore-host:managed-by=calque (libs/tags), and its teardown deletes nothing
+// else (footprint.Deletable). Each is its action's service's own key, or the
+// global aws: one for SQS, which has no service key for a queue's tags.
+var (
+	CalqueIAMTagCondition = map[string]map[string]string{
+		"StringEquals": {"iam:ResourceTag/spore-host:managed-by": "calque"},
+	}
+	CalqueEC2TagCondition = map[string]map[string]string{
+		"StringEquals": {"ec2:ResourceTag/spore-host:managed-by": "calque"},
+	}
+	CalqueSQSTagCondition = map[string]map[string]string{
+		"StringEquals": {"aws:ResourceTag/spore-host:managed-by": "calque"},
+	}
+)
+
+// AccountIdleReapStatements are what the account-idle sweep's reap (#1657)
+// deletes with, in a member account, beyond the sweeps' grants above, which
+// it shares: spawn's teardown (pkg/teardown.New: REAPER_ACCOUNT_IDLE=reap)
+// and calque's (calquefootprint.NewAccountDeleter: REAPER_CALQUE_IDLE=reap).
+// The member role holds them whatever the switches say; the code deletes
+// only under its switch, and only what its footprint's guard allows.
+//
+// Every delete is on a rail, by tag or by name: spawn's on
+// ec2:ResourceTag/spawn:managed=true or iam:ResourceTag/spawn:managed=true,
+// or spawn's own policy names; calque's on spore-host:managed-by=calque and
+// calque's names. Nothing here can delete the boundary, the user lifecycle
+// policy, an AMI, a snapshot, an S3 object, a user's role, or a resource of
+// any other tool.
+func AccountIdleReapStatements() []Statement {
+	return []Statement{
+		{
+			// spawn's volumes (a launch tags them with its instance's tags),
+			// and the Elastic IP a terminate disassociates before releasing
+			// (pkg/aws Terminate), on the TerminateInstances rail.
+			Effect:    "Allow",
+			Action:    []string{"ec2:DeleteVolume", "ec2:DisassociateAddress"},
+			Resource:  "*",
+			Condition: ManagedTagCondition,
+		},
+		{
+			// An egress proxy's two groups name each other, and its teardown
+			// revokes those rules before deleting them (pkg/egressproxy/deploy);
+			// calque's revokes a rule naming calque-nfs-sg in a spawn group.
+			// Only in a group tagged spawn:managed=true.
+			Effect:    "Allow",
+			Action:    []string{"ec2:RevokeSecurityGroupIngress", "ec2:RevokeSecurityGroupEgress"},
+			Resource:  SecurityGroupARN,
+			Condition: ManagedTagCondition,
+		},
+		{
+			// calque-nfs-sg: revoke every rule naming it, then delete it, in a
+			// group calque owns. A rule in a group that is neither spawn's nor
+			// calque's is denied, and calque's delete of its group fails.
+			Effect:    "Allow",
+			Action:    []string{"ec2:RevokeSecurityGroupIngress", "ec2:RevokeSecurityGroupEgress", "ec2:DeleteSecurityGroup"},
+			Resource:  SecurityGroupARN,
+			Condition: CalqueEC2TagCondition,
+		},
+		{
+			// The rule resource of a revoke by rule ID. It carries no tags,
+			// and alone revokes nothing: the group grants above are required
+			// too.
+			Effect:   "Allow",
+			Action:   []string{"ec2:RevokeSecurityGroupIngress", "ec2:RevokeSecurityGroupEgress"},
+			Resource: SecurityGroupRuleARN,
+		},
+		{
+			// Finding which rules name calque-nfs-sg. No resource-level ARN.
+			Effect:   "Allow",
+			Action:   []string{"ec2:DescribeSecurityGroupRules"},
+			Resource: "*",
+		},
+		{
+			// spawn's shared identity, on the per-task roles' rails: its
+			// inline policies listed and deleted, its managed ones detached,
+			// out of its profile, then deleted (pkg/aws RemoveTeardownResource).
+			Effect: "Allow",
+			Action: []string{
+				"iam:ListRolePolicies",
+				"iam:RemoveRoleFromInstanceProfile",
+				"iam:DeleteRolePolicy",
+				"iam:DetachRolePolicy",
+				"iam:DeleteRole",
+			},
+			Resource:  SporedRoleARN,
+			Condition: ManagedIAMTagCondition,
+		},
+		{
+			Effect:    "Allow",
+			Action:    []string{"iam:RemoveRoleFromInstanceProfile", "iam:DeleteInstanceProfile"},
+			Resource:  SporedProfileARN,
+			Condition: ManagedIAMTagCondition,
+		},
+		{
+			// spawn's managed policies, once no role holds them (IAM refuses
+			// an attached one). By name only: the code deletes only a
+			// spored-* policy at /spore-host/ (pkg/instancerole
+			// IsSporedPolicyName), and the setup policies beside them are
+			// denied below.
+			Effect:   "Allow",
+			Action:   []string{"iam:DeletePolicy"},
+			Resource: SporedPolicyARN,
+		},
+		{
+			// spawn#1664: never the boundary, nor the user lifecycle policy.
+			Effect:   "Deny",
+			Action:   []string{"iam:DeletePolicy", "iam:DeletePolicyVersion"},
+			Resource: SetupPolicyARN,
+		},
+		{
+			// calque's roles: its queue grants (q-*) and other inline
+			// policies deleted, managed policies detached (never deleted),
+			// out of its profiles, then deleted.
+			Effect: "Allow",
+			Action: []string{
+				"iam:RemoveRoleFromInstanceProfile",
+				"iam:DeleteRolePolicy",
+				"iam:DetachRolePolicy",
+				"iam:DeleteRole",
+			},
+			Resource:  CalqueRoleARN,
+			Condition: CalqueIAMTagCondition,
+		},
+		{
+			Effect:    "Allow",
+			Action:    []string{"iam:RemoveRoleFromInstanceProfile", "iam:DeleteInstanceProfile"},
+			Resource:  CalqueProfileARN,
+			Condition: CalqueIAMTagCondition,
+		},
+		{
+			// calque's queues (calque-pool-*, calque-fleet-*), once idle.
+			Effect:    "Allow",
+			Action:    []string{"sqs:DeleteQueue"},
+			Resource:  CalqueQueueARN,
+			Condition: CalqueSQSTagCondition,
 		},
 	}
 }

@@ -275,10 +275,19 @@ Parameters:
       pipeline and schedule tables for that account. A read that fails counts
       as active. It records the verdict in the account's spore-host-lifecycle
       lease table; once a scope has been idle for AccountIdleGrace it takes
-      the teardown lease, re-checks, and logs the full teardown plan
-      ('account-idle REPORT account=... region=... would_delete=N kept=M'),
-      then releases the lease. It NEVER deletes: 'reap' behaves as 'report'
-      until spawn#1657. 'off' skips it. A scope no spawn creator has marked
+      the teardown lease and re-checks. 'report' (default) logs the full
+      teardown plan ('account-idle REPORT account=... region=...
+      would_delete=N kept=M'), deletes nothing, and releases the lease.
+      'reap' (spawn#1657) carries the plan out ('account-idle REAP
+      account=... region=... deleted=N ... lease=finish|release'): every
+      resource is re-read and re-judged right before its delete, and what
+      spawn's footprint keeps (role=service, permanent=true, the boundary,
+      spawn-user-lifecycle, legacy-named, another tool's, AMIs, snapshots,
+      results data) is never deleted. A scope whose plan completes has its
+      lease finished; anything left for now (in use, failed) releases it, so
+      the scope is judged again after the grace. It deletes spawn's resources
+      only: calque's are CalqueIdle's. DryRun forces report. 'off' skips the
+      sweep, calque's report and reap with it. A scope no spawn creator has marked
       in the lease table (spawn never ran there, or no one who ran it could
       write the table) is skipped as lease unavailable. 'spawn setup-account'
       marks the global scope, so the global scope of an account set up with
@@ -295,7 +304,30 @@ Parameters:
       must be redeployed for the lease and footprint grants (cloudformation
       ListStacks since spawn#1684, ListStackResources since spawn#1689);
       until then each scope is logged as lease unavailable, or its plan held
-      as incomplete.
+      as incomplete. 'reap' needs the delete grants of spawn#1657 there too;
+      until then each delete fails (AccessDenied) and the lease is released.
+
+  CalqueIdle:
+    Type: String
+    Default: 'report'
+    AllowedValues: ['report', 'reap']
+    Description: >
+      calque's half of the account-idle sweep (calque#229). On the global
+      scope's turn, when AccountIdle is not 'off' and the global plan is not
+      held, the sweep reads calque's footprint in every enabled region.
+      'report' (default) logs its verdicts ('account-idle REPORT tool=calque
+      ...') and deletes nothing. 'reap' tears it down while the sweep holds
+      spawn's global lease: it claims calque's own lease (tool calque, scope
+      global, us-east-1, the one 'calque teardown --mode reap' claims),
+      re-reads the footprint, and deletes what calque's guard allows (its
+      idle queues, queue grants, roles, instance profiles and calque-nfs-sg;
+      never its instances, AMIs, snapshots, S3 objects, or anything legacy,
+      foreign, permanent or role=service), each re-checked right before its
+      delete ('account-idle REAP tool=calque ...'). Independent of
+      AccountIdle=reap: each switch turns on its own tool's deletion only.
+      DryRun forces report. The member accounts' role stack must be
+      redeployed for the calque grants; until then each delete fails
+      (AccessDenied) and calque's lease is released.
 
   AccountIdleGrace:
     Type: String
@@ -528,6 +560,7 @@ Resources:
           REAPER_SCHEDULE_PARAMS: !Ref ScheduleParams
           REAPER_LAUNCH_CONFIGS: !Ref LaunchConfigs
           REAPER_ACCOUNT_IDLE: !Ref AccountIdle
+          REAPER_CALQUE_IDLE: !Ref CalqueIdle
           REAPER_ACCOUNT_IDLE_GRACE: !Ref AccountIdleGrace
           REAPER_EMPTY_BUCKETS: !Ref EmptyBuckets
           REAPER_DNS_EXPIRE: !Ref DnsExpire
@@ -818,10 +851,11 @@ Resources:
                   Action:
                     - s3:DeleteObject
                   Resource: 'arn:aws:s3:::spawn-staging-*/launch-config/config-*.json'
-                # #1654 account-idle sweep (AccountIdle, report mode): the
-                # lifecycle lease table, and the reads its plan and calque's
-                # footprint need. Nothing here deletes what spawn or a user
-                # made; the writes are on the lease table only.
+                # #1654 account-idle sweep (AccountIdle): the lifecycle lease
+                # table, and the reads its plan and calque's footprint need.
+                # Nothing in this group deletes what spawn or a user made; the
+                # writes are on the lease table only (closing it once a reap
+                # finishes, #1657).
                 # pkg/reaperiam.AccountIdleStatements is the source.
                 - Effect: Allow
                   Action:
@@ -833,6 +867,8 @@ Resources:
                     - dynamodb:DescribeTable
                     - dynamodb:CreateTable
                     - dynamodb:TagResource
+                    - dynamodb:Scan
+                    - dynamodb:DeleteTable
                   Resource: !Sub 'arn:aws:dynamodb:*:${AWS::AccountId}:table/spore-host-lifecycle'
                 - Effect: Allow
                   Action:
@@ -880,11 +916,115 @@ Resources:
                   Action:
                     - sqs:GetQueueAttributes
                     - sqs:ListQueueTags
+                    - sqs:GetQueueUrl
                   Resource: !Sub 'arn:aws:sqs:*:${AWS::AccountId}:calque-*'
                 - Effect: Allow
                   Action:
                     - s3:ListAllMyBuckets
                   Resource: '*'
+                # #1657 account-idle reap (AccountIdle=reap, CalqueIdle=reap): what
+                # spawn's and calque's teardowns delete with, every grant on a tag or
+                # name rail. pkg/reaperiam.AccountIdleReapStatements is the source.
+                - Effect: Allow
+                  Action:
+                    - ec2:DeleteVolume
+                    - ec2:DisassociateAddress
+                  Resource: '*'
+                  Condition:
+                    StringEquals:
+                      ec2:ResourceTag/spawn:managed: 'true'
+                # Revoking the rules an egress proxy's groups name each other by,
+                # before deleting them, and calque's in a spawn group: only in a
+                # group tagged spawn:managed=true.
+                - Effect: Allow
+                  Action:
+                    - ec2:RevokeSecurityGroupIngress
+                    - ec2:RevokeSecurityGroupEgress
+                  Resource: !Sub 'arn:aws:ec2:*:${AWS::AccountId}:security-group/*'
+                  Condition:
+                    StringEquals:
+                      ec2:ResourceTag/spawn:managed: 'true'
+                # calque-nfs-sg: its rules revoked, then it, in a group calque owns.
+                - Effect: Allow
+                  Action:
+                    - ec2:RevokeSecurityGroupIngress
+                    - ec2:RevokeSecurityGroupEgress
+                    - ec2:DeleteSecurityGroup
+                  Resource: !Sub 'arn:aws:ec2:*:${AWS::AccountId}:security-group/*'
+                  Condition:
+                    StringEquals:
+                      ec2:ResourceTag/spore-host:managed-by: calque
+                # The rule resource of a revoke by rule ID: untagged, and alone it
+                # revokes nothing (the group grants above are required too).
+                - Effect: Allow
+                  Action:
+                    - ec2:RevokeSecurityGroupIngress
+                    - ec2:RevokeSecurityGroupEgress
+                  Resource: !Sub 'arn:aws:ec2:*:${AWS::AccountId}:security-group-rule/*'
+                - Effect: Allow
+                  Action:
+                    - ec2:DescribeSecurityGroupRules
+                  Resource: '*'
+                # spawn's shared identity, residue once the account is idle: on the
+                # per-task roles' tag rail, by exact name.
+                - Effect: Allow
+                  Action:
+                    - iam:ListRolePolicies
+                    - iam:RemoveRoleFromInstanceProfile
+                    - iam:DeleteRolePolicy
+                    - iam:DetachRolePolicy
+                    - iam:DeleteRole
+                  Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:role/spored-instance-role'
+                  Condition:
+                    StringEquals:
+                      iam:ResourceTag/spawn:managed: 'true'
+                - Effect: Allow
+                  Action:
+                    - iam:RemoveRoleFromInstanceProfile
+                    - iam:DeleteInstanceProfile
+                  Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:instance-profile/spored-instance-profile'
+                  Condition:
+                    StringEquals:
+                      iam:ResourceTag/spawn:managed: 'true'
+                # spawn's versioned managed policies (spored-*), once nothing holds
+                # them; by name. Never the boundary or the user lifecycle policy
+                # beside them at /spore-host/: denied explicitly (#1664).
+                - Effect: Allow
+                  Action:
+                    - iam:DeletePolicy
+                  Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:policy/spore-host/spored-*'
+                - Effect: Deny
+                  Action:
+                    - iam:DeletePolicy
+                    - iam:DeletePolicyVersion
+                  Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:policy/spore-host/spawn-*'
+                # calque's roles and instance profiles (calque#229), on calque's tag.
+                - Effect: Allow
+                  Action:
+                    - iam:RemoveRoleFromInstanceProfile
+                    - iam:DeleteRolePolicy
+                    - iam:DetachRolePolicy
+                    - iam:DeleteRole
+                  Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:role/calque-*'
+                  Condition:
+                    StringEquals:
+                      iam:ResourceTag/spore-host:managed-by: calque
+                - Effect: Allow
+                  Action:
+                    - iam:RemoveRoleFromInstanceProfile
+                    - iam:DeleteInstanceProfile
+                  Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:instance-profile/calque-*'
+                  Condition:
+                    StringEquals:
+                      iam:ResourceTag/spore-host:managed-by: calque
+                # calque's queues, on calque's tag (SQS's tags are the global key).
+                - Effect: Allow
+                  Action:
+                    - sqs:DeleteQueue
+                  Resource: !Sub 'arn:aws:sqs:*:${AWS::AccountId}:calque-*'
+                  Condition:
+                    StringEquals:
+                      aws:ResourceTag/spore-host:managed-by: calque
             - !Ref AWS::NoValue
         # DNS teardown (#247): delete a reaped instance's Route53 records, since
         # spored's graceful DeleteDNS never ran. Scoped to the single configured

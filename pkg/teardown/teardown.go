@@ -6,27 +6,31 @@
 // It adds no new way to delete anything. Each type reuses the deleter spawn
 // already has for it:
 //
-//	AWS::EC2::Instance          pkg/aws RemoveResource (terminate)
-//	AWS::EC2::Volume            pkg/aws RemoveResource
+//	AWS::EC2::Instance          pkg/aws RemoveTeardownResource (terminate)
+//	AWS::EC2::Volume            pkg/aws RemoveTeardownResource
 //	AWS::EC2::SecurityGroup     pkg/egressproxy/deploy Delete for an egress
 //	                            proxy's groups (they name each other), else
-//	                            pkg/aws RemoveResource
-//	AWS::EC2::PlacementGroup    pkg/aws RemoveResource (the retrying delete)
-//	AWS::EC2::KeyPair           pkg/aws RemoveResource, session keys only
+//	                            pkg/aws RemoveTeardownResource
+//	AWS::EC2::PlacementGroup    pkg/aws RemoveTeardownResource (the retrying delete)
+//	AWS::EC2::KeyPair           pkg/aws RemoveTeardownResource, session keys only
 //	                            (pkg/keypairsweep.IsSessionKey)
-//	AWS::EC2::EIP               pkg/aws RemoveResource, launch-allocated only
-//	AWS::IAM::InstanceProfile   pkg/aws RemoveResource, or pkg/instancerole
+//	AWS::EC2::EIP               pkg/aws RemoveTeardownResource, launch-allocated only
+//	AWS::IAM::InstanceProfile   pkg/aws RemoveTeardownResource, or pkg/instancerole
 //	                            DeleteOrphan for a per-task profile whose
 //	                            role is gone
 //	AWS::IAM::Role              pkg/instancerole Delete for a per-task role,
-//	                            else pkg/aws RemoveResource
+//	                            else pkg/aws RemoveTeardownResource
 //	AWS::IAM::ManagedPolicy     DeletePolicy, spored managed policies only
 //	                            (pkg/instancerole.IsSporedPolicyName)
 //	AWS::S3::Bucket             pkg/bucketsweep Sweep (empty, past its grace)
 //	AWS::SQS::Queue             DeleteQueue once pkg/poolqueue.Decide allows
 //
-// The reaper's network sweeps are package main of the reaper module, so they
-// are reached through RemoveResource, which makes the same EC2 calls.
+// RemoveTeardownResource is pkg/aws RemoveResource for these types alone,
+// so that no delete of another type (a log group, a DynamoDB table) is
+// reachable from a teardown, and its IAM coverage asks for none
+// (internal/iamcoverage, spawn#1657). The reaper's network sweeps are package
+// main of the reaper module, so they are reached through it, which makes the
+// same EC2 calls.
 //
 // # Nothing in use is deleted
 //
@@ -210,8 +214,9 @@ var ErrReportOnly = errors.New("report-only deleter: nothing is deleted")
 // derived from its call graph (internal/iamcoverage), and that graph counts a
 // method value as callable wherever it is created: New creates every
 // d.deleteX, so a program that calls New is held to grant every delete. This
-// function never names one, so the reaper's role is asked for the reads
-// alone, and a report-mode reaper cannot delete even through a bug.
+// function never names one, so a report-mode sweep cannot delete through
+// it even through a bug. The reaper calls New too, for its reap mode
+// (spawn#1657), and builds it only then; its role holds the deletes.
 func NewReportOnly(cfg aws.Config, opts Options) footprint.ByType {
 	d := buildDeleter(cfg, opts)
 	return footprint.ByType{
@@ -537,7 +542,7 @@ func (d *deleter) describeInstance(ctx context.Context, r footprint.Resource) (f
 }
 
 func (d *deleter) deleteInstance(ctx context.Context, _ footprint.Resource, s seen) error {
-	return d.client.RemoveResource(ctx, s.mr)
+	return d.client.RemoveTeardownResource(ctx, s.mr)
 }
 
 func (d *deleter) describeVolume(ctx context.Context, r footprint.Resource) (footprint.Resource, seen, error) {
@@ -560,7 +565,7 @@ func (d *deleter) describeVolume(ctx context.Context, r footprint.Resource) (foo
 }
 
 func (d *deleter) deleteVolume(ctx context.Context, _ footprint.Resource, s seen) error {
-	return d.client.RemoveResource(ctx, s.mr)
+	return d.client.RemoveTeardownResource(ctx, s.mr)
 }
 
 // Egress proxy groups (pkg/egressproxy/deploy): their rules name each other,
@@ -632,7 +637,7 @@ func egressProxyThere(ctx context.Context, ec *ec2.Client, vpcID string) (string
 
 func (d *deleter) deleteSecurityGroup(ctx context.Context, r footprint.Resource, s seen) error {
 	if !isEgressGroup(r.Name) {
-		return d.client.RemoveResource(ctx, s.mr)
+		return d.client.RemoveTeardownResource(ctx, s.mr)
 	}
 	ec := d.ec2(r)
 	inv, err := deploy.Inventory(ctx, ec, s.vpcID, deploy.Want{})
@@ -683,7 +688,7 @@ func (d *deleter) describePlacementGroup(ctx context.Context, r footprint.Resour
 }
 
 func (d *deleter) deletePlacementGroup(ctx context.Context, _ footprint.Resource, s seen) error {
-	return d.client.RemoveResource(ctx, s.mr)
+	return d.client.RemoveTeardownResource(ctx, s.mr)
 }
 
 func (d *deleter) describeKeyPair(ctx context.Context, r footprint.Resource) (footprint.Resource, seen, error) {
@@ -708,7 +713,7 @@ func (d *deleter) describeKeyPair(ctx context.Context, r footprint.Resource) (fo
 }
 
 func (d *deleter) deleteKeyPair(ctx context.Context, _ footprint.Resource, s seen) error {
-	return d.client.RemoveResource(ctx, s.mr)
+	return d.client.RemoveTeardownResource(ctx, s.mr)
 }
 
 func (d *deleter) describeEIP(ctx context.Context, r footprint.Resource) (footprint.Resource, seen, error) {
@@ -759,7 +764,7 @@ func (d *deleter) describeEIP(ctx context.Context, r footprint.Resource) (footpr
 }
 
 func (d *deleter) deleteEIP(ctx context.Context, _ footprint.Resource, s seen) error {
-	return d.client.RemoveResource(ctx, s.mr)
+	return d.client.RemoveTeardownResource(ctx, s.mr)
 }
 
 // --- IAM ---------------------------------------------------------------------
@@ -867,7 +872,7 @@ func (d *deleter) deleteProfile(ctx context.Context, r footprint.Resource, s see
 	case u.Profiles[r.Name]:
 		return InUse("attached to a live instance")
 	}
-	return d.client.RemoveResource(ctx, s.mr)
+	return d.client.RemoveTeardownResource(ctx, s.mr)
 }
 
 // deleteOrphan deletes an orphaned per-task profile, once the orphan rule
@@ -1021,7 +1026,7 @@ func (d *deleter) deleteRole(ctx context.Context, r footprint.Resource, s seen) 
 	if instancerole.IsCandidate(r.Name) {
 		return instancerole.Delete(ctx, ic, r.Name, s.profileExists)
 	}
-	return d.client.RemoveResource(ctx, s.mr)
+	return d.client.RemoveTeardownResource(ctx, s.mr)
 }
 
 // policySettle are the waits between a policy's re-reads while IAM may still

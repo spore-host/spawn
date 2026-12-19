@@ -48,7 +48,9 @@ const (
 	// (#1359). Unset means report, not reap: it is new deletion behaviour.
 	EnvLaunchConfigs = "REAPER_LAUNCH_CONFIGS"
 	// EnvAccountIdle is the account-idle sweep (#1654): off|report|reap,
-	// default report. It never deletes yet; reap reports until #1657.
+	// default report. Reap (#1657) deletes spawn's footprint in a scope idle
+	// past the grace; calque's has its own switch in the Lambda
+	// (REAPER_CALQUE_IDLE, not settable by `spawn reaper deploy`).
 	EnvAccountIdle = "REAPER_ACCOUNT_IDLE"
 	// EnvAccountIdleGrace is how long a scope must be idle before the
 	// account-idle sweep plans its teardown (DefaultAccountIdleGrace).
@@ -56,7 +58,8 @@ const (
 	// EnvSelfRemoval is the self-hosted reaper's removal of itself once
 	// every scope it scans is idle past the grace (#1655): off|report|reap,
 	// default report. Only the reaper `spawn reaper deploy` made reads it.
-	// It never deletes yet; reap reports until #1657.
+	// It never deletes yet: reap reports (#1657 arms the account-idle
+	// sweep's reap, not this).
 	EnvSelfRemoval = "REAPER_SELF_REMOVAL"
 )
 

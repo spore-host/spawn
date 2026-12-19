@@ -270,12 +270,12 @@ func TestAccountIdleACreatorRacingTheClaimWins(t *testing.T) {
 // a heartbeat before each resource it would delete, and the release) plus
 // Observe's removal of a dead closer's sentinel. No
 // idle-as-judged write, no Finish, no table closed or made; nothing deleted.
-// Reap mode, which reports until spawn#1657, the same.
+// Reap under REAPER_DRY_RUN, which reports, the same.
 func TestAccountIdleReportModeWritesOnlyTheLease(t *testing.T) {
-	for _, mode := range []string{accountIdleReport, accountIdleReap} {
+	for _, mode := range []string{accountIdleReport, reapDryRun} {
 		t.Run(mode, func(t *testing.T) {
 			w := newIdleWorld(t)
-			w.r.accountIdle = mode
+			w.setMode(mode)
 			w.markActive("us-east-1", lifecycle.ScopeGlobal)
 			w.clock.add(2 * time.Hour)
 			w.sentinel(w.clock.Now().Add(-30 * time.Minute))

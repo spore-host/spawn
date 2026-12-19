@@ -420,16 +420,19 @@ Resources:
                 Action:
                   - s3:DeleteObject
                 Resource: 'arn:aws:s3:::spawn-staging-*/launch-config/config-*.json'
-              # The account-idle sweep (#1654), REPORT MODE: the reaper judges
-              # whether anything spawn manages is active here, and once nothing
-              # has been for 24 h it plans (and only logs) the teardown. It
+              # The account-idle sweep (#1654): the reaper judges whether
+              # anything spawn manages is active here, and once nothing has
+              # been for 24 h it plans the teardown, logging it in report mode
+              # and carrying it out in reap mode (the grants after these). It
               # needs the shared-account lifecycle lease table in this account,
               # by exact name, and read-only access to what `spawn footprint`
-              # and calque's footprint list. Nothing below deletes what spawn
-              # or a user made: the only writes are on spore-host-lifecycle
-              # (the lease's own items, and re-creating the table, tagged, if
-              # it vanished mid-run). DynamoDB authorizes a TransactWriteItems
-              # per item action, hence ConditionCheckItem/PutItem/DeleteItem.
+              # and calque's footprint list. Nothing in this group deletes what
+              # spawn or a user made: the only writes are on spore-host-lifecycle
+              # (the lease's own items, re-creating the table, tagged, if it
+              # vanished mid-run, and, once a reap finishes, closing the table
+              # if no tool's item is left). DynamoDB authorizes a
+              # TransactWriteItems per item action, hence
+              # ConditionCheckItem/PutItem/DeleteItem.
               - Effect: Allow
                 Action:
                   - dynamodb:GetItem
@@ -440,6 +443,9 @@ Resources:
                   - dynamodb:DescribeTable
                   - dynamodb:CreateTable
                   - dynamodb:TagResource
+                  # CloseTableIfEmpty, once a reap finishes (#1657).
+                  - dynamodb:Scan
+                  - dynamodb:DeleteTable
                 Resource: !Sub 'arn:aws:dynamodb:*:${AWS::AccountId}:table/spore-host-lifecycle'
               # The footprint scan's reads. These APIs either have no
               # resource-level ARN or are listed across every spore.host name
@@ -500,6 +506,8 @@ Resources:
                 Action:
                   - sqs:GetQueueAttributes
                   - sqs:ListQueueTags
+                  # #1657: the reap's re-check of a calque queue.
+                  - sqs:GetQueueUrl
                 Resource: !Sub 'arn:aws:sqs:*:${AWS::AccountId}:calque-*'
               # The footprint's bucket listing: no resource-level ARN, names only.
               - Effect: Allow
@@ -507,6 +515,114 @@ Resources:
                   - s3:ListAllMyBuckets
                 # trivy:ignore:AVD-AWS-0057 -- ListBuckets has no resource-level ARN; names only.
                 Resource: '*'
+              # The account-idle sweep's reap (#1657): what REAPER_ACCOUNT_IDLE=reap
+              # (spawn's teardown) and REAPER_CALQUE_IDLE=reap (calque's) delete with,
+              # beyond the sweeps' grants above. Held whatever the switches say: the
+              # code deletes only under its switch, only what its footprint's guard
+              # allows, and every grant is on a tag or name rail. pkg/reaperiam
+              # AccountIdleReapStatements is the source. spawn's volumes, and the
+              # Elastic IP a terminate disassociates, on the TerminateInstances rail:
+              - Effect: Allow
+                Action:
+                  - ec2:DeleteVolume
+                  - ec2:DisassociateAddress
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    ec2:ResourceTag/spawn:managed: 'true'
+              # Revoking the rules an egress proxy's groups name each other by,
+              # before deleting them, and calque's in a spawn group: only in a
+              # group tagged spawn:managed=true.
+              - Effect: Allow
+                Action:
+                  - ec2:RevokeSecurityGroupIngress
+                  - ec2:RevokeSecurityGroupEgress
+                Resource: !Sub 'arn:aws:ec2:*:${AWS::AccountId}:security-group/*'
+                Condition:
+                  StringEquals:
+                    ec2:ResourceTag/spawn:managed: 'true'
+              # calque-nfs-sg: its rules revoked, then it, in a group calque owns.
+              - Effect: Allow
+                Action:
+                  - ec2:RevokeSecurityGroupIngress
+                  - ec2:RevokeSecurityGroupEgress
+                  - ec2:DeleteSecurityGroup
+                Resource: !Sub 'arn:aws:ec2:*:${AWS::AccountId}:security-group/*'
+                Condition:
+                  StringEquals:
+                    ec2:ResourceTag/spore-host:managed-by: calque
+              # The rule resource of a revoke by rule ID: untagged, and alone it
+              # revokes nothing (the group grants above are required too).
+              - Effect: Allow
+                Action:
+                  - ec2:RevokeSecurityGroupIngress
+                  - ec2:RevokeSecurityGroupEgress
+                Resource: !Sub 'arn:aws:ec2:*:${AWS::AccountId}:security-group-rule/*'
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeSecurityGroupRules
+                # trivy:ignore:AVD-AWS-0057 -- DescribeSecurityGroupRules has no resource-level ARN; read-only.
+                Resource: '*'
+              # spawn's shared identity, residue once the account is idle: on the
+              # per-task roles' tag rail, by exact name.
+              - Effect: Allow
+                Action:
+                  - iam:ListRolePolicies
+                  - iam:RemoveRoleFromInstanceProfile
+                  - iam:DeleteRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:DeleteRole
+                Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:role/spored-instance-role'
+                Condition:
+                  StringEquals:
+                    iam:ResourceTag/spawn:managed: 'true'
+              - Effect: Allow
+                Action:
+                  - iam:RemoveRoleFromInstanceProfile
+                  - iam:DeleteInstanceProfile
+                Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:instance-profile/spored-instance-profile'
+                Condition:
+                  StringEquals:
+                    iam:ResourceTag/spawn:managed: 'true'
+              # spawn's versioned managed policies (spored-*), once nothing holds
+              # them; by name. Never the boundary or the user lifecycle policy
+              # beside them at /spore-host/: denied explicitly (#1664).
+              - Effect: Allow
+                Action:
+                  - iam:DeletePolicy
+                Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:policy/spore-host/spored-*'
+              - Effect: Deny
+                Action:
+                  - iam:DeletePolicy
+                  - iam:DeletePolicyVersion
+                Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:policy/spore-host/spawn-*'
+              # calque's roles and instance profiles (calque#229), on calque's tag.
+              - Effect: Allow
+                Action:
+                  - iam:RemoveRoleFromInstanceProfile
+                  - iam:DeleteRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:DeleteRole
+                Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:role/calque-*'
+                Condition:
+                  StringEquals:
+                    iam:ResourceTag/spore-host:managed-by: calque
+              - Effect: Allow
+                Action:
+                  - iam:RemoveRoleFromInstanceProfile
+                  - iam:DeleteInstanceProfile
+                Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:instance-profile/calque-*'
+                Condition:
+                  StringEquals:
+                    iam:ResourceTag/spore-host:managed-by: calque
+              # calque's queues, on calque's tag (SQS's tags are the global key).
+              - Effect: Allow
+                Action:
+                  - sqs:DeleteQueue
+                Resource: !Sub 'arn:aws:sqs:*:${AWS::AccountId}:calque-*'
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/spore-host:managed-by: calque
       Tags:
         - Key: !Sub '${TagPrefix}:managed'
           Value: 'false'

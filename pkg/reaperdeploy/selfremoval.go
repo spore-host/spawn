@@ -43,7 +43,8 @@ import (
 // `spawn reaper teardown`).
 //
 // This release only REPORTS the plan (REAPER_SELF_REMOVAL=report, the
-// default; reap reports too until spawn#1657). The invoke role and the
+// default; reap reports too: the account-idle sweep's reap, spawn#1657,
+// does not arm it). The invoke role and the
 // schedule group are what is left once the jobs have run: residue the lazy
 // last mile (libs#78) reports.
 //

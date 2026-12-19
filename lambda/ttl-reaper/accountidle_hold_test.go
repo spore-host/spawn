@@ -37,7 +37,7 @@ func twoRegions(t *testing.T, mode string) *idleWorld {
 	w := newIdleWorld(t)
 	w.r.regions = []string{"us-east-1", "us-west-2"}
 	w.ec2.regions = []string{"us-east-1", "us-west-2"}
-	w.r.accountIdle = mode
+	w.setMode(mode)
 	return w
 }
 
@@ -81,7 +81,7 @@ func (w *idleWorld) describedRole() bool {
 // other, every covered region readable; the unmarked region is still
 // skipped, never torn down.
 func TestAccountIdleUnmarkedRegionDoesNotHoldGlobal(t *testing.T) {
-	for _, mode := range []string{accountIdleReport, accountIdleReap} {
+	for _, mode := range []string{accountIdleReport, reapDryRun} {
 		t.Run(mode, func(t *testing.T) {
 			w := twoRegions(t, mode)
 			sum := w.due("us-east-1", lifecycle.ScopeGlobal) // us-west-2 never marked
@@ -124,7 +124,7 @@ func TestAccountIdleUnmarkedRegionDoesNotHoldGlobal(t *testing.T) {
 // the region is unmarked again (spawn#1743's second reason). The global
 // scope, idle past its grace, is planned regardless.
 func TestAccountIdleARegionTornDownDoesNotHoldGlobal(t *testing.T) {
-	for _, mode := range []string{accountIdleReport, accountIdleReap} {
+	for _, mode := range []string{accountIdleReport, reapDryRun} {
 		t.Run(mode, func(t *testing.T) {
 			w := twoRegions(t, mode)
 			w.markActive("us-east-1", "us-west-2", lifecycle.ScopeGlobal)
@@ -164,10 +164,10 @@ func TestAccountIdleARegionTornDownDoesNotHoldGlobal(t *testing.T) {
 // Once the head is gone the global scope is idle from then and comes due a
 // grace later.
 func TestAccountIdleALiveInstanceInAnUnscannedUnmarkedRegionKeepsGlobalActive(t *testing.T) {
-	for _, mode := range []string{accountIdleReport, accountIdleReap} {
+	for _, mode := range []string{accountIdleReport, reapDryRun} {
 		t.Run(mode, func(t *testing.T) {
 			w := newIdleWorld(t) // covers us-east-1 only
-			w.r.accountIdle = mode
+			w.setMode(mode)
 			w.ec2.regions = []string{"us-east-1", "ap-south-1"}
 			head := &idleEC2{managed: 1, regions: w.ec2.regions}
 			w.acct.ec2For = func(region string) ec2API {
@@ -216,7 +216,7 @@ func TestAccountIdleALiveInstanceInAnUnscannedUnmarkedRegionKeepsGlobalActive(t 
 // read that fails counts against a teardown. In reap mode the global scope
 // is not claimed; the hold lifts once the lease can be read.
 func TestAccountIdleUnreadableRegionLeaseHoldsGlobal(t *testing.T) {
-	for _, mode := range []string{accountIdleReport, accountIdleReap} {
+	for _, mode := range []string{accountIdleReport, reapDryRun} {
 		t.Run(mode, func(t *testing.T) {
 			w := twoRegions(t, mode)
 			w.markActive("us-east-1", "us-west-2", lifecycle.ScopeGlobal)
@@ -231,7 +231,7 @@ func TestAccountIdleUnreadableRegionLeaseHoldsGlobal(t *testing.T) {
 				"what is in use there cannot be told, so the global scope is held until it can be read (spawn#1684)") {
 				t.Errorf("the hold does not name the unreadable region:\n%s", w.logs.String())
 			}
-			if mode == accountIdleReap {
+			if mode == reapDryRun {
 				if it := w.item(lifecycle.ScopeGlobal); it.Lease != nil || it.State != lifecycle.StateIdle {
 					t.Errorf("global %+v: reap claimed a scope held for an unreadable region", it)
 				}
@@ -318,7 +318,7 @@ func TestAccountIdleStacksAccessDeniedHoldsTheGlobalPlan(t *testing.T) {
 	})
 	t.Run("reap", func(t *testing.T) {
 		w := newIdleWorld(t)
-		w.r.accountIdle = accountIdleReap
+		w.setMode(accountIdleReap)
 		w.useStackAccount(true)
 		sum := w.due("us-east-1", lifecycle.ScopeGlobal)
 		if sum.AccountIdleHeldIncomplete != 2 || sum.AccountIdleWouldDelete != 0 || sum.AccountIdleReported != 0 {
@@ -341,10 +341,10 @@ func TestAccountIdleStacksAccessDeniedHoldsTheGlobalPlan(t *testing.T) {
 // Every region marked and the footprint complete: global proceeds as today,
 // through the same scan, in both modes.
 func TestAccountIdleCompleteFootprintAndMarkedRegionsProceed(t *testing.T) {
-	for _, mode := range []string{accountIdleReport, accountIdleReap} {
+	for _, mode := range []string{accountIdleReport, reapDryRun} {
 		t.Run(mode, func(t *testing.T) {
 			w := newIdleWorld(t)
-			w.r.accountIdle = mode
+			w.setMode(mode)
 			w.useStackAccount(false)
 			sum := w.due("us-east-1", lifecycle.ScopeGlobal)
 			if sum.AccountIdleHeldUnmarked+sum.AccountIdleHeldIncomplete != 0 || sum.AccountIdleReported != 2 || sum.AccountIdleWouldDelete != 1 {
@@ -362,13 +362,14 @@ func TestAccountIdleCompleteFootprintAndMarkedRegionsProceed(t *testing.T) {
 
 // The hold cannot be bypassed: over every combination of the two covered
 // regions' leases (marked, never marked, unreadable), the footprint's gaps
-// (none, either region, global), both modes, and the operated and the
-// self-hosted reaper, the global plan runs unheld exactly when no covered
-// region's lease is unreadable and the footprint has no gap (a region never
-// marked holds nothing, spawn#1743); a held one is never claimed in reap
-// mode, never re-read there, and never plans the reaper's own removal; and
-// the regions are judged as before: a marked region's plan is held only by a
-// gap of its own, and one never marked is never planned.
+// (none, either region, global), the modes (report, reap under dry run, and
+// reap, which deletes), and the operated and the self-hosted reaper, the
+// global plan runs unheld exactly when no covered region's lease is
+// unreadable and the footprint has no gap (a region never marked holds
+// nothing, spawn#1743); a held one is never claimed in reap mode, never
+// re-read there, never deleted from, and never plans the reaper's own
+// removal; and the regions are judged as before: a marked region's plan is
+// held only by a gap of its own, and one never marked is never planned.
 func TestAccountIdleHoldCannotBeBypassed(t *testing.T) {
 	const (
 		marked = iota
@@ -377,7 +378,21 @@ func TestAccountIdleHoldCannotBeBypassed(t *testing.T) {
 	)
 	stateName := []string{"marked", "unmarked", "unreadable"}
 	regions := []string{"us-east-1", "us-west-2"}
-	for _, mode := range []string{accountIdleReport, accountIdleReap} {
+	// ran is the summary line of scope's plan run unheld, in mode.
+	ran := func(mode, scope string) string {
+		if mode == accountIdleReap {
+			return "account-idle REAP account=" + idleAcct + " region=" + scope + " deleted="
+		}
+		return "account-idle REPORT account=" + idleAcct + " region=" + scope + " would_delete="
+	}
+	planned := func(mode, scope string) string {
+		if mode == accountIdleReap {
+			return "account-idle REAP account=" + idleAcct + " region=" + scope + " "
+		}
+		return "account-idle REPORT account=" + idleAcct + " region=" + scope + " "
+	}
+	sg := "arn:aws:ec2:us-east-1:" + idleAcct + ":security-group/sg-0123456789abcdef0"
+	for _, mode := range []string{accountIdleReport, reapDryRun, accountIdleReap} {
 		for _, selfHosted := range []bool{false, true} {
 			for s1 := marked; s1 <= unreadable; s1++ {
 				for s2 := marked; s2 <= unreadable; s2++ {
@@ -394,7 +409,7 @@ func TestAccountIdleHoldCannotBeBypassed(t *testing.T) {
 							}
 							w.r.regions = regions
 							w.ec2.regions = regions
-							w.r.accountIdle = mode
+							w.setMode(mode)
 							if gapIn != "" {
 								w.gaps = []spawnaws.FootprintGap{{Region: gapIn, Warning: gapIn + ": cloudformation stacks: AccessDenied"}}
 							}
@@ -418,25 +433,39 @@ func TestAccountIdleHoldCannotBeBypassed(t *testing.T) {
 							logs := w.logs.String()
 
 							hold := anyUnreadable || gapIn != ""
-							unheld := strings.Contains(logs, "account-idle REPORT account="+idleAcct+" region=global would_delete=")
+							unheld := strings.Contains(logs, ran(mode, lifecycle.ScopeGlobal))
 							if unheld == hold {
 								t.Fatalf("hold=%t but the global plan ran unheld=%t: %+v\n%s", hold, unheld, sum, logs)
 							}
-							if len(w.deleter.deleted) != 0 || (self != nil && len(self.writes) != 0) {
-								t.Fatalf("deleted %v", w.deleter.deleted)
+							if self != nil && len(self.writes) != 0 {
+								t.Fatalf("the reaper's own removal wrote %v", self.writes)
+							}
+							deleted := map[string]bool{}
+							for _, a := range w.deleter.deleted {
+								deleted[a] = true
+							}
+							switch {
+							case mode != accountIdleReap && len(deleted) != 0:
+								t.Fatalf("%s deleted %v", mode, w.deleter.deleted)
+							case mode == accountIdleReap && deleted[idleRole] == hold:
+								t.Fatalf("hold=%t, but the global plan's role deleted=%t (%v)", hold, deleted[idleRole], w.deleter.deleted)
 							}
 							for i, r := range regions {
-								if states[i] == unmarked && strings.Contains(logs, "account-idle REPORT account="+idleAcct+" region="+r+" ") {
+								if states[i] == unmarked && strings.Contains(logs, planned(mode, r)) {
 									t.Errorf("%s, never marked, was planned:\n%s", r, logs)
 								}
 							}
 							if !hold {
 								// Nothing held: every marked scope is
-								// reported, and the self-hosted reaper plans
-								// its removal (a region never marked, and
-								// idle, does not stop it).
-								if sum.AccountIdleReported != 1+nMarked || strings.Contains(logs, "held=true") {
-									t.Errorf("an unheld account: %+v, want %d reported\n%s", sum, 1+nMarked, logs)
+								// reported (or reaped), and the self-hosted
+								// reaper plans its removal (a region never
+								// marked, and idle, does not stop it).
+								got := sum.AccountIdleReported
+								if mode == accountIdleReap {
+									got = sum.AccountIdleReaped
+								}
+								if got != 1+nMarked || strings.Contains(logs, "held=true") {
+									t.Errorf("an unheld account: %+v, want %d run\n%s", sum, 1+nMarked, logs)
 								}
 								if selfHosted && sum.SelfRemovalPlanned != 1 {
 									t.Errorf("the self-hosted reaper did not plan its removal: %+v\n%s", sum, logs)
@@ -444,14 +473,14 @@ func TestAccountIdleHoldCannotBeBypassed(t *testing.T) {
 								return
 							}
 							for _, l := range w.reportLines(lifecycle.ScopeGlobal, 0) {
-								if mode == accountIdleReap || !strings.Contains(l, "region=global held=true ") {
+								if mode != accountIdleReport || !strings.Contains(l, "region=global held=true ") {
 									t.Errorf("held global line in %s mode: %s", mode, l)
 								}
 							}
-							if mode == accountIdleReap && w.describedRole() {
+							if mode != accountIdleReport && w.describedRole() {
 								t.Error("reap re-read the held global plan's role")
 							}
-							if mode == accountIdleReap && anyUnreadable {
+							if mode != accountIdleReport && anyUnreadable {
 								if it := w.item(lifecycle.ScopeGlobal); it.Lease != nil || it.State != lifecycle.StateIdle {
 									t.Errorf("global %+v: reap claimed a scope held for an unreadable region", it)
 								}
@@ -463,8 +492,11 @@ func TestAccountIdleHoldCannotBeBypassed(t *testing.T) {
 								if states[i] != marked {
 									continue
 								}
-								ranUnheld := strings.Contains(logs, "account-idle REPORT account="+idleAcct+" region="+r+" would_delete=")
+								ranUnheld := strings.Contains(logs, ran(mode, r))
 								heldByGap := gapIn == r
+								if mode == accountIdleReap && r == "us-east-1" && deleted[sg] == heldByGap {
+									t.Errorf("us-east-1 (marked, gap=%q): its group deleted=%t", gapIn, deleted[sg])
+								}
 								// The self-hosted reaper's own hold (spawn#1655)
 								// does not apply: every judged scope came due
 								// in the same run.
@@ -525,15 +557,49 @@ func TestAccountIdleUnplannableFootprintIsNotReported(t *testing.T) {
 	}
 }
 
-// REAPER_ACCOUNT_IDLE=reap says it reports, and holds what reap holds.
-func TestAccountIdleReapModeFromEnvSaysSo(t *testing.T) {
-	w := newIdleWorld(t)
+// What the sweep deletes is said once, at start, after REAPER_DRY_RUN is
+// read: reap deletes; under a dry run it reports; calque's reap needs the
+// sweep on.
+func TestAccountIdleReapModesAreSaidAtStart(t *testing.T) {
 	t.Setenv("REAPER_ACCOUNT_IDLE", "reap")
-	if m := accountIdleModeFromEnv(); m != accountIdleReap {
-		t.Fatalf("mode %q", m)
+	t.Setenv("REAPER_CALQUE_IDLE", "reap")
+	if m, c := accountIdleModeFromEnv(), calqueIdleModeFromEnv(); m != accountIdleReap || c != accountIdleReap {
+		t.Fatalf("modes %q, %q", m, c)
 	}
-	if !strings.Contains(w.logs.String(), "it reports, and holds what reap holds") {
-		t.Errorf("no notice:\n%s", w.logs.String())
+	cases := []struct {
+		name          string
+		r             reaper
+		want, notWant []string
+	}{
+		{"both reap", reaper{accountIdle: accountIdleReap, calqueIdle: accountIdleReap},
+			[]string{"REAPER_ACCOUNT_IDLE=reap: spawn's footprint in an account idle past the grace is deleted",
+				"REAPER_CALQUE_IDLE=reap: calque's footprint in an account idle past the grace is deleted"},
+			[]string{"DRY_RUN"}},
+		{"dry run", reaper{accountIdle: accountIdleReap, calqueIdle: accountIdleReap, dryRun: true},
+			[]string{"REAPER_DRY_RUN=true: the account-idle sweep reports and deletes nothing"},
+			[]string{"is deleted"}},
+		{"calque alone", reaper{accountIdle: accountIdleReport, calqueIdle: accountIdleReap},
+			[]string{"REAPER_CALQUE_IDLE=reap: calque's footprint"},
+			[]string{"REAPER_ACCOUNT_IDLE=reap"}},
+		{"sweep off", reaper{accountIdle: accountIdleOff, calqueIdle: accountIdleReap},
+			[]string{"REAPER_CALQUE_IDLE=reap, but the account-idle sweep is off: calque is not reaped"},
+			[]string{"is deleted"}},
+		{"report", reaper{accountIdle: accountIdleReport, calqueIdle: accountIdleReport}, nil,
+			[]string{"account-idle"}},
+	}
+	for _, c := range cases {
+		w := newIdleWorld(t)
+		c.r.logReapModes()
+		for _, want := range c.want {
+			if !strings.Contains(w.logs.String(), want) {
+				t.Errorf("%s: logs lack %q:\n%s", c.name, want, w.logs.String())
+			}
+		}
+		for _, nw := range c.notWant {
+			if strings.Contains(w.logs.String(), nw) {
+				t.Errorf("%s: logs have %q:\n%s", c.name, nw, w.logs.String())
+			}
+		}
 	}
 }
 
@@ -564,7 +630,7 @@ func TestAccountIdleHeldPlanIsCountedOnceInEitherMode(t *testing.T) {
 	}
 	for name, c := range cases {
 		got := map[string]counts{}
-		for _, mode := range []string{accountIdleReport, accountIdleReap} {
+		for _, mode := range []string{accountIdleReport, reapDryRun} {
 			w := twoRegions(t, mode)
 			c.setup(w)
 			w.markActive("us-west-2")

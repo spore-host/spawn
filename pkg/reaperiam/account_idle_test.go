@@ -6,6 +6,8 @@ import (
 
 	"github.com/spore-host/libs/lifecycle"
 
+	"github.com/spore-host/spawn/pkg/footprintspawn"
+	"github.com/spore-host/spawn/pkg/instancerole"
 	"github.com/spore-host/spawn/pkg/pipeline"
 	"github.com/spore-host/spawn/pkg/scheduler"
 	"github.com/spore-host/spawn/pkg/sweep"
@@ -59,27 +61,59 @@ func TestMemberDynamoDBWritesAreOnlyTheLease(t *testing.T) {
 	}
 }
 
-// spawn#1664: the reaper's roles can never delete a managed policy, and so
-// never the permissions boundary spore-host/spawn-instance-boundary, the one
-// spore.host resource that outlives every teardown. No copy of its policy
-// grants iam:DeletePolicy, iam:DeletePolicyVersion or an iam: wildcard; were
-// one to, it would need an explicit Deny on the boundary first.
+// spawn#1664: the reaper's roles can never delete the permissions boundary
+// spore-host/spawn-instance-boundary, the one spore.host resource that
+// outlives every teardown, nor spore-host/spawn-user-lifecycle beside it.
+// The account-idle reap (#1657) deletes spawn's own spored-* managed
+// policies, so iam:DeletePolicy is granted, but only on SporedPolicyARN, and
+// in every copy beside an explicit Deny of DeletePolicy and
+// DeletePolicyVersion on SetupPolicyARN, which covers both. No copy grants
+// iam:DeletePolicyVersion, an iam:Delete* or iam:* wildcard, or '*'.
 func TestReaperCannotDeleteAPolicy(t *testing.T) {
+	const acct = "111122223333"
+	setup := []string{
+		"arn:aws:iam::" + acct + ":policy/spore-host/" + instancerole.BoundaryPolicyName,
+		"arn:aws:iam::" + acct + ":policy/spore-host/" + footprintspawn.UserLifecyclePolicyName,
+	}
+	spored := "arn:aws:iam::" + acct + ":policy" + instancerole.SporedPolicyPath + "spored-policy-v3"
+	if !iamGlobMatches(SporedPolicyARN, spored) {
+		t.Fatalf("%s does not match %s: the reap could not delete spawn's policies", SporedPolicyARN, spored)
+	}
+	for _, p := range setup {
+		if iamGlobMatches(SporedPolicyARN, p) {
+			t.Errorf("%s matches %s, which the reaper must never delete", SporedPolicyARN, p)
+		}
+		if !iamGlobMatches(SetupPolicyARN, p) {
+			t.Errorf("%s does not cover %s, so the Deny does not protect it", SetupPolicyARN, p)
+		}
+	}
 	sources := map[string]map[grant]bool{
 		"pkg/reaperiam":                 reaperIAMGrants(t),
 		samTemplatePath + " (ScanSelf)": explode(t, samTemplatePath, samScanSelfStatements(t)),
 		crossAccountRolePath:            explode(t, crossAccountRolePath, crossAccountRoleStatements(t)),
 	}
 	for where, grants := range sources {
+		deletes, denied := false, map[string]bool{}
 		for g := range grants {
-			if g.Effect != "Allow" {
+			if g.Effect == "Deny" {
+				if g.Resources == SetupPolicyARN && g.Condition == "" {
+					denied[g.Action] = true
+				}
 				continue
 			}
 			switch {
+			case g.Action == "iam:DeletePolicy" && g.Resources == SporedPolicyARN:
+				deletes = true
 			case g.Action == "iam:DeletePolicy", g.Action == "iam:DeletePolicyVersion",
 				g.Action == "*", strings.HasPrefix(g.Action, "iam:*"), strings.HasPrefix(g.Action, "iam:Delete*"):
-				t.Errorf("%s grants %s on %s: the reaper must never be able to delete the spawn-instance boundary (#1664)", where, g.Action, g.Resources)
+				t.Errorf("%s grants %s on %s: only iam:DeletePolicy on %s, and never the spawn-instance boundary (#1664)", where, g.Action, g.Resources, SporedPolicyARN)
 			}
+		}
+		if deletes && (!denied["iam:DeletePolicy"] || !denied["iam:DeletePolicyVersion"]) {
+			t.Errorf("%s grants iam:DeletePolicy without an unconditioned Deny of iam:DeletePolicy and iam:DeletePolicyVersion on %s (denied: %v)", where, SetupPolicyARN, denied)
+		}
+		if !deletes {
+			t.Errorf("%s grants no iam:DeletePolicy on %s: the account-idle reap cannot delete spawn's policies", where, SporedPolicyARN)
 		}
 	}
 }

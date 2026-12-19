@@ -35,15 +35,20 @@ func isReadOnlyIAM(action string) bool {
 }
 
 // TestIAMMutationsAreScopedToPerTaskRoles is #1300's IAM rail, over all three
-// copies of the reaper's policy.
+// copies of the reaper's policy, as the account-idle reap (#1657) widened it.
 //
-// The reaper may delete spawn-instance-<hash> roles and instance profiles and
-// nothing else. So every mutating iam: action it holds must be on exactly the
-// spawn-instance-* role or profile ARN, never '*', and conditioned on
-// iam:ResourceTag/spawn:managed=true. The protected identities below must be
-// matched by none of those resources, so IAM denies the reaper the delete
-// even if its code chose wrongly. The mutating actions are discovered, not
-// listed: a verb added later inherits the rule.
+// The reaper may change exactly these IAM resources, each on its own rail:
+// spawn's spawn-instance-<hash> roles and profiles and its shared
+// spored-instance-role and spored-instance-profile, conditioned on
+// iam:ResourceTag/spawn:managed=true; calque's calque-* roles and profiles,
+// conditioned on iam:ResourceTag/spore-host:managed-by=calque; and spawn's
+// spored-* managed policies, by name, for iam:DeletePolicy alone (the Deny
+// beside it is TestReaperCannotDeleteAPolicy's). So every mutating iam:
+// action it is allowed is on one of those ARNs, never '*', with that ARN's
+// condition. The protected identities below must be matched by none of those
+// resources, so IAM denies the reaper the change even if its code chose
+// wrongly. The mutating actions are discovered, not listed: a verb added
+// later inherits the rule.
 func TestIAMMutationsAreScopedToPerTaskRoles(t *testing.T) {
 	roleARN := "arn:aws:iam::*:role/" + instancerole.NamePrefix + "*"
 	profileARN := "arn:aws:iam::*:instance-profile/" + instancerole.NamePrefix + "*"
@@ -51,25 +56,50 @@ func TestIAMMutationsAreScopedToPerTaskRoles(t *testing.T) {
 		t.Fatalf("InstanceRoleARN/InstanceProfileARN (%s, %s) disagree with instancerole.NamePrefix %q",
 			InstanceRoleARN, InstanceProfileARN, instancerole.NamePrefix)
 	}
-	wantCond := `{"StringEquals":{"iam:ResourceTag/spawn:managed":"true"}}`
+	if SporedRoleARN != "arn:aws:iam::*:role/"+instancerole.SharedRoleName ||
+		SporedProfileARN != "arn:aws:iam::*:instance-profile/"+instancerole.SharedProfileName {
+		t.Fatalf("SporedRoleARN/SporedProfileARN (%s, %s) disagree with instancerole's %s and %s",
+			SporedRoleARN, SporedProfileARN, instancerole.SharedRoleName, instancerole.SharedProfileName)
+	}
+	spawnCond := `{"StringEquals":{"iam:ResourceTag/spawn:managed":"true"}}`
+	calqueCond := `{"StringEquals":{"iam:ResourceTag/spore-host:managed-by":"calque"}}`
+	// The rail each mutable resource is on: its condition, and for a policy
+	// the one action allowed.
+	rails := map[string]string{
+		roleARN: spawnCond, profileARN: spawnCond,
+		SporedRoleARN: spawnCond, SporedProfileARN: spawnCond,
+		CalqueRoleARN: calqueCond, CalqueProfileARN: calqueCond,
+		SporedPolicyARN: "",
+	}
 
-	// Must be denied. The shared default identity, the reaper's own roles in
-	// both deployment modes, the pool workers (pool drain owns those), and a
-	// role a user made.
+	// Must be denied. The reaper's own roles in both deployment modes, the
+	// pool workers (pool drain owns those), a role or profile a user made,
+	// a name that only looks like spawn's or calque's, and the setup
+	// policies and a user's policy.
 	const acct = "111122223333"
 	protected := []string{
-		"arn:aws:iam::" + acct + ":role/" + instancerole.SharedRoleName,
-		"arn:aws:iam::" + acct + ":instance-profile/" + instancerole.SharedProfileName,
 		"arn:aws:iam::" + acct + ":role/spawn-ttl-reaper-ec2",
 		"arn:aws:iam::" + acct + ":role/spawn-ttl-reaper-selfscan-role",
 		"arn:aws:iam::" + acct + ":role/spawn-pool-worker-0123456789abcdef",
 		"arn:aws:iam::" + acct + ":role/my-research-role",
+		"arn:aws:iam::" + acct + ":instance-profile/my-research-profile",
 		"arn:aws:iam::" + acct + ":role/spawn-instance",
+		"arn:aws:iam::" + acct + ":role/spored-instance-role-copy",
+		"arn:aws:iam::" + acct + ":role/calque",
+		"arn:aws:iam::" + acct + ":policy/spore-host/" + instancerole.BoundaryPolicyName,
+		"arn:aws:iam::" + acct + ":policy/spore-host/spawn-user-lifecycle",
+		"arn:aws:iam::" + acct + ":policy/team-policy",
 	}
-	// Must be allowed, or the rail is a wall and the sweep never works.
-	perTask := []string{
+	// Must be allowed, or the rail is a wall and the teardown never works.
+	mutable := []string{
 		"arn:aws:iam::" + acct + ":role/spawn-instance-af541989",
 		"arn:aws:iam::" + acct + ":instance-profile/spawn-instance-af541989",
+		"arn:aws:iam::" + acct + ":role/" + instancerole.SharedRoleName,
+		"arn:aws:iam::" + acct + ":instance-profile/" + instancerole.SharedProfileName,
+		"arn:aws:iam::" + acct + ":role/calque-pool-worker",
+		"arn:aws:iam::" + acct + ":instance-profile/calque-pool-worker",
+		"arn:aws:iam::" + acct + ":role/calque-real-run-0123456789abcdef",
+		"arn:aws:iam::" + acct + ":policy" + instancerole.SporedPolicyPath + "spored-baseline-policy-v2",
 	}
 
 	sources := map[string]map[grant]bool{
@@ -81,36 +111,38 @@ func TestIAMMutationsAreScopedToPerTaskRoles(t *testing.T) {
 		mutating := 0
 		allowed := map[string]bool{}
 		for g := range grants {
-			if !strings.HasPrefix(g.Action, "iam:") || isReadOnlyIAM(g.Action) {
+			if g.Effect != "Allow" || !strings.HasPrefix(g.Action, "iam:") || isReadOnlyIAM(g.Action) {
 				continue
 			}
 			mutating++
 			for _, res := range strings.Split(g.Resources, ",") {
-				if res != roleARN && res != profileARN {
-					t.Errorf("%s: %s is granted on %q; a mutating IAM action may only be granted on %s or %s",
-						where, g.Action, res, roleARN, profileARN)
+				cond, ok := rails[res]
+				switch {
+				case !ok:
+					t.Errorf("%s: %s is granted on %q; a mutating IAM action may only be granted on %v", where, g.Action, res, rails)
+				case res == SporedPolicyARN && g.Action != "iam:DeletePolicy":
+					t.Errorf("%s: %s is granted on %s; on spawn's policies only iam:DeletePolicy is", where, g.Action, res)
+				case g.Condition != cond:
+					t.Errorf("%s: %s on %s is conditioned on %q, want %q", where, g.Action, res, g.Condition, cond)
 				}
 				for _, p := range protected {
 					if iamGlobMatches(res, p) {
 						t.Errorf("%s: %s on %q matches %s, which the reaper must never change", where, g.Action, res, p)
 					}
 				}
-				for _, a := range perTask {
+				for _, a := range mutable {
 					if iamGlobMatches(res, a) {
 						allowed[a] = true
 					}
 				}
 			}
-			if g.Condition != wantCond {
-				t.Errorf("%s: %s is conditioned on %q, want %s", where, g.Action, g.Condition, wantCond)
-			}
 		}
 		if mutating == 0 {
 			t.Errorf("%s grants no mutating iam: action; the role sweep could not delete anything", where)
 		}
-		for _, a := range perTask {
+		for _, a := range mutable {
 			if !allowed[a] {
-				t.Errorf("%s: no mutating grant covers %s, so the sweep cannot delete it", where, a)
+				t.Errorf("%s: no mutating grant covers %s, so the teardown cannot delete it", where, a)
 			}
 		}
 	}
