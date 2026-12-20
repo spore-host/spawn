@@ -853,6 +853,7 @@ func IsSharedSporedIdentity(r ManagedResource) bool
 func IsSpawnAllocatedAddress(r ManagedResource) bool
 func IsSpawnManagedAMI(ami AMIInfo) bool
 func IsSporedRoleInlinePolicyName(name string) bool
+func IsSporedRoleManagedPolicyARN(arn string) bool
 func IsZoneCapacityErrorCode(code string) bool
 func LaunchConfigObject(lc LaunchConfig) (body []byte, sha string, err error)
 func LaunchErrorDetail(err error) (code, msg string)

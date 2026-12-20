@@ -22,6 +22,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     SAM `make deploy` refuses a live `AccountIdle=reap` or `CalqueIdle=reap`
     on every deploy that does not name it (`ACCOUNT_IDLE=reap`,
     `CALQUE_IDLE=reap`), and both print a live reap prominently.
+  - **The reaper itself runs an unconfirmed reap as report.** A newer
+    reaper's code deployed onto a function that still has `reap` from
+    before this release deletes nothing: `REAPER_ACCOUNT_IDLE=reap` deletes
+    only while `REAPER_ACCOUNT_IDLE_REAP_CONFIRMED` is set, and
+    `REAPER_CALQUE_IDLE=reap` only while `REAPER_CALQUE_IDLE_REAP_CONFIRMED`
+    is (anything but blank, `false`, `0`, `no` or `off`). Otherwise it
+    reports, and logs `REAP NOT CONFIRMED: ...` at start and with each
+    account's lines. Only a deploy that asks for reap writes them:
+    `spawn reaper deploy --account-idle reap` (the account-idle one only),
+    or `make deploy ACCOUNT_IDLE=reap` / `CALQUE_IDLE=reap`, through the
+    new template parameters `AccountIdleReapConfirmed` and
+    `CalqueIdleReapConfirmed`, which the deploy derives every time and
+    never inherits. Never set them by hand. `spawn reaper status` reads an
+    unconfirmed reap as `report`.
   - `REAPER_ACCOUNT_IDLE=reap` (template parameter `AccountIdle`) runs
     spawn's plan for a scope idle past the grace, in `spawn teardown`'s
     order, under the claimed lease, with `pkg/teardown.NewAccountIdle`.
@@ -39,13 +53,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     may hold your data; delete it by hand, or with `spawn teardown`".
     `NewAccountIdle` refuses volumes and instances without an AWS call.
   - **The shared `spored-instance-role`** is deleted only whole and only
-    when spawn wrote everything on it: its managed policies are detached
-    (never deleted with it), its inline policies are deleted by spawn's
-    names (`spored-policy`, `spored-policy-v<N>`,
-    `spored-dns-invoke-<hash>`), and it is kept, with the reason, when it
-    carries an inline policy spawn did not write or sits in an instance
-    profile the plan does not remove. All of that is read before the first
-    change. This applies to `spawn teardown` too.
+    when teardown owns everything on it: the inline policies spawn's own
+    setup writes (`spored-policy`, `spored-policy-v<N>`,
+    `spored-dns-invoke-<hash>`), deleted by name, and the managed policies
+    it attaches (`AmazonSSMManagedInstanceCore`, spawn's
+    `/spore-host/spored-*`), detached, never deleted with it. It is kept,
+    with the reason and the policy's name, when it carries an inline policy
+    teardown does not own (one a `--iam-role` launch wrote, or a user's),
+    has a managed policy attached that teardown does not own (one a user
+    attached, or `--iam-managed-policies`), or sits in an instance profile
+    the plan does not remove. All of that is read before the first change.
+    This applies to `spawn teardown` too.
   - `REAPER_CALQUE_IDLE=report|reap` (new template parameter `CalqueIdle`,
     default `report`; make variable `CALQUE_IDLE`) deletes calque's
     footprint (calque#229) on the global scope's turn. It runs under
@@ -70,7 +88,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - revoking rules in a group tagged `spawn:managed=true`;
     - deleting `spored-instance-role` (its inline policies, detaching its
       managed ones, the role) and `spored-instance-profile`, when tagged
-      `spawn:managed=true`, and reading the role's inline policy names;
+      `spawn:managed=true` (`iam:ResourceTag` on the role,
+      `aws:ResourceTag` on the profile, the only resource-tag key IAM
+      defines for an instance profile), and reading the role's inline
+      policy names;
     - `iam:DeletePolicy` on `policy/spore-host/spored-*` only;
     - `iam:DeletePolicy` and `iam:DeletePolicyVersion` denied on
       `policy/spore-host/spawn-*` and on any policy tagged
@@ -84,8 +105,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `ec2:DisassociateAddress`. Redeploy the member role stack before
     switching either switch to `reap`. Until then each new delete fails
     AccessDenied and the lease is released.
-- `pkg/aws.IsSporedRoleInlinePolicyName` names the inline policies spawn
-  writes on `spored-instance-role`.
+- `pkg/aws.IsSporedRoleInlinePolicyName` and
+  `IsSporedRoleManagedPolicyARN` name the inline and managed policies
+  teardown owns on `spored-instance-role`: those spawn's own setup writes
+  and attaches.
+- `pkg/reaperconfig` `EnvAccountIdleReapConfirmed`,
+  `EnvCalqueIdleReapConfirmed`, `ReapConfirmed` and `ConfirmedMode`: the
+  confirmations a reap needs, and the mode the reaper runs.
 - The SAM deploy says when it adds a parameter the live stack does not have
   yet, with its template default (`CalqueIdle: (new parameter) ->
   'report'`), and counts only inherited parameters as inherited.
@@ -98,9 +124,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and table deletes of `RemoveResource`'s other branches, and the IAM
   creates (`CreatePolicy`, `PutRolePolicy`, `AttachRolePolicy`, ...) that
   share its retry.
-- `lambda/ttl-reaper` depends on calque
-  `v0.8.1-0.20261220003958-3f637c839a34` (calque#251, on calque main with
-  calque#253, whose creators mark calque's lease).
+- The reaper's instance-profile deletes (#1300's `spawn-instance-*`, and
+  #1657's `spored-instance-profile` and `calque-*`) are conditioned on
+  `aws:ResourceTag`, the key the Service Authorization Reference lists for
+  `RemoveRoleFromInstanceProfile` and `DeleteInstanceProfile`, instead of
+  `iam:ResourceTag`, in `pkg/reaperiam` and both templates. The roles keep
+  `iam:ResourceTag`. `iam:RemoveRoleFromInstanceProfile` is no longer
+  granted on `role/spawn-instance-*`: IAM authorizes it on the profile.
+- `lambda/ttl-reaper` depends on calque v0.9.0 (calque#251's
+  `calquefootprint.NewAccountDeleter`, and calque#253, whose creators mark
+  calque's lease).
 
 ## [0.179.0] - 2026-12-18
 

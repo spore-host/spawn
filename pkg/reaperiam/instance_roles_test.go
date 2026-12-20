@@ -39,9 +39,9 @@ func isReadOnlyIAM(action string) bool {
 //
 // The reaper may change exactly these IAM resources, each on its own rail:
 // spawn's spawn-instance-<hash> roles and profiles and its shared
-// spored-instance-role and spored-instance-profile, conditioned on
-// iam:ResourceTag/spawn:managed=true; calque's calque-* roles and profiles,
-// conditioned on iam:ResourceTag/spore-host:managed-by=calque; and spawn's
+// spored-instance-role and spored-instance-profile, conditioned on the tag
+// spawn:managed=true; calque's calque-* roles and profiles, conditioned on
+// the tag spore-host:managed-by=calque; and spawn's
 // spored-* managed policies, by name, for iam:DeletePolicy alone (the Deny
 // beside it is TestReaperCannotDeleteAPolicy's). So every mutating iam:
 // action it is allowed is on one of those ARNs, never '*', with that ARN's
@@ -61,14 +61,19 @@ func TestIAMMutationsAreScopedToPerTaskRoles(t *testing.T) {
 		t.Fatalf("SporedRoleARN/SporedProfileARN (%s, %s) disagree with instancerole's %s and %s",
 			SporedRoleARN, SporedProfileARN, instancerole.SharedRoleName, instancerole.SharedProfileName)
 	}
-	spawnCond := `{"StringEquals":{"iam:ResourceTag/spawn:managed":"true"}}`
-	calqueCond := `{"StringEquals":{"iam:ResourceTag/spore-host:managed-by":"calque"}}`
+	// A role's tag is iam:ResourceTag; an instance profile's is
+	// aws:ResourceTag, the only resource-tag key the profile actions define
+	// (TestConditionKeysAreValidForTheirActions).
+	spawnRole := `{"StringEquals":{"iam:ResourceTag/spawn:managed":"true"}}`
+	spawnProfile := `{"StringEquals":{"aws:ResourceTag/spawn:managed":"true"}}`
+	calqueRole := `{"StringEquals":{"iam:ResourceTag/spore-host:managed-by":"calque"}}`
+	calqueProfile := `{"StringEquals":{"aws:ResourceTag/spore-host:managed-by":"calque"}}`
 	// The rail each mutable resource is on: its condition, and for a policy
 	// the one action allowed.
 	rails := map[string]string{
-		roleARN: spawnCond, profileARN: spawnCond,
-		SporedRoleARN: spawnCond, SporedProfileARN: spawnCond,
-		CalqueRoleARN: calqueCond, CalqueProfileARN: calqueCond,
+		roleARN: spawnRole, profileARN: spawnProfile,
+		SporedRoleARN: spawnRole, SporedProfileARN: spawnProfile,
+		CalqueRoleARN: calqueRole, CalqueProfileARN: calqueProfile,
 		SporedPolicyARN: "",
 	}
 

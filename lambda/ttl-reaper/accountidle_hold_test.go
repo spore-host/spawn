@@ -563,8 +563,12 @@ func TestAccountIdleUnplannableFootprintIsNotReported(t *testing.T) {
 func TestAccountIdleReapModesAreSaidAtStart(t *testing.T) {
 	t.Setenv("REAPER_ACCOUNT_IDLE", "reap")
 	t.Setenv("REAPER_CALQUE_IDLE", "reap")
-	if m, c := accountIdleModeFromEnv(), calqueIdleModeFromEnv(); m != accountIdleReap || c != accountIdleReap {
-		t.Fatalf("modes %q, %q", m, c)
+	t.Setenv("REAPER_ACCOUNT_IDLE_REAP_CONFIRMED", "0.180.0")
+	t.Setenv("REAPER_CALQUE_IDLE_REAP_CONFIRMED", "0.180.0")
+	m, mw := accountIdleModeFromEnv()
+	c, cw := calqueIdleModeFromEnv()
+	if m != accountIdleReap || c != accountIdleReap || mw != "" || cw != "" {
+		t.Fatalf("modes %q, %q (%q, %q)", m, c, mw, cw)
 	}
 	cases := []struct {
 		name          string
@@ -586,6 +590,10 @@ func TestAccountIdleReapModesAreSaidAtStart(t *testing.T) {
 			[]string{"is deleted"}},
 		{"report", reaper{accountIdle: accountIdleReport, calqueIdle: accountIdleReport}, nil,
 			[]string{"account-idle"}},
+		{"an unconfirmed reap", reaper{accountIdle: accountIdleReport, calqueIdle: accountIdleReport,
+			reapUnconfirmed: []string{"REAP NOT CONFIRMED: REAPER_ACCOUNT_IDLE=reap, but ..."}},
+			[]string{"account-idle: REAP NOT CONFIRMED: REAPER_ACCOUNT_IDLE=reap, but ..."},
+			[]string{"is deleted"}},
 	}
 	for _, c := range cases {
 		w := newIdleWorld(t)

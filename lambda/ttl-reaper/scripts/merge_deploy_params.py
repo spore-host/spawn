@@ -51,6 +51,8 @@ def merge(summary: dict, live: list, explicit: dict) -> tuple[dict, list]:
     notes: list[str] = []
 
     for key in declared:
+        if key in REAP_CONFIRMATIONS.values():
+            continue  # derived below, never inherited
         if key in explicit:
             value = explicit[key]
             was = current.get(key)
@@ -79,6 +81,26 @@ def merge(summary: dict, live: list, explicit: dict) -> tuple[dict, list]:
         # else: no explicit value, not deployed, no default -> let CFN complain,
         # rather than inventing one here.
 
+    # A reap's confirmation (spawn#1657) is derived from its switch, never
+    # inherited and never set: the deployed Version when this deploy sets the
+    # switch to reap, cleared otherwise. The reaper runs an unconfirmed reap as
+    # report, so a stack that carries a reap from before spawn#1657, or a
+    # code-only deploy onto one, deletes nothing until a deploy asks for it.
+    for switch, conf in REAP_CONFIRMATIONS.items():
+        if conf not in declared:
+            continue
+        want = ""
+        if merged.get(switch) == "reap" and explicit.get(switch) == "reap":
+            want = merged.get("Version") or "true"
+        if conf in explicit and explicit[conf] != want:
+            notes.append(f"  {conf}: the explicit {explicit[conf]!r} is ignored: it is derived from {switch}")
+        was = current.get(conf)
+        if was is None:
+            notes.append(f"  {conf}: (new) -> {want!r}  (derived from {switch})")
+        elif was != want:
+            notes.append(f"  {conf}: {was!r} -> {want!r}  (derived from {switch})")
+        merged[conf] = want
+
     # An explicit key the template does not declare is a typo, and silently
     # dropping it would mean a deploy that looks like it did what you asked.
     for key in explicit:
@@ -96,6 +118,11 @@ def merge(summary: dict, live: list, explicit: dict) -> tuple[dict, list]:
 # reaper's AccountIdle=reap only reported, so a stack carrying it would start
 # deleting on a deploy that never mentioned it.
 REAP_SWITCHES = {"AccountIdle": "ACCOUNT_IDLE", "CalqueIdle": "CALQUE_IDLE"}
+
+# Each reap switch's confirmation parameter (reaperconfig's
+# REAPER_*_REAP_CONFIRMED): merge derives it, and the reaper runs the switch's
+# reap as report without it.
+REAP_CONFIRMATIONS = {"AccountIdle": "AccountIdleReapConfirmed", "CalqueIdle": "CalqueIdleReapConfirmed"}
 
 
 def carried_reaps(merged: dict, explicit: dict) -> list:

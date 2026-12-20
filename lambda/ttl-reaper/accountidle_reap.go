@@ -50,13 +50,17 @@ import (
 // one that is running makes the scope active anyway.
 //
 // The shared spored-instance-role is deleted only whole, and only when
-// everything on it is spawn's (pkg/teardown, "The shared role"): it is kept,
-// with the reason, when it carries an inline policy spawn did not write
-// (aws.IsSporedRoleInlinePolicyName) or sits in an instance profile the plan
-// does not remove; otherwise its delete deletes spawn's inline policies by
-// name, detaches its managed policies (never deleting one: a permanent
-// spored-policy-v<N> stays, and its own row says why) and deletes the role.
-// All of that is read before the first change, so a refusal changes nothing.
+// teardown owns everything on it (pkg/teardown, "The shared role"): it is
+// kept, with the reason, when it carries an inline policy teardown does not
+// own (aws.IsSporedRoleInlinePolicyName: the ones spawn's own setup writes,
+// not those a --iam-role launch writes), has a managed policy attached that
+// teardown does not own (aws.IsSporedRoleManagedPolicyARN:
+// AmazonSSMManagedInstanceCore and spawn's /spore-host/spored-* policies,
+// not one a user attached), or sits in an instance profile the plan does not
+// remove; otherwise its delete deletes its inline policies by name, detaches
+// its managed policies (never deleting one: a permanent spored-policy-v<N>
+// stays, and its own row says why) and deletes the role. All of that is read
+// before the first change, so a refusal changes nothing.
 //
 // What never goes, whatever the plan says: what Deletable keeps (above);
 // spawn-instance-boundary and spore-host/spawn-user-lifecycle, which `spawn
@@ -68,8 +72,9 @@ import (
 // only after pkg/bucketsweep's grace, as REAPER_EMPTY_BUCKETS deletes it).
 //
 // The member role is a second rail, not the first: it allows spawn's deletes
-// only on resources tagged spawn:managed=true (or by spawn's policy path and
-// names), and denies DeletePolicy and DeletePolicyVersion on any policy
+// only on resources tagged spawn:managed=true (iam:ResourceTag on a role,
+// aws:ResourceTag on an instance profile, the only resource-tag key IAM
+// defines for one; or by spawn's policy path and names), and denies DeletePolicy and DeletePolicyVersion on any policy
 // tagged spore-host:permanent=true or spore-host:role=service
 // (pkg/reaperiam). The guard requires spore-host:managed-by=spawn. Every
 // spawn creator writes both tags, so both must hold; a resource with one and
@@ -163,7 +168,13 @@ import (
 // both: the sweep reports. GuardTeardown refuses the infra account and an
 // unidentified one before any read. A deploy does not carry a reap set
 // before reap deleted (pkg/reaperdeploy refuseCarriedReap; the SAM
-// Makefile's merge_deploy_params.py).
+// Makefile's merge_deploy_params.py), and the reaper does not trust that it
+// did: each switch's reap runs as report, said at start and with each
+// account's lines (REAP NOT CONFIRMED), unless its confirmation is set
+// (REAPER_ACCOUNT_IDLE_REAP_CONFIRMED, REAPER_CALQUE_IDLE_REAP_CONFIRMED;
+// reaperconfig.ConfirmedMode), which only a deploy that asks for reap writes.
+// So a code-only deploy of this reaper onto a function that still has a reap
+// from before spawn#1657 deletes nothing.
 
 // parseCalqueIdle maps REAPER_CALQUE_IDLE onto calque's mode: reap, or report
 // for anything else (unset, off, unrecognised). calque has no off of its own:
@@ -175,9 +186,42 @@ func parseCalqueIdle(v string) string {
 	return accountIdleReport
 }
 
-// calqueIdleModeFromEnv reads REAPER_CALQUE_IDLE.
-func calqueIdleModeFromEnv() string {
-	return parseCalqueIdle(os.Getenv("REAPER_CALQUE_IDLE"))
+// calqueIdleModeFromEnv reads REAPER_CALQUE_IDLE as the reaper runs it: a
+// reap only when REAPER_CALQUE_IDLE_REAP_CONFIRMED confirms it
+// (calqueReapSwitch), with the warning for one that does not.
+func calqueIdleModeFromEnv() (mode, unconfirmed string) {
+	return calqueReapSwitch.confirmed(parseCalqueIdle(os.Getenv("REAPER_CALQUE_IDLE")),
+		os.Getenv("REAPER_CALQUE_IDLE_REAP_CONFIRMED"))
+}
+
+// reapSwitch is a switch whose reap deletes, the variable that confirms it,
+// and how a deploy confirms it.
+type reapSwitch struct{ env, confirmEnv, how string }
+
+var (
+	spawnReapSwitch = reapSwitch{"REAPER_ACCOUNT_IDLE", reaperconfig.EnvAccountIdleReapConfirmed,
+		"`spawn reaper deploy --account-idle reap`, or `make deploy ACCOUNT_IDLE=reap`"}
+	calqueReapSwitch = reapSwitch{"REAPER_CALQUE_IDLE", reaperconfig.EnvCalqueIdleReapConfirmed,
+		"`make deploy CALQUE_IDLE=reap`"}
+)
+
+// confirmed is mode as the reaper runs it (reaperconfig.ConfirmedMode): a
+// reap whose confirmation does not confirm it runs as report, and
+// unconfirmed is the warning that says so ("" for none). Before spawn#1657 a
+// reap only reported, so a reaper may carry one from a deploy that never
+// meant it to delete; a code-only deploy of this reaper onto it must not
+// start deleting.
+func (s reapSwitch) confirmed(mode, confirmation string) (string, string) {
+	if got := reaperconfig.ConfirmedMode(mode, confirmation); got == mode {
+		return mode, ""
+	}
+	set := "unset"
+	if strings.TrimSpace(confirmation) != "" {
+		set = fmt.Sprintf("%q, which confirms nothing", confirmation)
+	}
+	return accountIdleReport, fmt.Sprintf("REAP NOT CONFIRMED: %s=reap, but %s is %s, so this reaper runs it as "+
+		"report and deletes nothing (spawn#1657). Before spawn#1657 reap only reported; only a deploy that asks "+
+		"for reap confirms it: %s", s.env, s.confirmEnv, set, s.how)
 }
 
 // spawnReaps reports whether the sweep deletes spawn's footprint: reap asked
@@ -191,8 +235,12 @@ func (r *reaper) calqueReaps() bool {
 	return on && r.calqueIdle == accountIdleReap && !r.dryRun
 }
 
-// logReapModes says, once at start, what the sweep will delete.
+// logReapModes says, once at start, what the sweep will delete, and which
+// reap it runs as report for want of a confirmation.
 func (r *reaper) logReapModes() {
+	for _, w := range r.reapUnconfirmed {
+		log.Printf("account-idle: %s", w)
+	}
 	switch {
 	case (r.accountIdle == accountIdleReap || r.calqueIdle == accountIdleReap) && r.dryRun:
 		log.Printf("account-idle: REAPER_DRY_RUN=true: the account-idle sweep reports and deletes nothing (REAPER_ACCOUNT_IDLE=%s, REAPER_CALQUE_IDLE=%s)", r.accountIdle, r.calqueIdle)

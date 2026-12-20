@@ -1336,3 +1336,73 @@ func TestMemberRegionsDefaultIsTheReapersRegions(t *testing.T) {
 		}
 	}
 }
+
+// A reap's confirmation (spawn#1657) comes only from the deploy that asks for
+// the reap: `make deploy ACCOUNT_IDLE=reap` writes AccountIdleReapConfirmed
+// (the deployed Version), CALQUE_IDLE=reap CalqueIdleReapConfirmed, and every
+// other deploy clears it, live value or explicit one notwithstanding. The
+// reaper runs an unconfirmed reap as report (TestAReapRunsOnlyWhenConfirmed).
+func TestAReapIsConfirmedOnlyByTheDeployThatAsksForIt(t *testing.T) {
+	summary := templateSummaryFromTemplate(t)
+	toExplicit := func(m map[string]string) string {
+		var b strings.Builder
+		for k, v := range m {
+			b.WriteString(k + "=" + v + "\n")
+		}
+		return b.String()
+	}
+	withLive := func(kv ...string) string {
+		out := liveParams
+		for i := 0; i < len(kv); i += 2 {
+			out = strings.Replace(out, "\n]",
+				",\n  {\"ParameterKey\":\""+kv[i]+"\",\"ParameterValue\":\""+kv[i+1]+"\"}\n]", 1)
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name               string
+		args               []string
+		live               []string
+		wantSpawn, wantCal bool // confirmed
+		wantNote           string
+	}{
+		{"ACCOUNT_IDLE=reap", []string{"ACCOUNT_IDLE=reap"}, []string{"AccountIdle", "report", "CalqueIdle", "report"}, true, false,
+			"AccountIdleReapConfirmed: (new) -> "},
+		{"CALQUE_IDLE=reap", []string{"CALQUE_IDLE=reap"}, []string{"AccountIdle", "report", "CalqueIdle", "report"}, false, true,
+			"CalqueIdleReapConfirmed: (new) -> "},
+		{"both", []string{"ACCOUNT_IDLE=reap", "CALQUE_IDLE=reap"}, []string{"AccountIdle", "reap", "CalqueIdle", "reap",
+			"AccountIdleReapConfirmed", "0.179.0", "CalqueIdleReapConfirmed", "0.179.0"}, true, true, ""},
+		{"a plain deploy clears a stale confirmation", nil, []string{"AccountIdle", "report", "CalqueIdle", "report",
+			"AccountIdleReapConfirmed", "0.179.0", "CalqueIdleReapConfirmed", ""}, false, false,
+			"AccountIdleReapConfirmed: '0.179.0' -> ''  (derived from AccountIdle)"},
+		{"report over a confirmed reap clears it", []string{"ACCOUNT_IDLE=report"}, []string{"AccountIdle", "reap", "CalqueIdle", "report",
+			"AccountIdleReapConfirmed", "0.179.0", "CalqueIdleReapConfirmed", ""}, false, false,
+			"AccountIdleReapConfirmed: '0.179.0' -> ''  (derived from AccountIdle)"},
+		{"an explicit confirmation is ignored", []string{"ACCOUNT_IDLE_REAP_CONFIRMED=yes", "CALQUE_IDLE_REAP_CONFIRMED=yes"},
+			[]string{"AccountIdle", "report", "CalqueIdle", "report", "AccountIdleReapConfirmed", "", "CalqueIdleReapConfirmed", ""}, false, false,
+			"AccountIdleReapConfirmed: the explicit 'yes' is ignored: it is derived from AccountIdle"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			explicit, _ := explicitFromMakefile(t, tc.args...)
+			got, stderr := runMerge(t, summary, withLive(tc.live...), toExplicit(explicit))
+			for _, c := range []struct {
+				key  string
+				want bool
+			}{{"AccountIdleReapConfirmed", tc.wantSpawn}, {"CalqueIdleReapConfirmed", tc.wantCal}} {
+				v, ok := got[c.key]
+				if !ok {
+					t.Fatalf("%s not sent: %v", c.key, got)
+				}
+				if c.want && (v == "" || v != got["Version"]) {
+					t.Errorf("%s = %q, want the deployed Version %q", c.key, v, got["Version"])
+				}
+				if !c.want && v != "" {
+					t.Errorf("%s = %q, want it cleared", c.key, v)
+				}
+			}
+			if tc.wantNote != "" && !strings.Contains(stderr, tc.wantNote) {
+				t.Errorf("stderr lacks %q:\n%s", tc.wantNote, stderr)
+			}
+		})
+	}
+}

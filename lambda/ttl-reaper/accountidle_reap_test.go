@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -581,6 +582,39 @@ func TestAccountIdleCalqueRefusedAtTheReCheckReleases(t *testing.T) {
 		t.Errorf("calque's lease: %+v (%v), want released", it, err)
 	}
 	wantLogs(t, w.logs.String(), "left_for_now=1 lease=release", "not finished: calque: 1 of its resources are left for now")
+}
+
+// A calque listing that fails at the turn's own read (after the verdict and
+// the re-check found calque complete and idle) reaps nothing of calque's and
+// writes no calque lease, and spawn's global lease is released, not
+// finished: what calque left could not be told.
+func TestAccountIdleCalqueIncompleteAtItsTurnReapsNothing(t *testing.T) {
+	w, order := reapWorld(t, accountIdleReap)
+	w.calque = calquePlan(w)
+	inner := w.acct.calqueFor
+	w.acct.calqueFor = func(ctx context.Context, now time.Time) (*calquefootprint.Footprint, error) {
+		if pc, _, _, ok := runtime.Caller(1); ok && strings.HasSuffix(runtime.FuncForPC(pc).Name(), ".(*reaper).reapCalque") {
+			return &calquefootprint.Footprint{Report: w.calque.Report, Incomplete: []string{"iam:ListRoles"}}, nil
+		}
+		return inner(ctx, now)
+	}
+	sum := w.due(reapScopes...)
+	if len(w.calqueDeleter.deleted) != 0 || len(w.calqueDeleter.describedARNs) != 0 || sum.CalqueIdleClaimed != 0 {
+		t.Errorf("calque's turn ran on an incomplete footprint: deleted %v, read %v; %+v",
+			w.calqueDeleter.deleted, w.calqueDeleter.describedARNs, sum)
+	}
+	if w.exists(string(calquefootprint.Tool), lifecycle.ScopeGlobal) {
+		t.Error("calque's lease was written for a footprint that could not be read whole")
+	}
+	if want := []string{reapSG, reapProfile, reapRole, reapPolicy}; !slices.Equal(*order, want) {
+		t.Errorf("deleted %v, want spawn's plan, %v", *order, want)
+	}
+	if it := w.item(lifecycle.ScopeGlobal); it.State != lifecycle.StateActive || it.Lease != nil {
+		t.Errorf("spawn's global: %+v, want released", it)
+	}
+	wantLogs(t, w.logs.String(),
+		"tool=calque: footprint incomplete, listings failed: iam:ListRoles; not reaped",
+		"the lease is released, not finished: calque: footprint incomplete, listings failed: iam:ListRoles")
 }
 
 // calque with nothing to delete writes no lease of its own, and does not

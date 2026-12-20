@@ -24,9 +24,12 @@ var validConditionKeys = map[string][]string{
 	// ec2:ResourceTag and aws:ResourceTag are defined on every tagged EC2
 	// resource type (instance, volume, security-group, ...).
 	"ec2": {"ec2:ResourceTag/*", "aws:ResourceTag/*"},
-	// Roles and instance profiles define iam:ResourceTag as well as
-	// aws:ResourceTag; a managed policy defines aws:ResourceTag (the
-	// permanent and service Denies, spawn#1657).
+	// Every IAM resource type defines aws:ResourceTag. iam:ResourceTag is
+	// defined for roles and users only, so it is valid only on the actions
+	// of iamResourceTagActions, on role and user ARNs (validIAMResourceTag):
+	// not on a managed policy's (DeletePolicy, DeletePolicyVersion: the
+	// permanent and service Denies, spawn#1657) nor an instance profile's
+	// (RemoveRoleFromInstanceProfile, DeleteInstanceProfile).
 	"iam": {"iam:ResourceTag/*", "aws:ResourceTag/*"},
 	// SQS defines no service key for a queue's tags: aws:ResourceTag only.
 	"sqs": {"aws:ResourceTag/*"},
@@ -40,13 +43,64 @@ var validConditionKeys = map[string][]string{
 	"sts": {"sts:ExternalId"},
 }
 
+// iamResourceTagActions are the IAM actions whose resource type in the
+// Service Authorization Reference is a role or a user, the two IAM resource
+// types that define iam:ResourceTag. Add one only from the reference: an
+// action on an instance profile or a managed policy defines aws:ResourceTag
+// alone.
+var iamResourceTagActions = map[string]bool{
+	"iam:AttachRolePolicy": true, "iam:DeleteRole": true, "iam:DeleteRolePermissionsBoundary": true,
+	"iam:DeleteRolePolicy": true, "iam:DetachRolePolicy": true, "iam:GetRole": true, "iam:GetRolePolicy": true,
+	"iam:ListAttachedRolePolicies": true, "iam:ListInstanceProfilesForRole": true, "iam:ListRolePolicies": true,
+	"iam:ListRoleTags": true, "iam:PassRole": true, "iam:PutRolePermissionsBoundary": true, "iam:PutRolePolicy": true,
+	"iam:TagRole": true, "iam:UntagRole": true, "iam:UpdateAssumeRolePolicy": true, "iam:UpdateRole": true,
+	"iam:UpdateRoleDescription": true,
+	"iam:DeleteUser":            true, "iam:GetUser": true, "iam:ListUserTags": true, "iam:TagUser": true, "iam:UntagUser": true,
+}
+
+// validIAMResourceTag reports whether iam:ResourceTag may condition action
+// on resources: a role or user action (iamResourceTagActions), on role or
+// user ARNs only.
+func validIAMResourceTag(action string, resources []string) bool {
+	if !iamResourceTagActions[action] || len(resources) == 0 {
+		return false
+	}
+	for _, r := range resources {
+		if !strings.Contains(r, ":role/") && !strings.Contains(r, ":user/") {
+			return false
+		}
+	}
+	return true
+}
+
 // globalConditionKeys are aws: keys present in every request.
 var globalConditionKeys = []string{"aws:PrincipalArn", "aws:PrincipalAccount", "aws:PrincipalOrgID", "aws:SourceAccount", "aws:SourceArn"}
 
-// conditionedGrant is one action and the keys of the condition on it.
+// conditionedGrant is one action, the resources it is granted on, and the
+// keys of the condition on it.
 type conditionedGrant struct {
 	where, action string
+	resources     []string
 	keys          []string
+}
+
+// templateResources are a template statement's resources as written, a !Sub
+// as its template string. Anything else is "", which no role or user ARN
+// check passes.
+func templateResources(v interface{}) []string {
+	var out []string
+	for _, r := range asList(v) {
+		switch x := r.(type) {
+		case string:
+			out = append(out, x)
+		case map[string]interface{}:
+			sub, _ := x["Fn::Sub"].(string)
+			out = append(out, sub)
+		default:
+			out = append(out, "")
+		}
+	}
+	return out
 }
 
 // conditionKeysOf are the keys of a parsed IAM condition: operator → key → value.
@@ -83,9 +137,10 @@ func templateStatements(t *testing.T, where string, v interface{}, out *[]condit
 				if c, ok := n["Condition"]; ok && c != nil {
 					keys = conditionKeysOf(t, where, c)
 				}
+				res := templateResources(n["Resource"])
 				for _, a := range asList(acts) {
 					if s, ok := a.(string); ok {
-						*out = append(*out, conditionedGrant{where, s, keys})
+						*out = append(*out, conditionedGrant{where, s, res, keys})
 					}
 				}
 				return
@@ -126,7 +181,7 @@ func TestConditionKeysAreValidForTheirActions(t *testing.T) {
 			keys = conditionKeysOf(t, "pkg/reaperiam", st.Condition)
 		}
 		for _, a := range st.Action {
-			grants = append(grants, conditionedGrant{"pkg/reaperiam", a, keys})
+			grants = append(grants, conditionedGrant{"pkg/reaperiam", a, []string{st.Resource}, keys})
 		}
 	}
 	for _, p := range []string{crossAccountRolePath, samTemplatePath} {
@@ -143,6 +198,11 @@ func TestConditionKeysAreValidForTheirActions(t *testing.T) {
 			if !validKey(service, k) {
 				t.Errorf("%s: %s is conditioned on %s, which %s does not define for it (validConditionKeys): "+
 					"the key is absent from the request, so an Allow never matches and a Deny never denies", g.where, g.action, k, service)
+				continue
+			}
+			if strings.HasPrefix(k, "iam:ResourceTag/") && !validIAMResourceTag(g.action, g.resources) {
+				t.Errorf("%s: %s on %v is conditioned on %s, which IAM defines only for a role or a user "+
+					"(iamResourceTagActions): use aws:ResourceTag", g.where, g.action, g.resources, k)
 			}
 		}
 	}

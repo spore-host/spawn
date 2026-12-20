@@ -764,9 +764,10 @@ func keys(m map[string]string) []string {
 	return out
 }
 
-// IsSporedRoleInlinePolicyName names exactly what spawn writes inline on
-// spored-instance-role, under the names its writers use, and nothing a user
-// might have added (spawn#1657).
+// IsSporedRoleInlinePolicyName names exactly what spawn's own setup writes
+// inline on spored-instance-role (SetupSporedIAMRole), under the names its
+// writers use, and nothing a user or a --iam-role launch might have added
+// (spawn#1657).
 func TestIsSporedRoleInlinePolicyName(t *testing.T) {
 	for _, name := range []string{
 		sporedRolePolicyBase,
@@ -785,6 +786,39 @@ func TestIsSporedRoleInlinePolicyName(t *testing.T) {
 	} {
 		if IsSporedRoleInlinePolicyName(name) {
 			t.Errorf("%q is taken for spawn's", name)
+		}
+	}
+}
+
+// The managed policies spawn's setup attaches to spored-instance-role, and
+// nothing else: a user's attached policy keeps the role (pkg/teardown).
+func TestIsSporedRoleManagedPolicyARN(t *testing.T) {
+	for _, arn := range []string{
+		ssmManagedInstanceCoreARN,
+		"arn:aws-us-gov:iam::aws:policy/AmazonSSMManagedInstanceCore",
+		"arn:aws:iam::123456789012:policy/spore-host/spored-policy-v4",
+		"arn:aws:iam::123456789012:policy/spore-host/spored-baseline-policy-v2",
+		"arn:aws:iam::123456789012:policy/spore-host/spored-nested-baseline-policy-v1",
+	} {
+		if !IsSporedRoleManagedPolicyARN(arn) {
+			t.Errorf("%s is spawn's, and not taken for it", arn)
+		}
+	}
+	for _, arn := range []string{
+		"", "AmazonSSMManagedInstanceCore", "arn::iam::aws:policy/AmazonSSMManagedInstanceCore",
+		"arn:aws:iam::aws:policy/service-role/AmazonSSMManagedInstanceCore",
+		"arn:aws:iam::123456789012:policy/AmazonSSMManagedInstanceCore",
+		"arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCoreX",
+		"arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy",
+		"arn:aws:iam::aws:policy/EC2InstanceProfileForImageBuilder",
+		"arn:aws:iam::123456789012:policy/spored-policy-v4",
+		"arn:aws:iam::123456789012:policy/spore-host/spored-policy",
+		"arn:aws:iam::123456789012:policy/spore-host/spawn-user-lifecycle",
+		"arn:aws:iam::123456789012:policy/spore-host/x/spored-policy-v4",
+		"arn:aws:iam::123456789012:policy/team-s3-read",
+	} {
+		if IsSporedRoleManagedPolicyARN(arn) {
+			t.Errorf("%q is taken for spawn's", arn)
 		}
 	}
 }

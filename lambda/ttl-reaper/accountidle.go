@@ -725,6 +725,11 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 	if r.accountIdle == accountIdleOff || r.accountIdle == "" {
 		return
 	}
+	// A reap this reaper runs as report, said with every account's lines
+	// (reapSwitch.confirmed).
+	for _, w := range r.reapUnconfirmed {
+		log.Printf("account-idle: account=%s: %s", acct.accountID, w)
+	}
 	// Never in the infra account, nor one the reaper could not identify
 	// (#750, #1660): first, before any read.
 	if err := GuardTeardown(acct.accountID); err != nil {
@@ -1141,10 +1146,14 @@ func (r *reaper) reportCalque(ctx context.Context, acct account, now time.Time) 
 	return ""
 }
 
-// accountIdleModeFromEnv reads REAPER_ACCOUNT_IDLE. configure then says what
-// the sweep deletes (reaper.logReapModes), once REAPER_DRY_RUN is known.
-func accountIdleModeFromEnv() string {
-	return parseAccountIdle(os.Getenv("REAPER_ACCOUNT_IDLE"))
+// accountIdleModeFromEnv reads REAPER_ACCOUNT_IDLE as the reaper runs it: a
+// reap only when REAPER_ACCOUNT_IDLE_REAP_CONFIRMED confirms it
+// (spawnReapSwitch), with the warning for one that does not. configure then
+// says what the sweep deletes (reaper.logReapModes), once REAPER_DRY_RUN is
+// known.
+func accountIdleModeFromEnv() (mode, unconfirmed string) {
+	return spawnReapSwitch.confirmed(parseAccountIdle(os.Getenv("REAPER_ACCOUNT_IDLE")),
+		os.Getenv("REAPER_ACCOUNT_IDLE_REAP_CONFIRMED"))
 }
 
 // calqueClients are calque's footprint clients over cfg: IAM, SQS and EC2. No

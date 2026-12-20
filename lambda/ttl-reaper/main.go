@@ -45,6 +45,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -271,7 +272,11 @@ type reaper struct {
 	accountIdle      string
 	calqueIdle       string
 	accountIdleGrace time.Duration
-	infraTables      infraTablesAPI
+	// reapUnconfirmed are the warnings for a reap run as report because
+	// nothing confirms it (reapSwitch.confirmed), logged at start and with
+	// every account's account-idle lines.
+	reapUnconfirmed []string
+	infraTables     infraTablesAPI
 
 	// The self-hosted reaper's removal of itself (spawn#1655,
 	// selfremoval.go): one of selfRemovalOff / selfRemovalReport /
@@ -507,6 +512,8 @@ func configure() {
 	}
 
 	schedParamsClients := schedulesweep.NewClients(cfg)
+	accountIdle, spawnUnconfirmed := accountIdleModeFromEnv()
+	calqueIdle, calqueUnconfirmed := calqueIdleModeFromEnv()
 	r = &reaper{
 		accounts:     resolveAccounts(ctx, cfg),
 		regions:      parseRegions(os.Getenv("REAPER_REGIONS")),
@@ -537,8 +544,9 @@ func configure() {
 		schedParamsAccount: selfAccount(cfg),
 		// #1654: the account-idle sweep. The infra tables are in this (the
 		// infra) account, in pkg/scheduler.TableRegion; base creds.
-		accountIdle:      accountIdleModeFromEnv(),
-		calqueIdle:       calqueIdleModeFromEnv(),
+		accountIdle:      accountIdle,
+		calqueIdle:       calqueIdle,
+		reapUnconfirmed:  slices.DeleteFunc([]string{spawnUnconfirmed, calqueUnconfirmed}, func(w string) bool { return w == "" }),
 		accountIdleGrace: parseAccountIdleGrace(os.Getenv("REAPER_ACCOUNT_IDLE_GRACE")),
 		infraTables:      dynamodb.NewFromConfig(regionalCopy(cfg, scheduler.TableRegion)),
 		// #1655: the self-hosted reaper's removal of itself.

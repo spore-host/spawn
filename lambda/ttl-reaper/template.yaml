@@ -307,7 +307,9 @@ Parameters:
       until then each scope is logged as lease unavailable, or its plan held
       as incomplete. 'reap' needs the delete grants of spawn#1657 there too;
       until then each delete fails (AccessDenied) and the lease is released.
-      'make deploy' refuses a live 'reap' unless ACCOUNT_IDLE=reap is given.
+      'make deploy' refuses a live 'reap' unless ACCOUNT_IDLE=reap is given,
+      and the reaper runs 'reap' as report, logging REAP NOT CONFIRMED,
+      unless AccountIdleReapConfirmed is set (that deploy sets it).
 
   CalqueIdle:
     Type: String
@@ -330,7 +332,30 @@ Parameters:
       DryRun forces report. The member accounts' role stack must be
       redeployed for the calque grants; until then each delete fails
       (AccessDenied) and calque's lease is released. 'make deploy' refuses
-      a live 'reap' unless CALQUE_IDLE=reap is given.
+      a live 'reap' unless CALQUE_IDLE=reap is given, and the reaper runs
+      'reap' as report, logging REAP NOT CONFIRMED, unless
+      CalqueIdleReapConfirmed is set (that deploy sets it).
+
+  AccountIdleReapConfirmed:
+    Type: String
+    Default: ''
+    Description: >
+      Never set by hand. 'make deploy' writes it (the deployed version) only
+      when this deploy sets ACCOUNT_IDLE=reap, and clears it otherwise; it is
+      never inherited from the live stack. The reaper runs AccountIdle=reap as
+      report unless this is set (spawn#1657): before spawn#1657 reap only
+      reported, so a stack may carry one from a deploy that never meant it to
+      delete, and a code-only deploy of a newer reaper onto it must not start
+      deleting.
+
+  CalqueIdleReapConfirmed:
+    Type: String
+    Default: ''
+    Description: >
+      Never set by hand. 'make deploy' writes it (the deployed version) only
+      when this deploy sets CALQUE_IDLE=reap, and clears it otherwise; it is
+      never inherited. The reaper runs CalqueIdle=reap as report unless this
+      is set (spawn#1657).
 
   AccountIdleGrace:
     Type: String
@@ -564,6 +589,8 @@ Resources:
           REAPER_LAUNCH_CONFIGS: !Ref LaunchConfigs
           REAPER_ACCOUNT_IDLE: !Ref AccountIdle
           REAPER_CALQUE_IDLE: !Ref CalqueIdle
+          REAPER_ACCOUNT_IDLE_REAP_CONFIRMED: !Ref AccountIdleReapConfirmed
+          REAPER_CALQUE_IDLE_REAP_CONFIRMED: !Ref CalqueIdleReapConfirmed
           REAPER_ACCOUNT_IDLE_GRACE: !Ref AccountIdleGrace
           REAPER_EMPTY_BUCKETS: !Ref EmptyBuckets
           REAPER_DNS_EXPIRE: !Ref DnsExpire
@@ -803,7 +830,6 @@ Resources:
                   Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:instance-profile/spawn-instance-*'
                 - Effect: Allow
                   Action:
-                    - iam:RemoveRoleFromInstanceProfile
                     - iam:DeleteRolePolicy
                     - iam:DetachRolePolicy
                     - iam:DeleteRole
@@ -818,7 +844,7 @@ Resources:
                   Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:instance-profile/spawn-instance-*'
                   Condition:
                     StringEquals:
-                      iam:ResourceTag/spawn:managed: 'true'
+                      aws:ResourceTag/spawn:managed: 'true'
                 # #1351 abandoned-pool sweep (PoolQueues). ListQueues has no
                 # resource-level ARN; reads and the delete are on spawn-pool-*
                 # queues only, and the staged specs can be deleted only under
@@ -916,7 +942,7 @@ Resources:
                     - iam:GetRolePolicy
                   Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:role/calque-*'
                 # The names of spored-instance-role's inline policies: its re-check
-                # keeps a role carrying one spawn did not write (#1657).
+                # keeps a role carrying one teardown does not own (#1657).
                 - Effect: Allow
                   Action:
                     - iam:ListRolePolicies
@@ -988,7 +1014,7 @@ Resources:
                   Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:instance-profile/spored-instance-profile'
                   Condition:
                     StringEquals:
-                      iam:ResourceTag/spawn:managed: 'true'
+                      aws:ResourceTag/spawn:managed: 'true'
                 # spawn's versioned managed policies (spored-*), once nothing holds
                 # them; by name. Never the boundary or the user lifecycle policy
                 # beside them at /spore-host/: denied explicitly (#1664).
@@ -1037,7 +1063,7 @@ Resources:
                   Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:instance-profile/calque-*'
                   Condition:
                     StringEquals:
-                      iam:ResourceTag/spore-host:managed-by: calque
+                      aws:ResourceTag/spore-host:managed-by: calque
                 # calque's queues, on calque's tag (SQS's tags are the global key).
                 - Effect: Allow
                   Action:

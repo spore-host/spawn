@@ -76,3 +76,37 @@ func TestValidateEmptyRemovesOnlySettableVariables(t *testing.T) {
 		t.Error("REAPER_DRY_RUN is not settable here; arming is `spawn reaper arm`")
 	}
 }
+
+// A reap runs only when its confirmation confirms it (spawn#1657); every
+// other mode is what it says.
+func TestConfirmedMode(t *testing.T) {
+	for _, tc := range []struct{ mode, confirmation, want string }{
+		{ModeReap, "", ModeReport},
+		{ModeReap, "  ", ModeReport},
+		{ModeReap, "false", ModeReport},
+		{ModeReap, "FALSE", ModeReport},
+		{ModeReap, "0", ModeReport},
+		{ModeReap, "no", ModeReport},
+		{ModeReap, "off", ModeReport},
+		{ModeReap, "0.180.0", ModeReap},
+		{ModeReap, "true", ModeReap},
+		{ModeReport, "", ModeReport},
+		{ModeReport, "0.180.0", ModeReport},
+		{ModeOff, "", ModeOff},
+		{ModeOff, "0.180.0", ModeOff},
+	} {
+		if got := ConfirmedMode(tc.mode, tc.confirmation); got != tc.want {
+			t.Errorf("ConfirmedMode(%q, %q) = %q, want %q", tc.mode, tc.confirmation, got, tc.want)
+		}
+	}
+}
+
+// The confirmations are not settings: `spawn reaper deploy` writes one only
+// with an explicit --account-idle reap, so neither may be set on its own.
+func TestReapConfirmationsAreNotSettable(t *testing.T) {
+	for _, k := range []string{EnvAccountIdleReapConfirmed, EnvCalqueIdleReapConfirmed} {
+		if Validate(k, "0.180.0") == nil {
+			t.Errorf("%s is settable", k)
+		}
+	}
+}

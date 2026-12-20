@@ -46,6 +46,46 @@ func TestDeployRefusesToCarryAnUnconfirmedReap(t *testing.T) {
 	}
 }
 
+// A confirmation that confirms nothing (reaperconfig.ReapConfirmed) does not
+// pass the gate: the reaper would run the reap as report anyway.
+func TestARefusingConfirmationDoesNotPassTheGate(t *testing.T) {
+	for _, conf := range []string{" ", "false", "0", "off"} {
+		existing := map[string]string{
+			"REAPER_SCAN_SELF":                       "true",
+			"REAPER_REGIONS":                         "us-east-1",
+			reaperconfig.EnvAccountIdle:              "reap",
+			reaperconfig.EnvAccountIdleReapConfirmed: conf,
+		}
+		if _, _, err := redeploy(t, existing, Options{DefaultRegions: "us-east-1"}); err == nil {
+			t.Errorf("confirmation %q passed the gate", conf)
+		}
+	}
+}
+
+// Another setting on the command line is not an answer about the sweep: a
+// carried, unconfirmed reap deployed with --empty-buckets reap (and no
+// --account-idle) is refused as a plain deploy is, before any write.
+func TestAnotherSettingDoesNotPassTheGate(t *testing.T) {
+	existing := map[string]string{
+		"REAPER_SCAN_SELF":          "true",
+		"REAPER_DRY_RUN":            "false",
+		"REAPER_REGIONS":            "us-east-1",
+		reaperconfig.EnvAccountIdle: "reap",
+	}
+	for _, settings := range []map[string]string{
+		{reaperconfig.EnvEmptyBuckets: "reap"},
+		{reaperconfig.EnvEmptyBuckets: "reap", reaperconfig.EnvAccountIdleGrace: "30d", reaperconfig.EnvSelfRemoval: "report"},
+	} {
+		lamF, _, err := redeploy(t, existing, Options{DefaultRegions: "us-east-1", Settings: settings})
+		if err == nil || !strings.Contains(err.Error(), "--account-idle reap") {
+			t.Errorf("settings %v carried an unconfirmed reap: %v", settings, err)
+		}
+		if !slices.Equal(lamF.calls, []string{"GetFunction"}) || lamF.lastEnv != nil {
+			t.Errorf("settings %v: the refusal must come before any write: %v", settings, lamF.calls)
+		}
+	}
+}
+
 // What the command line says wins, and an explicit reap is recorded, so the
 // next plain deploy carries it.
 func TestAnExplicitAccountIdleSettingPassesTheGate(t *testing.T) {
@@ -75,7 +115,7 @@ func TestAnExplicitAccountIdleSettingPassesTheGate(t *testing.T) {
 		if got := lamF.lastEnv[reaperconfig.EnvAccountIdle]; got != tc.wantMode {
 			t.Errorf("--account-idle %q: REAPER_ACCOUNT_IDLE = %q", tc.setting, got)
 		}
-		_, ok := lamF.lastEnv[EnvAccountIdleReapConfirmed]
+		_, ok := lamF.lastEnv[reaperconfig.EnvAccountIdleReapConfirmed]
 		if ok != tc.confirmed {
 			t.Errorf("--account-idle %q: confirmation written = %v, want %v (%v)", tc.setting, ok, tc.confirmed, lamF.lastEnv)
 		}
@@ -92,7 +132,7 @@ func TestAnExplicitAccountIdleSettingPassesTheGate(t *testing.T) {
 		if err != nil {
 			t.Fatalf("a plain deploy after --account-idle %q: %v", tc.setting, err)
 		}
-		if next.lastEnv[EnvAccountIdleReapConfirmed] != "0.136.0" {
+		if next.lastEnv[reaperconfig.EnvAccountIdleReapConfirmed] != "0.136.0" {
 			t.Errorf("the confirmation should be carried: %v", next.lastEnv)
 		}
 		if !strings.Contains(strings.Join(res.Actions, "\n"), "!!! REAPER_ACCOUNT_IDLE=reap") {
@@ -105,17 +145,17 @@ func TestAnExplicitAccountIdleSettingPassesTheGate(t *testing.T) {
 // to report (here by hand) loses it, so a later hand-set reap is refused again.
 func TestTheConfirmationFollowsTheSwitch(t *testing.T) {
 	existing := map[string]string{
-		"REAPER_SCAN_SELF":          "true",
-		"REAPER_DRY_RUN":            "false",
-		"REAPER_REGIONS":            "us-east-1",
-		reaperconfig.EnvAccountIdle: "report",
-		EnvAccountIdleReapConfirmed: "0.135.0",
+		"REAPER_SCAN_SELF":                       "true",
+		"REAPER_DRY_RUN":                         "false",
+		"REAPER_REGIONS":                         "us-east-1",
+		reaperconfig.EnvAccountIdle:              "report",
+		reaperconfig.EnvAccountIdleReapConfirmed: "0.135.0",
 	}
 	lamF, _, err := redeploy(t, existing, Options{DefaultRegions: "us-east-1"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v, ok := lamF.lastEnv[EnvAccountIdleReapConfirmed]; ok {
+	if v, ok := lamF.lastEnv[reaperconfig.EnvAccountIdleReapConfirmed]; ok {
 		t.Errorf("a reaper reporting keeps no confirmation: %q", v)
 	}
 
@@ -128,6 +168,43 @@ func TestTheConfirmationFollowsTheSwitch(t *testing.T) {
 			AccountID: "1", Region: "us-east-1", Version: "0.136.0", Artifact: "/tmp/x.zip", DefaultRegions: "us-east-1",
 		}); err != nil {
 			t.Errorf("no reap to carry (function exists: %v): %v", env != nil, err)
+		}
+	}
+}
+
+// calque's confirmation follows calque's switch, which a deploy cannot set:
+// kept while REAPER_CALQUE_IDLE is reap (set by hand, with it), dropped when
+// it is not.
+func TestTheCalqueConfirmationFollowsItsSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		calque string
+		kept   bool
+	}{{"reap", true}, {"report", false}, {"", false}} {
+		existing := map[string]string{
+			"REAPER_SCAN_SELF":                      "true",
+			"REAPER_REGIONS":                        "us-east-1",
+			calqueIdleEnv:                           tc.calque,
+			reaperconfig.EnvCalqueIdleReapConfirmed: "0.179.0",
+		}
+		lamF, _, err := redeploy(t, existing, Options{DefaultRegions: "us-east-1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := lamF.lastEnv[reaperconfig.EnvCalqueIdleReapConfirmed]; ok != tc.kept {
+			t.Errorf("REAPER_CALQUE_IDLE=%q: confirmation kept %v, want %v", tc.calque, ok, tc.kept)
+		}
+	}
+}
+
+// What `spawn reaper status` reads as the sweep's mode is what the reaper
+// runs: an unconfirmed reap is report.
+func TestStatusReadsAnUnconfirmedReapAsReport(t *testing.T) {
+	for _, tc := range []struct {
+		conf, want string
+	}{{"", reaperconfig.ModeReport}, {"false", reaperconfig.ModeReport}, {"0.180.0", reaperconfig.ModeReap}} {
+		env := map[string]string{reaperconfig.EnvAccountIdle: "reap", reaperconfig.EnvAccountIdleReapConfirmed: tc.conf}
+		if got, _ := accountIdleSettings(env); got != tc.want {
+			t.Errorf("confirmation %q: mode %q, want %q", tc.conf, got, tc.want)
 		}
 	}
 }
@@ -145,7 +222,7 @@ func TestAnUnarmedReapIsFlaggedForTheArm(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lamF.lastEnv[EnvAccountIdleReapConfirmed] != "0.136.0" {
+	if lamF.lastEnv[reaperconfig.EnvAccountIdleReapConfirmed] != "0.136.0" {
 		t.Errorf("a fresh explicit reap is confirmed: %v", lamF.lastEnv)
 	}
 	if !strings.Contains(strings.Join(res.Actions, "\n"), "will delete, once `spawn reaper arm` arms the reaper,") {

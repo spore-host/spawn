@@ -122,19 +122,26 @@
 //   - it is in no instance profile. The plan's profiles go before their role
 //     (each DependsOn it), so a profile that still holds it is one this
 //     teardown does not remove: in use, refused, nothing changed.
-//   - it carries no inline policy but the ones spawn writes on it
-//     (pkg/aws.IsSporedRoleInlinePolicyName). Any other is refused with its
-//     name, nothing changed: remove it, or delete the role by hand.
+//   - it carries no inline policy but the ones spawn's setup of the role
+//     writes (pkg/aws.IsSporedRoleInlinePolicyName), and has no managed
+//     policy attached but the ones that setup attaches
+//     (pkg/aws.IsSporedRoleManagedPolicyARN: the spored policies at
+//     /spore-host/, and AmazonSSMManagedInstanceCore). Those are the
+//     policies teardown owns. Any other is refused with its name, nothing
+//     changed: remove or detach it, or delete the role by hand. That
+//     includes the inline policies a launch naming the role with --iam-role
+//     writes, and a managed policy it names with --iam-managed-policies:
+//     what that launch's user asked for is not teardown's to take.
 //
 // spored-instance-profile is refused with it, at its re-check and its delete
 // (sharedPairKept), so that the profile is not deleted from under a role that
-// is kept. Then the role's delete deletes spawn's inline policies, detaches
-// every managed policy and deletes the role. A managed policy is only detached, never deleted here: a
-// spored one is the plan's own row, re-checked after the role and judged on
-// its own tags (one tagged spore-host:permanent=true is kept), and any other
-// is not spawn's. The re-check (describeRole) makes the same two checks, so
-// report mode shows the refusal too; there a profile counts as removed when
-// its own re-check in this teardown passed.
+// is kept. Then the role's delete deletes its inline policies, detaches its
+// managed ones and deletes the role. A managed policy is only detached, never
+// deleted here: a spored one is the plan's own row, re-checked after the role
+// and judged on its own tags (one tagged spore-host:permanent=true is kept),
+// and the SSM one is AWS's. The re-check (describeRole) makes the same
+// checks, so report mode shows the refusal too; there a profile counts as
+// removed when its own re-check in this teardown passed.
 package teardown
 
 import (
@@ -1115,7 +1122,7 @@ func (d *deleter) describeRole(ctx context.Context, r footprint.Resource) (footp
 		if s.inUse = d.profileKept(profiles, "", d.profilesPassed); s.inUse != "" {
 			return footprint.Resource{Tags: tags}, s, nil
 		}
-		if _, err := spawnInline(ctx, ic, r.Name); err != nil {
+		if _, _, err := sharedRoleOwned(ctx, ic, r.Name); err != nil {
 			return r, seen{}, err
 		}
 	}
@@ -1219,28 +1226,49 @@ func (d *deleter) profileKept(profiles []string, self string, removed map[string
 	return ""
 }
 
-// spawnInline are role name's inline policies, when spawn wrote every one
-// (spawnaws.IsSporedRoleInlinePolicyName). It refuses the role
-// (footprint.Refuse) when it carries any other: a user's, which deleting the
-// role would delete.
-func spawnInline(ctx context.Context, ic *iam.Client, name string) ([]string, error) {
-	names, err := inlinePolicies(ctx, ic, name)
-	if err != nil {
-		return nil, err
+// sharedRoleOwned are the shared role's inline policy names and attached
+// managed policy ARNs, when teardown owns every one: the ones spawn's setup
+// of the role writes and attaches (spawnaws.IsSporedRoleInlinePolicyName,
+// spawnaws.IsSporedRoleManagedPolicyARN). It refuses the role
+// (footprint.Refuse), naming the policy, when it carries any other: a user's,
+// which deleting the role would delete, or detaching would take from whatever
+// else uses the role.
+func sharedRoleOwned(ctx context.Context, ic *iam.Client, name string) (inline, attached []string, err error) {
+	if inline, err = inlinePolicies(ctx, ic, name); err != nil {
+		return nil, nil, err
 	}
-	for _, n := range names {
+	for _, n := range inline {
 		if !spawnaws.IsSporedRoleInlinePolicyName(n) {
-			return nil, footprint.Refuse(fmt.Sprintf("it carries inline policy %s, which spawn did not write: remove it, or delete the role by hand", n))
+			return nil, nil, footprint.Refuse(fmt.Sprintf(
+				"it carries inline policy %s, which teardown does not own: remove it, or delete the role by hand", n))
 		}
 	}
-	return names, nil
+	p := iam.NewListAttachedRolePoliciesPaginator(ic, &iam.ListAttachedRolePoliciesInput{RoleName: aws.String(name)})
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		switch {
+		case errCode(err, "NoSuchEntity"):
+			return nil, nil, notFound("role " + name)
+		case err != nil:
+			return nil, nil, fmt.Errorf("the policies attached to it could not be read: %w", err)
+		}
+		for _, ap := range page.AttachedPolicies {
+			arn := aws.ToString(ap.PolicyArn)
+			if !spawnaws.IsSporedRoleManagedPolicyARN(arn) {
+				return nil, nil, footprint.Refuse(fmt.Sprintf(
+					"it has managed policy %s attached, which teardown does not own: detach it, or delete the role by hand", arn))
+			}
+			attached = append(attached, arn)
+		}
+	}
+	return inline, attached, nil
 }
 
 // sharedPairKept refuses the shared profile, at its re-check and its
 // delete, when the shared role in it would be refused (deleteSharedRole):
 // the role is in another profile this teardown does not remove (in use), or
-// carries an inline policy spawn did not write. The pair stays together:
-// the profile is not deleted from under a role that is kept.
+// carries a policy teardown does not own (sharedRoleOwned). The pair stays
+// together: the profile is not deleted from under a role that is kept.
 func (d *deleter) sharedPairKept(ctx context.Context, ic *iam.Client, profile string, roles []string) (string, error) {
 	if profile != instancerole.SharedProfileName || !slices.Contains(roles, instancerole.SharedRoleName) {
 		return "", nil
@@ -1256,7 +1284,7 @@ func (d *deleter) sharedPairKept(ctx context.Context, ic *iam.Client, profile st
 	if why := d.profileKept(profiles, profile, nil); why != "" {
 		return "its role " + role + ": " + why, nil
 	}
-	if _, err := spawnInline(ctx, ic, role); err != nil {
+	if _, _, err := sharedRoleOwned(ctx, ic, role); err != nil {
 		var refusal *footprint.RefusalError
 		if errors.As(err, &refusal) {
 			return "", footprint.Refuse("its role " + role + ": " + refusal.Reason)
@@ -1285,30 +1313,17 @@ func inlinePolicies(ctx context.Context, ic *iam.Client, name string) ([]string,
 
 // deleteSharedRole deletes spored-instance-role as the package
 // documentation's "The shared role" says: every read first, refusing with
-// nothing changed; then spawn's inline policies, every managed policy
-// detached (never deleted), and the role. profiles are the instance profiles
-// IAM lists it in, read by the caller right before.
+// nothing changed; then its inline policies, its managed policies detached
+// (never deleted), and the role, all of them teardown's (sharedRoleOwned).
+// profiles are the instance profiles IAM lists it in, read by the caller
+// right before.
 func (d *deleter) deleteSharedRole(ctx context.Context, ic *iam.Client, name string, profiles []string) error {
 	if why := d.profileKept(profiles, "", nil); why != "" {
 		return InUse(why)
 	}
-	inline, err := spawnInline(ctx, ic, name)
+	inline, attached, err := sharedRoleOwned(ctx, ic, name)
 	if err != nil {
 		return err
-	}
-	var attached []string
-	p := iam.NewListAttachedRolePoliciesPaginator(ic, &iam.ListAttachedRolePoliciesInput{RoleName: aws.String(name)})
-	for p.HasMorePages() {
-		page, err := p.NextPage(ctx)
-		switch {
-		case errCode(err, "NoSuchEntity"):
-			return notFound("role " + name)
-		case err != nil:
-			return fmt.Errorf("the policies attached to it could not be read: %w", err)
-		}
-		for _, ap := range page.AttachedPolicies {
-			attached = append(attached, aws.ToString(ap.PolicyArn))
-		}
 	}
 	for _, n := range inline {
 		_, err := ic.DeleteRolePolicy(ctx, &iam.DeleteRolePolicyInput{RoleName: aws.String(name), PolicyName: aws.String(n)})

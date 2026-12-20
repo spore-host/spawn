@@ -113,12 +113,16 @@ const (
 )
 
 // IsSporedRoleInlinePolicyName reports whether name is an inline policy that
-// spawn writes on spored-instance-role: the spored grants under their
-// legacy unversioned name ("spored-policy", CLIs up to v0.161.0) or a
-// versioned one ("spored-policy-v<N>", putSporedGrants's inline fallback),
-// and a self-hosted DNS updater's invoke grant ("spored-dns-invoke-<8 hex>",
-// DNSInvokePolicyName). pkg/teardown deletes these alone with the role, and
-// refuses a role that carries any other inline policy (spawn#1657).
+// spawn's own setup of spored-instance-role writes (SetupSporedIAMRole): the
+// spored grants under their legacy unversioned name ("spored-policy", CLIs up
+// to v0.161.0) or a versioned one ("spored-policy-v<N>", putSporedGrants's
+// inline fallback), and a self-hosted DNS updater's invoke grant
+// ("spored-dns-invoke-<8 hex>", DNSInvokePolicyName). These are the inline
+// policies teardown owns on that role. pkg/teardown deletes them alone with
+// the role, and keeps a role that carries any other inline policy
+// (spawn#1657), including the ones a launch naming the role with --iam-role
+// writes (CreateOrGetInstanceProfile: spawn-inline-policy and the like),
+// which carry what its user asked for.
 func IsSporedRoleInlinePolicyName(name string) bool {
 	if name == sporedRolePolicyBase {
 		return true
@@ -136,6 +140,29 @@ func IsSporedRoleInlinePolicyName(name string) bool {
 		}
 	}
 	return true
+}
+
+// IsSporedRoleManagedPolicyARN reports whether arn is a managed policy that
+// spawn's own setup of spored-instance-role attaches (SetupSporedIAMRole):
+// a spored policy at the spore-host path ("spored-policy-v<N>" and the other
+// spored bases, putSporedGrants), or the AWS managed
+// AmazonSSMManagedInstanceCore (ensureSSMManagedPolicy), in any partition.
+// They are the only managed policies spawn has ever attached to that role
+// (the SSM core since spawn#77, the spored policies since spawn#1573).
+// pkg/teardown detaches them alone with the role, and keeps a role that has
+// any other attached (spawn#1657): a user's, which detaching would take from
+// whatever else uses the role.
+func IsSporedRoleManagedPolicyARN(arn string) bool {
+	if isSporedManagedPolicyARN(arn) {
+		return true
+	}
+	// arn:<partition>:iam::aws:policy/AmazonSSMManagedInstanceCore
+	rest, ok := strings.CutPrefix(arn, "arn:")
+	if !ok {
+		return false
+	}
+	partition, rest, ok := strings.Cut(rest, ":")
+	return ok && partition != "" && rest == strings.TrimPrefix(ssmManagedInstanceCoreARN, "arn:aws:")
 }
 
 // versionedPolicyName is base's policy name at schema.

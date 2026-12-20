@@ -113,6 +113,8 @@ PARAM_MAP = \
 	LaunchConfigs:LAUNCH_CONFIGS \
 	AccountIdle:ACCOUNT_IDLE \
 	CalqueIdle:CALQUE_IDLE \
+	AccountIdleReapConfirmed:ACCOUNT_IDLE_REAP_CONFIRMED \
+	CalqueIdleReapConfirmed:CALQUE_IDLE_REAP_CONFIRMED \
 	AccountIdleGrace:ACCOUNT_IDLE_GRACE \
 	EmptyBuckets:EMPTY_BUCKETS \
 	InstanceEvents:INSTANCE_EVENTS \
@@ -224,7 +226,7 @@ deploy: build
 	@# off — but never NotifyUrl, which is a Slack webhook secret. These are read
 	@# back from the MERGED file, so this shows what will actually be sent rather
 	@# than what this Makefile happens to default to.
-	@awk -F': ' '/^(DryRun|ScanSelf|DnsSweep|DnsExpire|DnsLeaseExpire|NetResources|SpotRequests|ElasticIps|EmptyBuckets|InstanceEvents|InstanceRoles|PoolQueues|ScheduleParams|LaunchConfigs|AccountIdle|CalqueIdle|AccountIdleGrace|AlarmsEnabled|DnsZoneId|DnsDomain|DnsExtraZoneIds|AlarmTopicArn|MaxAge|TtlGrace|Schedule|Version):/ \
+	@awk -F': ' '/^(DryRun|ScanSelf|DnsSweep|DnsExpire|DnsLeaseExpire|NetResources|SpotRequests|ElasticIps|EmptyBuckets|InstanceEvents|InstanceRoles|PoolQueues|ScheduleParams|LaunchConfigs|AccountIdle|CalqueIdle|AccountIdleReapConfirmed|CalqueIdleReapConfirmed|AccountIdleGrace|AlarmsEnabled|DnsZoneId|DnsDomain|DnsExtraZoneIds|AlarmTopicArn|MaxAge|TtlGrace|Schedule|Version):/ \
 		{ printf "  %s %s\n", $$1, $$2 }' $(PARAMS_FILE)
 	sam deploy \
 		--template-file template.yaml \

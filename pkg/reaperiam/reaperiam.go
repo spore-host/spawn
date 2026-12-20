@@ -66,10 +66,19 @@ var ManagedSSMTagCondition = map[string]map[string]string{
 	"StringEquals": {"ssm:resourceTag/spawn:managed": "true"},
 }
 
-// ManagedIAMTagCondition is the same rail for iam: actions (#1300): IAM's own
-// service key, for the same reason as ManagedSSMTagCondition.
+// ManagedIAMTagCondition is the same rail for iam: actions on a role (#1300):
+// IAM's own service key, which the Service Authorization Reference lists for
+// the role resource, for the same reason as ManagedSSMTagCondition.
 var ManagedIAMTagCondition = map[string]map[string]string{
 	"StringEquals": {"iam:ResourceTag/spawn:managed": "true"},
+}
+
+// ManagedProfileTagCondition is the rail for iam: actions on an instance
+// profile (spawn#1657): the global key, the only one the Service
+// Authorization Reference lists for the instance-profile resource and for
+// RemoveRoleFromInstanceProfile and DeleteInstanceProfile.
+var ManagedProfileTagCondition = map[string]map[string]string{
+	"StringEquals": {"aws:ResourceTag/spawn:managed": "true"},
 }
 
 // InstanceRoleARN and InstanceProfileARN are the only IAM resources the reaper
@@ -366,14 +375,10 @@ func ScanSelfStatements() []Statement {
 			// and by tag to ones spawn marked spawn:managed=true. So the shared
 			// spored-instance-role, the reaper's own role and every role a user
 			// made are denied by IAM, not merely skipped by code.
-			//
-			// RemoveRoleFromInstanceProfile appears here and in the profile
-			// statement below. Its resource is the instance profile; granting
-			// it on the role too, under the same rails, costs nothing and keeps
-			// the sweep working if IAM also authorizes it against the role.
+			// RemoveRoleFromInstanceProfile is the profile statement's: IAM
+			// authorizes it against the instance profile only.
 			Effect: "Allow",
 			Action: []string{
-				"iam:RemoveRoleFromInstanceProfile",
 				"iam:DeleteRolePolicy",
 				"iam:DetachRolePolicy",
 				"iam:DeleteRole",
@@ -388,7 +393,7 @@ func ScanSelfStatements() []Statement {
 				"iam:DeleteInstanceProfile",
 			},
 			Resource:  InstanceProfileARN,
-			Condition: ManagedIAMTagCondition,
+			Condition: ManagedProfileTagCondition,
 		},
 		{
 			// The abandoned-pool sweep (#1351, pkg/poolqueue). ListQueues has
@@ -576,7 +581,8 @@ func AccountIdleStatements() []Statement {
 		{
 			// The names of spored-instance-role's inline policies, never a
 			// document: its re-check, in either mode, keeps a role that
-			// carries one spawn did not write (pkg/teardown, spawn#1657).
+			// carries one teardown does not own (pkg/teardown, spawn#1657).
+			// Its managed policies are read by the IAM metadata grant above.
 			Effect:   "Allow",
 			Action:   []string{"iam:ListRolePolicies"},
 			Resource: SporedRoleARN,
@@ -640,6 +646,11 @@ var (
 	CalqueIAMTagCondition = map[string]map[string]string{
 		"StringEquals": {"iam:ResourceTag/spore-host:managed-by": "calque"},
 	}
+	// CalqueProfileTagCondition is calque's rail on an instance profile: the
+	// global key, as ManagedProfileTagCondition is spawn's.
+	CalqueProfileTagCondition = map[string]map[string]string{
+		"StringEquals": {"aws:ResourceTag/spore-host:managed-by": "calque"},
+	}
 	CalqueEC2TagCondition = map[string]map[string]string{
 		"StringEquals": {"ec2:ResourceTag/spore-host:managed-by": "calque"},
 	}
@@ -670,12 +681,12 @@ var (
 // footprint's guard allows.
 //
 // Every delete is on a rail, by tag or by name: spawn's on
-// ec2:ResourceTag/spawn:managed=true or iam:ResourceTag/spawn:managed=true,
-// or spawn's own policy names; calque's on spore-host:managed-by=calque and
-// calque's names. Nothing here can delete the boundary, the user lifecycle
-// policy, a managed policy tagged spore-host:permanent=true or
-// spore-host:role=service, a volume, an AMI, a snapshot, an S3 object, a
-// user's role, or a resource of any other tool.
+// spawn:managed=true (ec2:ResourceTag on EC2, iam:ResourceTag on a role,
+// aws:ResourceTag on an instance profile), or spawn's own policy names;
+// calque's on spore-host:managed-by=calque and calque's names. Nothing here
+// can delete the boundary, the user lifecycle policy, a managed policy tagged
+// spore-host:permanent=true or spore-host:role=service, a volume, an AMI, a
+// snapshot, an S3 object, a user's role, or a resource of any other tool.
 //
 // spawn's rail and its code's guard are two tags, and both must hold: IAM
 // allows the delete only on spawn:managed=true, which every spawn creator
@@ -741,7 +752,7 @@ func AccountIdleReapStatements() []Statement {
 			Effect:    "Allow",
 			Action:    []string{"iam:RemoveRoleFromInstanceProfile", "iam:DeleteInstanceProfile"},
 			Resource:  SporedProfileARN,
-			Condition: ManagedIAMTagCondition,
+			Condition: ManagedProfileTagCondition,
 		},
 		{
 			// spawn's managed policies, once no role holds them (IAM refuses
@@ -786,7 +797,7 @@ func AccountIdleReapStatements() []Statement {
 			Effect:    "Allow",
 			Action:    []string{"iam:RemoveRoleFromInstanceProfile", "iam:DeleteInstanceProfile"},
 			Resource:  CalqueProfileARN,
-			Condition: CalqueIAMTagCondition,
+			Condition: CalqueProfileTagCondition,
 		},
 		{
 			// calque's queues (calque-pool-*, calque-fleet-*), once idle.

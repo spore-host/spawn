@@ -320,7 +320,7 @@ func TestASharedRoleWithAUsersInlinePolicyIsKeptWhole(t *testing.T) {
 			a.inline[instancerole.SharedRoleName] = append(a.inline[instancerole.SharedRoleName], "microbiome-demo-ec2-describe", "omics-demo-ec2")
 			got := runShared(t, a, mode, NewAccountIdle, "", nil)
 			prof := got[sharedProfileARN]
-			want := "at the re-check: its role spored-instance-role: it carries inline policy microbiome-demo-ec2-describe, which spawn did not write: remove it, or delete the role by hand"
+			want := "at the re-check: its role spored-instance-role: it carries inline policy microbiome-demo-ec2-describe, which teardown does not own: remove it, or delete the role by hand"
 			if prof.Outcome != footprint.OutcomeRefused || prof.Reason != want || prof.Err != nil {
 				t.Errorf("profile: %s %q %v, want refused %q", prof.Outcome, prof.Reason, prof.Err, want)
 			}
@@ -334,6 +334,46 @@ func TestASharedRoleWithAUsersInlinePolicyIsKeptWhole(t *testing.T) {
 	}
 }
 
+// A managed policy on the shared role that spawn's setup does not attach (a
+// user's own, or an AWS one they chose) keeps the role and its profile, like
+// a user's inline policy, with the policy's ARN, in New and NewAccountIdle,
+// in report and reap: detaching it would take it from whatever else uses the
+// role. Before, it was detached and the role deleted.
+func TestASharedRoleWithAUsersManagedPolicyIsKeptWhole(t *testing.T) {
+	for _, foreign := range []string{
+		"arn:aws:iam::" + acct + ":policy/team-s3-read",
+		"arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy",
+	} {
+		for _, newD := range []struct {
+			name string
+			f    func(aws.Config, Options) footprint.ByType
+		}{{"New", New}, {"NewAccountIdle", NewAccountIdle}} {
+			for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+				t.Run(foreign[strings.LastIndex(foreign, "/")+1:]+"/"+newD.name+"/"+string(mode), func(t *testing.T) {
+					a := newIAMAccount()
+					a.attached[instancerole.SharedRoleName] = append(a.attached[instancerole.SharedRoleName], foreign)
+					got := runShared(t, a, mode, newD.f, "", nil)
+					prof := got[sharedProfileARN]
+					want := "at the re-check: its role spored-instance-role: it has managed policy " + foreign +
+						" attached, which teardown does not own: detach it, or delete the role by hand"
+					if prof.Outcome != footprint.OutcomeRefused || prof.Reason != want || prof.Err != nil {
+						t.Errorf("profile: %s %q %v, want refused %q", prof.Outcome, prof.Reason, prof.Err, want)
+					}
+					if r := got[sharedRoleARN]; r.Outcome != footprint.OutcomeSkipped {
+						t.Errorf("role: %s (%s), want skipped behind its profile", r.Outcome, r.Reason)
+					}
+					if w := a.writes(); len(w) != 0 {
+						t.Errorf("changes made: %v", w)
+					}
+					if !slices.Contains(a.attached[instancerole.SharedRoleName], foreign) || !a.roles[instancerole.SharedRoleName] {
+						t.Errorf("the user's policy or the role is gone: %v", a.attached[instancerole.SharedRoleName])
+					}
+				})
+			}
+		}
+	}
+}
+
 // The role's own re-check refuses a user's inline policy too, with its name,
 // when no profile of the plan is in front of it.
 func TestTheSharedRolesRecheckNamesAUsersInlinePolicy(t *testing.T) {
@@ -342,7 +382,7 @@ func TestTheSharedRolesRecheckNamesAUsersInlinePolicy(t *testing.T) {
 	a.inline[instancerole.SharedRoleName] = append(a.inline[instancerole.SharedRoleName], "omics-demo-ec2")
 	got := runShared(t, a, footprint.ModeReap, NewAccountIdle, "", nil)
 	r := got[sharedRoleARN]
-	want := "at the re-check: it carries inline policy omics-demo-ec2, which spawn did not write: remove it, or delete the role by hand"
+	want := "at the re-check: it carries inline policy omics-demo-ec2, which teardown does not own: remove it, or delete the role by hand"
 	if r.Outcome != footprint.OutcomeRefused || r.Reason != want {
 		t.Errorf("role: %s %q, want refused %q", r.Outcome, r.Reason, want)
 	}
@@ -398,7 +438,13 @@ func TestTheSharedRolesDeleteReadsBeforeItChangesAnything(t *testing.T) {
 		change: func(a *iamAccount) {
 			a.inline[instancerole.SharedRoleName] = append(a.inline[instancerole.SharedRoleName], "microbiome-demo-ec2-describe")
 		},
-		want: "at the delete: it carries inline policy microbiome-demo-ec2-describe, which spawn did not write: remove it, or delete the role by hand",
+		want: "at the delete: it carries inline policy microbiome-demo-ec2-describe, which teardown does not own: remove it, or delete the role by hand",
+	}, {
+		name: "a managed policy",
+		change: func(a *iamAccount) {
+			a.attached[instancerole.SharedRoleName] = append(a.attached[instancerole.SharedRoleName], "arn:aws:iam::"+acct+":policy/team-s3-read")
+		},
+		want: "at the delete: it has managed policy arn:aws:iam::" + acct + ":policy/team-s3-read attached, which teardown does not own: detach it, or delete the role by hand",
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := newIAMAccount()
@@ -412,7 +458,8 @@ func TestTheSharedRolesDeleteReadsBeforeItChangesAnything(t *testing.T) {
 					t.Errorf("a change to the role: %s (%v)", w, a.writes())
 				}
 			}
-			if len(a.inline[instancerole.SharedRoleName]) < 2 || len(a.attached[instancerole.SharedRoleName]) != 3 {
+			if att := a.attached[instancerole.SharedRoleName]; len(a.inline[instancerole.SharedRoleName]) < 2 ||
+				!slices.Contains(att, permanentPolicy) || !slices.Contains(att, idlePolicy) || !slices.Contains(att, ssmPolicy) {
 				t.Errorf("the role was taken apart: inline %v attached %v", a.inline[instancerole.SharedRoleName], a.attached[instancerole.SharedRoleName])
 			}
 		})
@@ -420,19 +467,37 @@ func TestTheSharedRolesDeleteReadsBeforeItChangesAnything(t *testing.T) {
 }
 
 // The profile's delete reads its role again before its first change: a
-// user's inline policy that appeared on the role since the profile's
-// re-check keeps the profile, with the role still in it.
+// user's inline or managed policy that appeared on the role since the
+// profile's re-check keeps the profile, with the role still in it.
 func TestTheSharedProfilesDeleteReadsItsRoleFirst(t *testing.T) {
-	a := newIAMAccount()
-	got := runShared(t, a, footprint.ModeReap, NewAccountIdle, fs.TypeInstanceProfile, func() {
-		a.inline[instancerole.SharedRoleName] = append(a.inline[instancerole.SharedRoleName], "omics-demo-ec2")
-	})
-	p := got[sharedProfileARN]
-	want := "at the delete: its role spored-instance-role: it carries inline policy omics-demo-ec2, which spawn did not write: remove it, or delete the role by hand"
-	if p.Outcome != footprint.OutcomeRefused || p.Reason != want {
-		t.Errorf("profile: %s %q, want refused %q", p.Outcome, p.Reason, want)
-	}
-	if w := a.writes(); len(w) != 0 {
-		t.Errorf("changes made: %v", w)
+	team := "arn:aws:iam::" + acct + ":policy/team-s3-read"
+	for _, tc := range []struct {
+		name   string
+		change func(a *iamAccount)
+		want   string
+	}{{
+		name: "an inline policy",
+		change: func(a *iamAccount) {
+			a.inline[instancerole.SharedRoleName] = append(a.inline[instancerole.SharedRoleName], "omics-demo-ec2")
+		},
+		want: "at the delete: its role spored-instance-role: it carries inline policy omics-demo-ec2, which teardown does not own: remove it, or delete the role by hand",
+	}, {
+		name: "a managed policy",
+		change: func(a *iamAccount) {
+			a.attached[instancerole.SharedRoleName] = append(a.attached[instancerole.SharedRoleName], team)
+		},
+		want: "at the delete: its role spored-instance-role: it has managed policy " + team + " attached, which teardown does not own: detach it, or delete the role by hand",
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newIAMAccount()
+			got := runShared(t, a, footprint.ModeReap, NewAccountIdle, fs.TypeInstanceProfile, func() { tc.change(a) })
+			p := got[sharedProfileARN]
+			if p.Outcome != footprint.OutcomeRefused || p.Reason != tc.want {
+				t.Errorf("profile: %s %q, want refused %q", p.Outcome, p.Reason, tc.want)
+			}
+			if w := a.writes(); len(w) != 0 {
+				t.Errorf("changes made: %v", w)
+			}
+		})
 	}
 }

@@ -362,11 +362,12 @@ Resources:
                 Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:instance-profile/spawn-instance-*'
               # The deletes: spawn-instance-* names only AND tagged
               # spawn:managed=true. spored-instance-role, this role and every
-              # role a user made are denied. iam:ResourceTag is IAM's own key,
-              # the service of these actions.
+              # role a user made are denied. On a role, iam:ResourceTag, IAM's
+              # own key; on an instance profile, aws:ResourceTag, the only key
+              # the Service Authorization Reference lists for it.
+              # RemoveRoleFromInstanceProfile is authorized on the profile only.
               - Effect: Allow
                 Action:
-                  - iam:RemoveRoleFromInstanceProfile
                   - iam:DeleteRolePolicy
                   - iam:DetachRolePolicy
                   - iam:DeleteRole
@@ -381,7 +382,7 @@ Resources:
                 Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:instance-profile/spawn-instance-*'
                 Condition:
                   StringEquals:
-                    iam:ResourceTag/spawn:managed: 'true'
+                    aws:ResourceTag/spawn:managed: 'true'
               # The abandoned-pool sweep (#1351): spawn-pool-<run id> SQS
               # queues of pools nobody drained, deleted under the reaper's
               # PoolQueues setting, and the specs their submitters staged.
@@ -503,8 +504,8 @@ Resources:
                   - iam:GetRolePolicy
                 Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:role/calque-*'
               # The names of spored-instance-role's inline policies, never a
-              # document: its re-check keeps a role carrying one spawn did not
-              # write (#1657).
+              # document: its re-check keeps a role carrying one teardown does
+              # not own (#1657).
               - Effect: Allow
                 Action:
                   - iam:ListRolePolicies
@@ -583,7 +584,7 @@ Resources:
                 Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:instance-profile/spored-instance-profile'
                 Condition:
                   StringEquals:
-                    iam:ResourceTag/spawn:managed: 'true'
+                    aws:ResourceTag/spawn:managed: 'true'
               # spawn's versioned managed policies (spored-*), once nothing holds
               # them; by name. Never the boundary or the user lifecycle policy
               # beside them at /spore-host/: denied explicitly (#1664).
@@ -633,7 +634,7 @@ Resources:
                 Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:instance-profile/calque-*'
                 Condition:
                   StringEquals:
-                    iam:ResourceTag/spore-host:managed-by: calque
+                    aws:ResourceTag/spore-host:managed-by: calque
               # calque's queues, on calque's tag (SQS's tags are the global key).
               - Effect: Allow
                 Action:
