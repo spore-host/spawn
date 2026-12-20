@@ -106,9 +106,13 @@
 // orphan path reads them, and the per-task rule is applied to what they say
 // then (pairAtDelete). A launch that stamped the profile since the re-check
 // keeps the pair, refused as left for now; one whose role has gone since is
-// decided by the orphan rule. What remains is a launch that stamps the
-// profile after that read and before the delete calls: it fails, or comes up
-// without credentials, loudly.
+// decided by the orphan rule. At the profile's step the profile is read once
+// more, right before its role is taken out, and a stamp then keeps the pair
+// too (deleteProfileAndRoles), so no other call comes between that read and
+// the first change; at the role's, the role's profiles are listed after it.
+// What remains is a launch that stamps the profile after that last read and
+// before the delete calls: it fails, or comes up without credentials,
+// loudly.
 //
 // # A policy and the roles that hold it
 //
@@ -1040,7 +1044,11 @@ func (d *deleter) deleteProfile(ctx context.Context, r footprint.Resource, s see
 // it. The roles stay: each is its own row of the plan, after the profile.
 // Every error is returned, so that a profile left holding a role is not
 // reported deleted. The shared profile is refused first, with nothing
-// changed, when the shared role in it would be (sharedPairKept).
+// changed, when the shared role in it would be (sharedPairKept). A per-task
+// profile is refused as left for now, with nothing changed, when the read
+// of it here, the last before its role is taken out, shows a launch's stamp
+// the per-task rule keeps it for (instancerole.ProfileStampKeeps): one
+// written since pairAtDelete read the profile (spawn#1749).
 func (d *deleter) deleteProfileAndRoles(ctx context.Context, ic *iam.Client, name string) error {
 	got, err := ic.GetInstanceProfile(ctx, &iam.GetInstanceProfileInput{InstanceProfileName: aws.String(name)})
 	switch {
@@ -1048,6 +1056,17 @@ func (d *deleter) deleteProfileAndRoles(ctx context.Context, ic *iam.Client, nam
 		return notFound("instance profile " + name)
 	case err != nil:
 		return err
+	case got.InstanceProfile == nil:
+		return errors.New("get instance profile: empty response")
+	}
+	if instancerole.IsCandidate(name) {
+		tags := map[string]string{}
+		for _, t := range got.InstanceProfile.Tags {
+			tags[aws.ToString(t.Key)] = aws.ToString(t.Value)
+		}
+		if why, _ := instancerole.ProfileStampKeeps(tags, d.opts.Now()); why != "" {
+			return footprint.Refuse(why)
+		}
 	}
 	var roles []string
 	for _, role := range got.InstanceProfile.Roles {

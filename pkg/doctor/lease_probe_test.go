@@ -256,7 +256,8 @@ func TestLeaseUnavailableSaysLaunchesAreNotFenced(t *testing.T) {
 
 // spawn#1682: a refusal that attaching the policy cannot lift (an AWS
 // Organizations policy, an explicit deny, a boundary, a session or endpoint
-// policy, credentials AWS rejects) says what refused it, by what AWS's
+// policy, credentials AWS rejects, everywhere or in that region alone) says
+// what refused it, by what AWS's
 // message says, and does not send anyone to attach the policy. A refusal for
 // want of any allowing policy, what the policy is for, still does.
 func TestLeaseUnavailableSaysWhatAPolicyCannotLift(t *testing.T) {
@@ -278,11 +279,16 @@ func TestLeaseUnavailableSaysWhatAPolicyCannotLift(t *testing.T) {
 		{"an RCP's explicit deny", denied("with an explicit deny in a resource control policy"), "AWS Organizations policy"},
 		{"an identity policy's explicit deny", denied("with an explicit deny in an identity-based policy"), "explicit deny"},
 		{"a boundary's explicit deny", denied("with an explicit deny in a permissions boundary"), "explicit deny"},
+		{"an endpoint policy's explicit deny", denied("with an explicit deny in a VPC endpoint policy"), "or a VPC endpoint policy), which no allow overrides"},
 		{"no boundary allows it", denied("because no permissions boundary allows the dynamodb:UpdateItem action"), "permissions boundary does not allow"},
 		{"no session policy allows it", denied("because no session policy allows the dynamodb:UpdateItem action"), "session policy"},
 		{"no endpoint policy allows it", denied("because no VPC endpoint policy allows the dynamodb:UpdateItem action"), "VPC endpoint"},
 		{"expired credentials", &smithy.GenericAPIError{Code: "ExpiredTokenException", Message: "The security token included in the request is expired"},
-			"rejected these credentials"},
+			"AWS rejected these credentials themselves (expired"},
+		{"credentials the region does not know", &smithy.GenericAPIError{Code: "UnrecognizedClientException", Message: "The security token included in the request is invalid."},
+			"this region rejected these credentials themselves: it does not know them, which no policy fixes. It may be an opt-in region"},
+		{"a key the region does not know", &smithy.GenericAPIError{Code: "InvalidClientTokenId", Message: "The security token included in the request is invalid."},
+			"session token from the global STS endpoint"},
 		{"no identity policy allows it", denied("because no identity-based policy allows the dynamodb:UpdateItem action"), ""},
 	} {
 		t.Run(c.what, func(t *testing.T) {

@@ -69,12 +69,15 @@
 // (spawn#1672). A refusal is the identity's: it is kept by credentials and
 // table, as a mark is cached, so one identity's refusal never stops another
 // identity's marks in the same process (the CLI's credentials and a member
-// account's, say; spawn#1682). Credentials AWS does not accept at all
-// (expired, invalid, or not known to it: credentialRejection) are not asked
-// about again at any table of that partition, which would reject them as
-// well; only the partition's, since a table in another partition rejects
-// even credentials that work in their own. A table it could not reach is
-// not asked about again for unreachableFor (below). What a user does see is
+// account's, say; spawn#1682). Credentials AWS rejects outright (an expired
+// session, or a request not signed as their key signs:
+// partitionWideRejections) are not asked about again at any table of that
+// partition, which would reject them as well. Credentials one region does not
+// know (regionRejections: an opt-in region the account has not enabled, a
+// global-STS session token in an opt-in region, another partition's keys) are
+// refused by that table alone, as a refusal is: they may work in every other
+// region. A table it could not reach is not asked about again for
+// unreachableFor (below). What a user does see is
 // a long wait, and its end: when a teardown really holds the lease, a mark
 // waits (up to lifecycle's 10 minutes), after waitNotice it says why on
 // stderr, and if the teardown still holds it then, the command fails with
@@ -127,7 +130,13 @@
 // global scope tried. The ARN comes first because it is the credentials'
 // own: a config's region may be a default the caller set for signing
 // (cmd/sweep_role.go sets us-east-1 for IAM), which says nothing of them
-// (spawn#1682). Regional scopes are marked as anywhere else.
+// (spawn#1682). It is known only when sts:GetCallerIdentity answered, asked
+// with the config as it is, or an earlier mark of the same credentials in
+// this process cached it: us-east-1's STS does not know GovCloud keys, so
+// with a us-east-1 config and nothing cached the config's region rules and
+// the global scope is tried. Its table then answers UnrecognizedClient, a
+// rejection by that table alone (regionRejections), and GovCloud is marked
+// as before. Regional scopes are marked as anywhere else.
 package lifecyclemark
 
 import (
@@ -186,10 +195,11 @@ func GlobalReachable(region string) bool {
 // reached: from the caller's ARN partition when it is known, else from
 // cfgRegion when it is set, else from the mark's regional scopes (a GovCloud
 // user with no default region still marks a us-gov-* region). The ARN is the
-// credentials' own; cfgRegion may be a default a caller set to sign with
-// (spawn#1682). With none of them it is tried: a refusal then refuses only
-// ControlRegion's table, and a rejection of the credentials only the aws
-// partition's tables.
+// credentials' own, when the caller resolved it (marker.caller); cfgRegion
+// may be a default a caller set to sign with (spawn#1682). With none of them
+// it is tried: a refusal, or a region's rejection of the credentials
+// (another partition's keys), then refuses only ControlRegion's table, and
+// an outright rejection only the aws partition's tables.
 func globalReachable(cfgRegion string, scopes []string, arnPartition string) bool {
 	if arnPartition != "" {
 		return arnPartition == "aws"
@@ -369,11 +379,12 @@ type marker struct {
 	sleep  func(ctx context.Context, d time.Duration) error
 	// refused: the tables an identity was refused, by credentials and table
 	// region (who|region, as marked is keyed); none is asked again with
-	// those credentials this process (spawn#1682). rejected: the partitions
-	// whose tables rejected an identity's credentials (who|partition, or
-	// who|* when the failure named no table: credentialRejection); none of
-	// their tables is asked again with them. refusedAll: no table is, by any
-	// credentials (a test binary).
+	// those credentials this process (spawn#1682). A rejection by the
+	// answering region alone (regionRejections) is kept here too. rejected:
+	// the partitions whose tables rejected an identity's credentials outright
+	// (who|partition: partitionWideRejections), or who|* when a refusal or
+	// rejection named no table; none of their tables is asked again with
+	// them. refusedAll: no table is, by any credentials (a test binary).
 	refused    map[string]bool
 	rejected   map[string]bool
 	refusedAll bool
@@ -911,9 +922,10 @@ func (m *marker) skippedLocked(who, region string, now time.Time) bool {
 // or table) by who's credentials: nothing the user sees, one diagnostic log
 // line per credentials, kind of failure and table region per process
 // (failureLine), no more marks of that table with those credentials after a
-// refusal, nor of any table of its partition after a rejection of the
-// credentials themselves (credentialRejection), and none of that table for
-// unreachableFor after it could not be reached. A teardown that made the
+// refusal or a rejection by its region alone (regionRejections), nor of any
+// table of its partition after an outright rejection of the credentials
+// (partitionWideRejections), and none of that table for unreachableFor after
+// it could not be reached. A teardown that made the
 // mark give up is the error it returns, for the caller to refuse its create
 // with; any other kind is nil, other tables are still marked, and the create
 // goes on.
@@ -929,14 +941,18 @@ func (m *marker) fail(who, scope string, err error) error {
 		region = tableRegion(scope)
 	}
 	kind := failureKind(err)
+	_, wide := credentialRejection(err)
 	switch {
 	case (kind == failRejected || kind == failRefusal) && region == "":
 		// Names no table: these credentials ask no table again.
 		m.rejected[who+"|*"] = true
-	case kind == failRejected && partitionOf(region) != "":
+	case kind == failRejected && wide && partitionOf(region) != "":
 		m.rejected[who+"|"+partitionOf(region)] = true
 	case kind == failRejected, kind == failRefusal:
-		// A rejection by a table whose region names no partition is that
+		// A refusal; a rejection by this region alone (regionRejections:
+		// an opt-in region not enabled, a global-STS token in an opt-in
+		// region), which says nothing of any other region; or an outright
+		// rejection by a table whose region names no partition: that
 		// table's alone.
 		m.refused[who+"|"+region] = true
 	case kind == failUnreachable && region != "":
@@ -961,8 +977,9 @@ func (m *marker) fail(who, scope string, err error) error {
 // region.
 const (
 	failRefusal = "refusal" // this identity may not use the table (isRefusal, and not failRejected)
-	// failRejected: AWS does not accept the credentials at all
-	// (credentialRejection); no table of the partition is asked again.
+	// failRejected: AWS does not accept the credentials (credentialRejection):
+	// no table of the partition is asked again after an outright rejection,
+	// and no more than the one table after a region's own.
 	failRejected = "rejected"
 	failTeardown = "teardown" // a teardown held the lease all through the wait
 	failClosing  = "closing"  // the table was being deleted all through the wait
@@ -978,7 +995,7 @@ func failureKind(err error) string {
 	var we *lifecycle.WaitError
 	var ue *unreachableError
 	switch {
-	case credentialRejection(err) != "":
+	case rejectedBy(err):
 		return failRejected
 	case isRefusal(err):
 		return failRefusal
@@ -1033,6 +1050,15 @@ func failureLine(kind, scope string, err error) string {
 			"to this identity's group or role. `spawn doctor` checks it.",
 			where(scope), table, err, strings.Join(RequiredActions, ", "), TableARNPattern, UserPolicy)
 	case failRejected:
+		code, wide := credentialRejection(err)
+		if !wide {
+			return fmt.Sprintf("lifecyclemark: could not mark spawn active in %s: the region does not know these credentials (%s): %v. "+
+				"No permission fixes that: it may be an opt-in region this account has not enabled, the credentials may carry a "+
+				"session token from the global STS endpoint, which opt-in regions do not accept, or they may be another partition's. "+
+				"This process does not ask that table again with them, so what it creates there with them is not recorded in the "+
+				"lease, and not fenced from a teardown; other regions are still marked. (%s)",
+				where(scope), code, err, table)
+		}
 		in := "that table"
 		switch p := partitionOf(tableRegion(scope)); {
 		case scope == "":
@@ -1041,10 +1067,10 @@ func failureLine(kind, scope string, err error) string {
 			in = "any table in the " + p + " partition"
 		}
 		return fmt.Sprintf("lifecyclemark: could not mark spawn active in %s: AWS rejected these credentials (%s): %v. "+
-			"No permission fixes that: they are expired, invalid, or not known there. This process does not ask %s with them again, "+
-			"so what it creates with them is not recorded in the lease, and not fenced from a teardown. Renew them (`aws login`, "+
-			"or your usual sign-in), or check that they are for this partition. (%s)",
-			where(scope), credentialRejection(err), err, in, table)
+			"No permission fixes that: they are expired, or their requests are not signed as their key signs. This process does "+
+			"not ask %s with them again, so what it creates with them is not recorded in the lease, and not fenced from a "+
+			"teardown. Renew them (`aws login`, or your usual sign-in). (%s)",
+			where(scope), code, err, in, table)
 	case failTeardown:
 		return fmt.Sprintf("lifecyclemark: a teardown is running in %s right now: it holds spawn's lifecycle lease (%s, heartbeat %s), "+
 			"and this mark gave up after waiting %s. The create is refused, as that teardown may delete %s; "+
@@ -1072,7 +1098,7 @@ func failureLine(kind, scope string, err error) string {
 // all (rather than a passing failure), so it is not asked again: an
 // AccessDenied, or a rejection of the credentials (credentialRejection).
 func isRefusal(err error) bool {
-	if credentialRejection(err) != "" {
+	if rejectedBy(err) {
 		return true
 	}
 	var ae smithy.APIError
@@ -1083,43 +1109,73 @@ func isRefusal(err error) bool {
 	return strings.Contains(s, "AccessDenied") || strings.Contains(s, "not authorized")
 }
 
-// credentialErrorCodes are the error codes with which AWS rejects a request's
-// credentials, rather than refusing the identity an action: the access key
-// is not known to the partition (UnrecognizedClient, as DynamoDB says it;
-// InvalidClientTokenId, as STS and the query APIs do), its session has
-// expired (ExpiredToken), or the request's signature is not one its key
-// makes (InvalidSignature, IncompleteSignature) or is missing
-// (MissingAuthenticationToken). Each is matched within the code, so the
-// Exception-suffixed form DynamoDB answers with counts.
-var credentialErrorCodes = []string{
-	"UnrecognizedClient", "InvalidClientTokenId", "ExpiredToken",
-	"InvalidSignature", "IncompleteSignature", "MissingAuthenticationToken",
-}
+// The error codes with which AWS rejects a request's credentials, rather
+// than refusing the identity an action, by how far the rejection reaches
+// (spawn#1682). Each is matched within the code, so the Exception-suffixed
+// form DynamoDB answers with counts.
+//
+// partitionWideRejections reject the credentials wherever their partition is
+// asked: the session has expired (ExpiredToken), or the request's signature
+// is not one its key makes (InvalidSignature, IncompleteSignature) or is
+// missing (MissingAuthenticationToken).
+//
+// regionRejections reject them in the region that answers, and say nothing
+// of any other: the access key or session token is not known there
+// (UnrecognizedClient, as DynamoDB says it; InvalidClientTokenId, as STS and
+// the query APIs do). Keys that work in us-east-1 get it from an opt-in
+// region the account has not enabled, a session token from the global STS
+// endpoint (a v1 token) gets it in an enabled opt-in region, and GovCloud
+// keys get it from us-east-1. A mark makes the regional scopes before the
+// global one (cmd/launch_sweep.go marks every region, then global), so
+// taking one of these for the whole partition would leave the rest of that
+// mark, and every later one, unfenced.
+var (
+	partitionWideRejections = []string{"ExpiredToken", "InvalidSignature", "IncompleteSignature", "MissingAuthenticationToken"}
+	regionRejections        = []string{"UnrecognizedClient", "InvalidClientTokenId"}
+)
 
 // credentialRejection is the error code with which AWS rejected err's
-// credentials (credentialErrorCodes), or "" when err is no such rejection.
-// Every table of the partition would reject them the same way, so a mark
-// asks none of them again; a table in another partition rejects even
-// credentials that work in their own (UnrecognizedClient, for GovCloud keys
-// in us-east-1), so it is the partition's tables only (spawn#1682).
-func credentialRejection(err error) string {
+// credentials, or "" when err is no such rejection, and whether it reaches
+// every table of the partition (partitionWideRejections) or only the
+// answering region's (regionRejections). An outright rejection reaches only
+// the partition's tables, never another partition's, which never knew the
+// credentials.
+func credentialRejection(err error) (code string, partitionWide bool) {
 	var ae smithy.APIError
 	if !errors.As(err, &ae) {
-		return ""
+		return "", false
 	}
-	code := ae.ErrorCode()
-	for _, c := range credentialErrorCodes {
+	code = ae.ErrorCode()
+	for _, c := range partitionWideRejections {
 		if strings.Contains(code, c) {
-			return code
+			return code, true
 		}
 	}
-	return ""
+	for _, c := range regionRejections {
+		if strings.Contains(code, c) {
+			return code, false
+		}
+	}
+	return "", false
+}
+
+// rejectedBy reports whether err is a rejection of its credentials, of
+// either reach (credentialRejection).
+func rejectedBy(err error) bool {
+	code, _ := credentialRejection(err)
+	return code != ""
 }
 
 // CredentialsRejected reports whether err, a mark's or Probe's, is AWS
-// rejecting the credentials themselves (expired, invalid, or not known to
-// the partition), which no policy fixes: for `spawn doctor`'s wording.
-func CredentialsRejected(err error) bool { return credentialRejection(err) != "" }
+// rejecting the credentials themselves, which no policy fixes, and whether
+// only the answering region rejects them (it does not know them: an opt-in
+// region not enabled, a global-STS session token in an opt-in region) rather
+// than every region of the partition (expired, or badly signed): for `spawn
+// doctor`'s wording.
+func CredentialsRejected(err error) (rejected, regionOnly bool) {
+	code, wide := credentialRejection(err)
+	return code != "", code != "" && !wide
+}
 
 // identity keys the cache: the credentials' access key ID, or "" (no cache)
 // when they cannot be read.

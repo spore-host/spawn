@@ -19,10 +19,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it in that gap came up on a profile whose role was being removed. Now,
   right before the profile's delete and right before the role's, the
   teardown reads the role and then the profile again, after the
-  instances, and applies the rule to what it finds. A stamp now inside
-  the grace keeps the pair ("left for now", not an error). A pair whose
-  role disappeared in that gap is judged by the orphaned-profile rule, and
-  the teardown never takes a role out of its profile.
+  instances, and applies the whole rule to what it finds. A stamp now
+  inside the grace keeps the pair ("left for now", not an error). Anything
+  else the rule keeps a pair for that has come up since the re-check (a
+  profile made again, the role in another profile, the role used) keeps
+  it as in use. A read that fails there fails the step, with nothing
+  deleted. The profile step checks the stamp once more on its last read of
+  the profile, right before it takes the role out, so no other call comes
+  between that read and the first change. A pair whose role disappeared in
+  that gap is judged by the orphaned-profile rule, and the teardown never
+  takes a role out of its profile.
 - **Lease marking is tracked per identity, and expired credentials no
   longer try every region** (#1682). These are fixes for processes that
   mark the lifecycle lease with more than one identity, or with dead
@@ -33,26 +39,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     account's. A refusal now applies only to the identity it was for, and
     it still covers just that one table.
   - **Credentials AWS rejects outright stop marking across their
-    partition.** That covers expired or unknown keys and bad signatures
-    (`ExpiredToken`, `UnrecognizedClient`, `InvalidClientTokenId`,
-    `InvalidSignature`, `IncompleteSignature`,
+    partition.** That covers expired sessions and bad or missing
+    signatures (`ExpiredToken`, `InvalidSignature`, `IncompleteSignature`,
     `MissingAuthenticationToken`). After one table rejects them, no other
     table in the same partition is asked again with them. Tables in other
-    partitions are still tried: us-east-1 rejects GovCloud keys that work
-    in GovCloud. The diagnostic line now says to renew the credentials,
-    rather than to attach a policy.
+    partitions are still tried. The diagnostic line now says to renew the
+    credentials, rather than to attach a policy.
+  - **Credentials one region doesn't know skip only that region's table**
+    (`UnrecognizedClient`, `InvalidClientTokenId`), as a refusal does.
+    Keys that work in us-east-1 get these from an opt-in region the
+    account hasn't enabled, a global-STS session token gets them in an
+    enabled opt-in region, and us-east-1 answers GovCloud keys with them.
+    So a launch whose ap-east-1 table answers that way still marks
+    us-west-2 and the global scope in the same mark. The diagnostic line
+    says the region rejected the credentials, and names those causes.
   - **The diagnostic log has one line per table**, for each identity.
-  - **GovCloud credentials with a default `us-east-1` region no longer
-    send the global mark to us-east-1.** When the caller's ARN shows the
-    partition, it now wins over the configured region. `cmd/sweep_role.go`
-    sets that region only so it can sign IAM calls.
+  - **The caller's ARN now decides the partition before the configured
+    region, when the ARN is known.** `cmd/sweep_role.go` sets `us-east-1`
+    only so it can sign IAM calls, and that region says nothing about the
+    credentials. The ARN is known when `sts:GetCallerIdentity` answers
+    with the config as it is, or from an earlier mark of the same
+    credentials in this process, such as a launch in a GovCloud region.
+    us-east-1's STS rejects GovCloud keys, so with a `us-east-1` config and
+    nothing cached, the global mark still goes to us-east-1. That table
+    then refuses the credentials for itself alone (above), and GovCloud is
+    still marked.
 - **`spawn doctor`'s idle-teardown check gives advice that can work**
   (#1682):
   - If the lease table is refused by something a policy can't override,
     doctor now names it instead of saying to attach
     `spore-host/spawn-user-lifecycle`. That means an SCP or RCP, an
-    explicit deny, a permissions boundary, a session policy or a VPC
-    endpoint policy, or credentials AWS rejects.
+    explicit deny (including one in a VPC endpoint policy), a permissions
+    boundary, a session policy or a VPC endpoint policy, or credentials
+    AWS rejects. For credentials the region doesn't know, doctor names the
+    likely causes: an opt-in region that isn't enabled, a global-STS
+    session token, or another partition's keys.
   - In spore.host's infra account, the check now says "not used" even when
     no region is set.
   - If you can write the us-east-1 table but haven't launched in your

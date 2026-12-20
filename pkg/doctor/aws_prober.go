@@ -655,8 +655,14 @@ func leaseUnavailable(acct, principal string, err error) error {
 // boundary, a session policy or a VPC endpoint policy caps every policy in
 // the account, so attaching one lifts none of them.
 func denyCause(err error) string {
-	if lifecyclemark.CredentialsRejected(err) {
-		return "AWS rejected these credentials themselves (expired, invalid, or not known in this partition), which no policy " +
+	switch rejected, regionOnly := lifecyclemark.CredentialsRejected(err); {
+	case regionOnly:
+		return "this region rejected these credentials themselves: it does not know them, which no policy fixes. It may be an " +
+			"opt-in region this account has not enabled (enable it, or use another region), the credentials may carry a " +
+			"session token from the global STS endpoint, which opt-in regions do not accept (get them from a regional STS " +
+			"endpoint), or they may be another partition's"
+	case rejected:
+		return "AWS rejected these credentials themselves (expired, or not signed as their key signs), which no policy " +
 			"fixes: renew them (`aws login`, or your usual sign-in), then run `spawn doctor` again"
 	}
 	actions := strings.Join(lifecyclemark.UserActions(), ", ") + " on " + lifecyclemark.TableARNPattern
@@ -667,8 +673,9 @@ func denyCause(err error) string {
 			"this account can override: an administrator of the organization must allow " + actions + " for this account " +
 			"and region"
 	case strings.Contains(s, "explicit deny"):
-		return "it is refused by an explicit deny (in an identity-based or resource-based policy, a permissions boundary " +
-			"or a session policy), which no allow overrides: whoever manages that deny must lift it for " + actions
+		return "it is refused by an explicit deny (in an identity-based or resource-based policy, a permissions boundary, " +
+			"a session policy or a VPC endpoint policy), which no allow overrides: whoever manages that deny must lift it " +
+			"for " + actions
 	case strings.Contains(s, "no permissions boundary allows"):
 		return "this identity's permissions boundary does not allow it, and a boundary caps every policy attached: whoever " +
 			"manages the boundary must allow " + actions

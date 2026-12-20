@@ -104,6 +104,14 @@ type account struct {
 	// before runs, under the lock, before the call it is keyed by
 	// ("IAM.DeleteInstanceProfile"): what changes in the account just then.
 	before map[string]func()
+	// errOn is what the call it is keyed by ("IAM.GetRole") answers with,
+	// once a test or a before hook sets it: a read that fails.
+	errOn map[string]error
+	// otherProfiles are the instance profiles, besides its same-name one,
+	// ListInstanceProfilesForRole lists a role in; roleLastUsed is when IAM
+	// last saw the roles used (zero: long ago).
+	otherProfiles []string
+	roleLastUsed  time.Time
 	// slept are the deleter's waits.
 	slept []time.Duration
 }
@@ -112,6 +120,7 @@ func newAccount() *account {
 	return &account{gone: map[string]bool{}, tags: map[string]map[string]string{}, eniOn: map[string]bool{},
 		extraSG: map[string]string{"sg-idle": "spawn-mpi-x"}, instances: map[string]string{}, proxies: map[string]bool{},
 		attached: map[string]map[string]bool{}, lagging: map[string][]int{}, outOfProfile: map[string]bool{}, before: map[string]func(){},
+		errOn:   map[string]error{},
 		workers: poolqueue.InUse{Profiles: map[string]bool{}, RunIDs: map[string]bool{}, Regions: map[string]bool{"us-east-1": true}}}
 }
 
@@ -171,6 +180,9 @@ func (a *account) answer(service, op string, in any) (any, error) {
 	if f := a.before[service+"."+op]; f != nil {
 		f()
 	}
+	if err := a.errOn[service+"."+op]; err != nil {
+		return nil, err
+	}
 	noSuch := &iamtypes.NoSuchEntityException{Message: aws.String("gone (fake)")}
 	switch service + "." + op {
 	case "IAM.GetRole":
@@ -178,8 +190,12 @@ func (a *account) answer(service, op string, in any) (any, error) {
 		if a.gone["role/"+n] {
 			return nil, noSuch
 		}
+		used := long
+		if !a.roleLastUsed.IsZero() {
+			used = a.roleLastUsed
+		}
 		return &iam.GetRoleOutput{Role: &iamtypes.Role{RoleName: aws.String(n), CreateDate: aws.Time(long),
-			RoleLastUsed: &iamtypes.RoleLastUsed{LastUsedDate: aws.Time(long)}, Tags: iamT(a.liveTags(n))}}, nil
+			RoleLastUsed: &iamtypes.RoleLastUsed{LastUsedDate: aws.Time(used)}, Tags: iamT(a.liveTags(n))}}, nil
 	case "IAM.GetInstanceProfile":
 		n := aws.ToString(in.(*iam.GetInstanceProfileInput).InstanceProfileName)
 		if a.gone["profile/"+n] {
@@ -197,10 +213,14 @@ func (a *account) answer(service, op string, in any) (any, error) {
 			CreateDate: aws.Time(created), Tags: iamT(a.liveTags(n)), Roles: roles}}, nil
 	case "IAM.ListInstanceProfilesForRole":
 		n := aws.ToString(in.(*iam.ListInstanceProfilesForRoleInput).RoleName)
-		if a.gone["profile/"+n] {
-			return nil, nil
+		out := &iam.ListInstanceProfilesForRoleOutput{}
+		if !a.gone["profile/"+n] {
+			out.InstanceProfiles = append(out.InstanceProfiles, iamtypes.InstanceProfile{InstanceProfileName: aws.String(n)})
 		}
-		return &iam.ListInstanceProfilesForRoleOutput{InstanceProfiles: []iamtypes.InstanceProfile{{InstanceProfileName: aws.String(n)}}}, nil
+		for _, o := range a.otherProfiles {
+			out.InstanceProfiles = append(out.InstanceProfiles, iamtypes.InstanceProfile{InstanceProfileName: aws.String(o)})
+		}
+		return out, nil
 	case "IAM.RemoveRoleFromInstanceProfile":
 		a.outOfProfile[aws.ToString(in.(*iam.RemoveRoleFromInstanceProfileInput).RoleName)] = true
 	case "IAM.DeleteInstanceProfile":
@@ -228,7 +248,11 @@ func (a *account) answer(service, op string, in any) (any, error) {
 		d := in.(*iam.DetachRolePolicyInput)
 		a.detachFrom(aws.ToString(d.PolicyArn), aws.ToString(d.RoleName))
 	case "IAM.DeleteRole":
+		// IAM refuses to delete a role an instance profile holds.
 		n := aws.ToString(in.(*iam.DeleteRoleInput).RoleName)
+		if a.inProfile(n) && !a.gone["profile/"+n] {
+			return nil, &iamtypes.DeleteConflictException{Message: aws.String("must remove roles from instance profile first (fake)")}
+		}
 		a.gone["role/"+n] = true
 		a.detach(n)
 	case "IAM.GetPolicy":

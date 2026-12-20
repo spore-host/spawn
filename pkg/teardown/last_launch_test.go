@@ -8,6 +8,7 @@ import (
 
 	"github.com/spore-host/libs/footprint"
 
+	"github.com/spore-host/spawn/internal/sdkanswer"
 	"github.com/spore-host/spawn/pkg/instancerole"
 )
 
@@ -177,7 +178,13 @@ func TestThePairIsReadAgainRoleThenProfileRightBeforeItsDelete(t *testing.T) {
 			wantOutcome(t, c.arn, o[c.arn], footprint.OutcomeDeleted, "")
 			a.mu.Lock()
 			calls := slices.Clone(a.calls)
+			gone := a.gone["profile/spawn-instance-abc"] && a.gone["role/spawn-instance-abc"]
 			a.mu.Unlock()
+			if !gone {
+				// The role alone: its step deletes the profile with it, and
+				// IAM deletes no role a profile holds.
+				t.Errorf("the role and the profile are not both deleted: %v", calls)
+			}
 			if mark < 0 {
 				t.Fatalf("the delete did not read the instances again: %v", calls)
 			}
@@ -225,4 +232,102 @@ func TestAPairWhoseRoleGoesBeforeTheProfileDeleteIsDecidedAsAnOrphan(t *testing.
 			neverEmptied(t, a)
 		})
 	}
+}
+
+// Right before the pair's delete, a keep other than the stamp that has come
+// about since the re-check refuses it in use too (spawn#1749): a profile made
+// again since, so younger than the grace; the role put in another profile;
+// the role used. The rule is applied whole at the delete, not the stamp
+// alone.
+func TestAKeepThatComesAboutAfterTheReCheckRefusesThePairsDelete(t *testing.T) {
+	for _, c := range atTheDelete {
+		for _, k := range []struct {
+			what   string
+			change func(a *account)
+			why    string
+		}{
+			{"a profile made again", func(a *account) { a.profileCreated = now.Add(-time.Hour) }, instancerole.KeepProfileYoung},
+			{"another profile", func(a *account) { a.otherProfiles = []string{"spawn-instance-other"} }, instancerole.KeepOtherProfiles},
+			{"recent use", func(a *account) { a.roleLastUsed = now.Add(-time.Hour) }, instancerole.KeepRecentlyUsed},
+		} {
+			t.Run(c.what+"/"+k.what, func(t *testing.T) {
+				a := newAccount()
+				rs := c.plan(a)
+				d, _ := countingDeleter(t, a, 2, k.change)
+				act := execute(t, d, footprint.ModeReap, rs...)[c.arn]
+				if want := "at the delete: in use: " + k.why; act.Outcome != footprint.OutcomeRefused || act.Reason != want || act.Err != nil {
+					t.Errorf("%s: %s (%q, %v), want refused %q, with no error", c.arn, act.Outcome, act.Reason, act.Err, want)
+				}
+				noDeletes(t, a)
+			})
+		}
+	}
+}
+
+// A read the rule needs right before the pair's delete that fails fails the
+// step, with nothing deleted: the delete does not go by the re-check's read
+// instead (spawn#1749). At the profile's step the role and its profiles are
+// read only for the rule; at the role's, the role and the profile are (its
+// profiles are read before, for the instances that hold them).
+func TestAReadThatFailsRightBeforeThePairsDeleteFailsTheStep(t *testing.T) {
+	for _, c := range []struct {
+		what  string
+		plan  func(a *account) []footprint.Resource
+		arn   string
+		reads []string
+	}{
+		{"the pair", atTheDelete[0].plan, profileARN, []string{"IAM.GetRole", "IAM.ListInstanceProfilesForRole"}},
+		{"the role alone", atTheDelete[1].plan, roleARN, []string{"IAM.GetRole", "IAM.GetInstanceProfile"}},
+	} {
+		for _, read := range c.reads {
+			t.Run(c.what+"/"+read, func(t *testing.T) {
+				a := newAccount()
+				rs := c.plan(a)
+				d, _ := countingDeleter(t, a, 2, func(a *account) { a.errOn[read] = sdkanswer.Err("ServiceFailure") })
+				act := execute(t, d, footprint.ModeReap, rs...)[c.arn]
+				if act.Outcome != footprint.OutcomeFailed || act.Err == nil || !strings.Contains(act.Err.Error(), "ServiceFailure") {
+					t.Errorf("%s: %s (%q, %v), want failed with the read's error", c.arn, act.Outcome, act.Reason, act.Err)
+				}
+				noDeletes(t, a)
+			})
+		}
+	}
+}
+
+// A role that something else deleted between the role's re-check and its
+// delete is not found at the delete, not a failure (spawn#1749): what the
+// step was to delete is gone.
+func TestARoleGoneRightBeforeItsDeleteIsNotFound(t *testing.T) {
+	a := newAccount()
+	rs := atTheDelete[1].plan(a)
+	d, _ := countingDeleter(t, a, 2, func(a *account) {
+		a.before["IAM.GetRole"] = func() { a.gone["role/spawn-instance-abc"] = true }
+	})
+	act := execute(t, d, footprint.ModeReap, rs...)[roleARN]
+	if act.Outcome != footprint.OutcomeGone || act.Err != nil {
+		t.Errorf("the role: %s (%q, %v), want gone, with no error", act.Outcome, act.Reason, act.Err)
+	}
+	noDeletes(t, a)
+}
+
+// The profile is read once more, closest to taking its role out of it
+// (deleteProfileAndRoles), and a stamp a launch wrote after the rule's own
+// read of the profile refuses the delete there, as left for now, with
+// nothing changed (spawn#1749): between that read and the first change no
+// other call is made.
+func TestAStampWrittenAfterTheRulesReadIsSeenBeforeTheRoleIsTakenOut(t *testing.T) {
+	a := newAccount()
+	rs := atTheDelete[0].plan(a)
+	d, _ := countingDeleter(t, a, 2, func(a *account) {
+		// The rule reads the role, the profile and then the role's
+		// profiles: the launch stamps the profile at that last read.
+		a.before["IAM.ListInstanceProfilesForRole"] = func() { a.tags["spawn-instance-abc"] = stamped(now) }
+	})
+	act := execute(t, d, footprint.ModeReap, rs...)[profileARN]
+	want := "at the delete: " + instancerole.KeepProfileLaunchedPrefix + instancerole.LastLaunchTagKey + "=" +
+		instancerole.FormatLastLaunch(now) + "); left until " + instancerole.FormatLastLaunch(now.Add(instancerole.Grace))
+	if act.Outcome != footprint.OutcomeRefused || act.Reason != want || act.Err != nil {
+		t.Errorf("the profile: %s (%q, %v), want refused %q, with no error", act.Outcome, act.Reason, act.Err, want)
+	}
+	noDeletes(t, a)
 }
