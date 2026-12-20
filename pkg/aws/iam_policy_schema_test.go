@@ -763,3 +763,62 @@ func keys(m map[string]string) []string {
 	sort.Strings(out)
 	return out
 }
+
+// IsSporedRoleInlinePolicyName names exactly what spawn's own setup writes
+// inline on spored-instance-role (SetupSporedIAMRole), under the names its
+// writers use, and nothing a user or a --iam-role launch might have added
+// (spawn#1657).
+func TestIsSporedRoleInlinePolicyName(t *testing.T) {
+	for _, name := range []string{
+		sporedRolePolicyBase,
+		versionedPolicyName(sporedRolePolicyBase, 1),
+		versionedPolicyName(sporedRolePolicyBase, sporedPolicySchema),
+		DNSInvokePolicyName("arn:aws:lambda:us-east-1:123456789012:function:dns"),
+	} {
+		if !IsSporedRoleInlinePolicyName(name) {
+			t.Errorf("%q, which spawn writes, is not spawn's", name)
+		}
+	}
+	for _, name := range []string{
+		"", "spored-policy-v", "spored-policy-v0", "spored-policy-vx", "spored-policy-v4-extra",
+		"spored-baseline-policy", "spored-dns-invoke-", "spored-dns-invoke-0123abc", "spored-dns-invoke-0123abcd0",
+		"spored-dns-invoke-0123ABCD", "microbiome-demo-ec2-describe", "omics-demo-ec2", "spawn-inline-policy",
+	} {
+		if IsSporedRoleInlinePolicyName(name) {
+			t.Errorf("%q is taken for spawn's", name)
+		}
+	}
+}
+
+// The managed policies spawn's setup attaches to spored-instance-role, and
+// nothing else: a user's attached policy keeps the role (pkg/teardown).
+func TestIsSporedRoleManagedPolicyARN(t *testing.T) {
+	for _, arn := range []string{
+		ssmManagedInstanceCoreARN,
+		"arn:aws-us-gov:iam::aws:policy/AmazonSSMManagedInstanceCore",
+		"arn:aws:iam::123456789012:policy/spore-host/spored-policy-v4",
+		"arn:aws:iam::123456789012:policy/spore-host/spored-baseline-policy-v2",
+		"arn:aws:iam::123456789012:policy/spore-host/spored-nested-baseline-policy-v1",
+	} {
+		if !IsSporedRoleManagedPolicyARN(arn) {
+			t.Errorf("%s is spawn's, and not taken for it", arn)
+		}
+	}
+	for _, arn := range []string{
+		"", "AmazonSSMManagedInstanceCore", "arn::iam::aws:policy/AmazonSSMManagedInstanceCore",
+		"arn:aws:iam::aws:policy/service-role/AmazonSSMManagedInstanceCore",
+		"arn:aws:iam::123456789012:policy/AmazonSSMManagedInstanceCore",
+		"arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCoreX",
+		"arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy",
+		"arn:aws:iam::aws:policy/EC2InstanceProfileForImageBuilder",
+		"arn:aws:iam::123456789012:policy/spored-policy-v4",
+		"arn:aws:iam::123456789012:policy/spore-host/spored-policy",
+		"arn:aws:iam::123456789012:policy/spore-host/spawn-user-lifecycle",
+		"arn:aws:iam::123456789012:policy/spore-host/x/spored-policy-v4",
+		"arn:aws:iam::123456789012:policy/team-s3-read",
+	} {
+		if IsSporedRoleManagedPolicyARN(arn) {
+			t.Errorf("%q is taken for spawn's", arn)
+		}
+	}
+}

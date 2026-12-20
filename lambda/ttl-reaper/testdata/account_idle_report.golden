@@ -1,0 +1,11 @@
+account-idle: account=111122223333 region=us-east-1: active: in use by the lease: a creator marked it active at 2026-11-16T12:00:00Z (in use for 1h0m0s from then)
+account-idle: account=111122223333 region=global: active: in use by the lease: a creator marked it active at 2026-11-16T12:00:00Z (in use for 1h0m0s from then)
+account-idle: the schedules that may name spawn-instance-* roles could not be read, so the report keeps every one: no deferred-launch reference sources configured, so no role can be shown to be unreferenced
+account-idle REPORT account=111122223333 region=us-east-1 outcome=refused type=AWS::EC2::SecurityGroup name=spawn-mpi-x arn=arn:aws:ec2:us-east-1:111122223333:security-group/sg-0123456789abcdef0 reason="at the re-check: in use: on 1 network interface(s)"
+account-idle REPORT account=111122223333 region=us-east-1 outcome=kept type=AWS::Logs::LogGroup name=/aws/lambda/spawn-x arn=arn:aws:logs:us-east-1:111122223333:log-group:/aws/lambda/spawn-x reason="name \"/aws/lambda/spawn-x\" matches none of spawn's patterns for AWS::Logs::LogGroup"
+account-idle REPORT account=111122223333 region=us-east-1 would_delete=0 kept=2
+account-idle REPORT account=111122223333 region=global outcome=would-delete type=AWS::IAM::Role name=spawn-instance-abc arn=arn:aws:iam::111122223333:role/spawn-instance-abc reason=""
+account-idle REPORT account=111122223333 region=global would_delete=1 kept=0
+account-idle REPORT tool=calque account=111122223333 region=us-east-1 deletable=true class=litter type=AWS::SQS::Queue name=calque-pool-x arn=arn:aws:sqs:us-east-1:111122223333:calque-pool-x reason=""
+account-idle REPORT tool=calque account=111122223333 region=us-east-1 deletable=false class=user-data type=AWS::EC2::Image name=ami-0123 arn=arn:aws:ec2:us-east-1:111122223333:image/ami-0123 reason="class user-data is never deleted by teardown"
+account-idle REPORT tool=calque account=111122223333 would_delete=1 kept=1

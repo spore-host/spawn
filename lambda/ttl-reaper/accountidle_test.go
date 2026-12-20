@@ -183,6 +183,13 @@ type recordingDeleter struct {
 	deleted       []string
 	// inUse are the resources the re-check finds in use, by ARN: why.
 	inUse map[string]string
+	// Reap mode (spawn#1657). order, when set, records every delete of
+	// every deleter sharing it, in turn; onDelete, when set, runs before
+	// each delete (a launch, or a creator's mark, mid-reap); failDelete
+	// fails the delete of a resource, by ARN.
+	order      *[]string
+	onDelete   func(arn string)
+	failDelete map[string]error
 }
 
 func (d *recordingDeleter) Describe(_ context.Context, r footprint.Resource) (footprint.Resource, error) {
@@ -198,10 +205,29 @@ func (d *recordingDeleter) Describe(_ context.Context, r footprint.Resource) (fo
 }
 
 func (d *recordingDeleter) Delete(_ context.Context, r footprint.Resource) error {
+	if d.onDelete != nil {
+		d.onDelete(r.ARN)
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if err := d.failDelete[r.ARN]; err != nil {
+		return err
+	}
 	d.deleted = append(d.deleted, r.ARN)
+	if d.order != nil {
+		*d.order = append(*d.order, r.ARN)
+	}
 	return nil
+}
+
+// setInUse makes the re-check refuse arn from now on, under the lock.
+func (d *recordingDeleter) setInUse(arn, why string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.inUse == nil {
+		d.inUse = map[string]string{}
+	}
+	d.inUse[arn] = why
 }
 
 // spawnRes is a resource the footprint would report, finished by its rules.
@@ -228,11 +254,16 @@ type idleWorld struct {
 	gaps []spawnaws.FootprintGap
 	// unreadable fails every lease read of these scopes.
 	unreadable map[string]bool
-	calque     *calquefootprint.Footprint
-	calqErr    error
-	r          *reaper
-	acct       account
-	logs       *bytes.Buffer
+	// beforeClaim, when set, runs right before each lease claim's
+	// conditional write, with the item's key (tool#<tool>#<scope>).
+	beforeClaim func(key string)
+	calque      *calquefootprint.Footprint
+	calqErr     error
+	// calqueDeleter is calque's deleter in reap mode (spawn#1657).
+	calqueDeleter *recordingDeleter
+	r             *reaper
+	acct          account
+	logs          *bytes.Buffer
 }
 
 func newIdleWorld(t *testing.T) *idleWorld {
@@ -240,7 +271,7 @@ func newIdleWorld(t *testing.T) *idleWorld {
 	w := &idleWorld{t: t, clock: &clock{t: time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)},
 		table: lifecycletest.New(), ec2: &idleEC2{regions: []string{"us-east-1"}}, fsx: &idleFSx{}, sqs: &idleSQS{},
 		infra: &infraTables{items: map[string][]map[string]ddbtypes.AttributeValue{}, err: map[string]error{}}, deleter: &recordingDeleter{},
-		unreadable: map[string]bool{}}
+		calqueDeleter: &recordingDeleter{}, unreadable: map[string]bool{}}
 	lc, err := lifecycle.New(lifecycle.Options{
 		DynamoDB:      func(string) (lifecycle.API, error) { return leaseTable{API: w.table, w: w}, nil },
 		ControlRegion: leaseControlRegion, Owner: leaseOwner, Now: w.clock.Now,
@@ -277,6 +308,12 @@ func newIdleWorld(t *testing.T) *idleWorld {
 			}
 			return w.calque, nil
 		},
+		// Reap mode's deleters (spawn#1657): the same recording deleter
+		// re-checks spawn's plan in either mode, and records reap's deletes.
+		reaperFor: func(instancerole.References, time.Time) footprint.Deleter { return w.deleter },
+		calqueReaperFor: func(context.Context, time.Time) (footprint.Deleter, error) {
+			return w.calqueDeleter, nil
+		},
 	}
 	w.logs = &bytes.Buffer{}
 	log.SetOutput(w.logs)
@@ -302,6 +339,20 @@ func (t leaseTable) GetItem(ctx context.Context, in *dynamodb.GetItemInput, o ..
 	return t.API.GetItem(ctx, in, o...)
 }
 
+// UpdateItem runs w.beforeClaim before a claim's write (the update that sets
+// a lease), so a test can change the item between the claim's read and the
+// condition its write is made on.
+func (t leaseTable) UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput, o ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
+	if _, claim := in.ExpressionAttributeValues[":lease"]; claim && t.w.beforeClaim != nil {
+		for _, v := range in.Key {
+			if k, ok := v.(*ddbtypes.AttributeValueMemberS); ok {
+				t.w.beforeClaim(k.Value)
+			}
+		}
+	}
+	return t.API.UpdateItem(ctx, in, o...)
+}
+
 // markActive is a spawn creator marking scope, as pkg/lifecyclemark does.
 func (w *idleWorld) markActive(scopes ...string) {
 	w.t.Helper()
@@ -309,6 +360,20 @@ func (w *idleWorld) markActive(scopes ...string) {
 		if err := w.lease.MarkActive(context.Background(), fs.Tool, sc); err != nil {
 			w.t.Fatal(err)
 		}
+	}
+}
+
+// reapDryRun is a test mode: REAPER_ACCOUNT_IDLE=reap under
+// REAPER_DRY_RUN=true, which holds what reap holds, and reports instead of
+// deleting: what reap did before spawn#1657. The tests of the holds run in
+// it, and in reap itself where it differs.
+const reapDryRun = "reap/dry-run"
+
+// setMode sets the sweep's mode: report, reap, or reapDryRun.
+func (w *idleWorld) setMode(mode string) {
+	w.r.accountIdle, w.r.dryRun = mode, false
+	if mode == reapDryRun {
+		w.r.accountIdle, w.r.dryRun = accountIdleReap, true
 	}
 }
 
@@ -620,8 +685,8 @@ func TestAccountIdleRefusesTheInfraAccount(t *testing.T) {
 	}
 }
 
-// REAPER_ACCOUNT_IDLE: report by default, off, and reap, which reports until
-// spawn#1657.
+// REAPER_ACCOUNT_IDLE: report by default, off, and reap, which deletes
+// (spawn#1657) unless REAPER_DRY_RUN is set.
 func TestAccountIdleModes(t *testing.T) {
 	for v, want := range map[string]string{"": accountIdleReport, "report": accountIdleReport, "off": accountIdleOff, "reap": accountIdleReap, "bogus": accountIdleReport} {
 		if got := parseAccountIdle(v); got != want {
@@ -634,12 +699,20 @@ func TestAccountIdleModes(t *testing.T) {
 		}
 	}
 	w := newIdleWorld(t)
-	w.r.accountIdle = accountIdleReap
+	w.setMode(accountIdleReap)
 	w.markActive("us-east-1", lifecycle.ScopeGlobal)
 	w.run()
 	w.clock.add(25 * time.Hour)
-	if sum := w.run(); sum.AccountIdleReported != 2 || len(w.deleter.deleted) != 0 {
-		t.Errorf("reap mode: %+v, deleted %v; want a report and no delete", sum, w.deleter.deleted)
+	if sum := w.run(); sum.AccountIdleReaped != 2 || sum.AccountIdleReported != 0 || len(w.deleter.deleted) != 2 {
+		t.Errorf("reap mode: %+v, deleted %v; want both scopes reaped, the group and the role deleted", sum, w.deleter.deleted)
+	}
+	wd := newIdleWorld(t)
+	wd.setMode(reapDryRun)
+	wd.markActive("us-east-1", lifecycle.ScopeGlobal)
+	wd.run()
+	wd.clock.add(25 * time.Hour)
+	if sum := wd.run(); sum.AccountIdleReported != 2 || sum.AccountIdleReaped != 0 || len(wd.deleter.deleted) != 0 {
+		t.Errorf("reap under REAPER_DRY_RUN: %+v, deleted %v; want a report and no delete", sum, wd.deleter.deleted)
 	}
 	w2 := newIdleWorld(t)
 	w2.r.accountIdle = accountIdleOff

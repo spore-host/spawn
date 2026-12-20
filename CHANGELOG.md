@@ -7,6 +7,134 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The reaper's account-idle sweep can delete what it reports**
+  (#1657, leave-no-trace spore-host/spore-host#752). Both switches default
+  to `report`, so deploying this release deletes nothing until one is set
+  to `reap`.
+  - **Upgrading a reaper that already has `REAPER_ACCOUNT_IDLE=reap`:**
+    before this release reap only reported, so a deploy will not carry it
+    over unasked. `spawn reaper deploy` refuses, before it changes
+    anything, until you pass `--account-idle reap` (deploy it deleting) or
+    `--account-idle report`. An explicit reap is recorded on the function
+    (`REAPER_ACCOUNT_IDLE_REAP_CONFIRMED`), so later deploys carry it. The
+    SAM `make deploy` refuses a live `AccountIdle=reap` or `CalqueIdle=reap`
+    on every deploy that does not name it (`ACCOUNT_IDLE=reap`,
+    `CALQUE_IDLE=reap`), and both print a live reap prominently.
+  - **The reaper itself runs an unconfirmed reap as report.** A newer
+    reaper's code deployed onto a function that still has `reap` from
+    before this release deletes nothing: `REAPER_ACCOUNT_IDLE=reap` deletes
+    only while `REAPER_ACCOUNT_IDLE_REAP_CONFIRMED` is set, and
+    `REAPER_CALQUE_IDLE=reap` only while `REAPER_CALQUE_IDLE_REAP_CONFIRMED`
+    is (anything but blank, `false`, `0`, `no` or `off`). Otherwise it
+    reports, and logs `REAP NOT CONFIRMED: ...` at start and with each
+    account's lines. Only a deploy that asks for reap writes them:
+    `spawn reaper deploy --account-idle reap` (the account-idle one only),
+    or `make deploy ACCOUNT_IDLE=reap` / `CALQUE_IDLE=reap`, through the
+    new template parameters `AccountIdleReapConfirmed` and
+    `CalqueIdleReapConfirmed`, which the deploy derives every time and
+    never inherits. Never set them by hand. `spawn reaper status` reads an
+    unconfirmed reap as `report`.
+  - `REAPER_ACCOUNT_IDLE=reap` (template parameter `AccountIdle`) runs
+    spawn's plan for a scope idle past the grace, in `spawn teardown`'s
+    order, under the claimed lease, with `pkg/teardown.NewAccountIdle`.
+    Each resource is re-read and judged again right before its delete,
+    and the lease is heartbeated before each one. The boundary,
+    `spawn-user-lifecycle`, anything tagged `permanent=true` or
+    `role=service`, legacy-named or another tool's resources, AMIs,
+    snapshots and results data are never deleted. A scope whose plan
+    completes has its lease finished, and the region's lifecycle table is
+    deleted once no tool's item is left in it. Anything refused, failed or
+    not run releases the lease, so the scope is judged again after the
+    grace.
+  - **Volumes are never deleted by the reaper.** A detached spawn volume is
+    reported as kept, "the reaper never deletes a volume: a detached volume
+    may hold your data; delete it by hand, or with `spawn teardown`".
+    `NewAccountIdle` refuses volumes and instances without an AWS call.
+  - **The shared `spored-instance-role`** is deleted only whole and only
+    when teardown owns everything on it: the inline policies spawn's own
+    setup writes (`spored-policy`, `spored-policy-v<N>`,
+    `spored-dns-invoke-<hash>`), deleted by name, and the managed policies
+    it attaches (`AmazonSSMManagedInstanceCore`, spawn's
+    `/spore-host/spored-*`), detached, never deleted with it. It is kept,
+    with the reason and the policy's name, when it carries an inline policy
+    teardown does not own (one a `--iam-role` launch wrote, or a user's),
+    has a managed policy attached that teardown does not own (one a user
+    attached, or `--iam-managed-policies`), or sits in an instance profile
+    the plan does not remove. All of that is read before the first change.
+    This applies to `spawn teardown` too.
+  - `REAPER_CALQUE_IDLE=report|reap` (new template parameter `CalqueIdle`,
+    default `report`; make variable `CALQUE_IDLE`) deletes calque's
+    footprint (calque#229) on the global scope's turn. It runs under
+    calque's own lease and before spawn's global plan, with
+    `calquefootprint.NewAccountDeleter`, which has no S3 deleter and
+    re-reads each queue, profile, role and security group right before its
+    delete. Anything calque leaves keeps spawn's global lease from being
+    finished, and so does anything calque deletes: spawn's plan was read
+    before calque's delete, so the lease is released and the next run
+    plans what calque's resources held.
+  - New log lines: `account-idle DELETED ...` for each row deleted (the
+    sentinel `spawn reaper status` counts as work), `account-idle REAP
+    ...` for every other row and each summary, and the same with
+    `tool=calque`. New summary fields: `account_idle_reaped`,
+    `_deleted`, `_left_for_now`, `_failed`, `_finished`, and
+    `calque_idle_claimed`, `_reaped`, `_deleted`, `_left_for_now`,
+    `_failed`, `_finished`. The init line adds `calque-idle=`. Report
+    mode's lines are unchanged byte for byte, which a golden test pins.
+  - The member role (`ttl-reaper-cross-account-role.yaml`) and the
+    self-hosted reaper's scan-self policy gain the reap's grants
+    (`pkg/reaperiam` `AccountIdleReapStatements`):
+    - revoking rules in a group tagged `spawn:managed=true`;
+    - deleting `spored-instance-role` (its inline policies, detaching its
+      managed ones, the role) and `spored-instance-profile`, when tagged
+      `spawn:managed=true` (`iam:ResourceTag` on the role,
+      `aws:ResourceTag` on the profile, the only resource-tag key IAM
+      defines for an instance profile), and reading the role's inline
+      policy names;
+    - `iam:DeletePolicy` on `policy/spore-host/spored-*` only;
+    - `iam:DeletePolicy` and `iam:DeletePolicyVersion` denied on
+      `policy/spore-host/spawn-*` and on any policy tagged
+      `spore-host:permanent=true` or `spore-host:role=service`;
+    - calque's `calque-*` roles, instance profiles and queues, and
+      `calque-nfs-sg`, when tagged `spore-host:managed-by=calque`;
+    - `dynamodb:Scan` and `dynamodb:DeleteTable` on the lifecycle table,
+      and `sqs:GetQueueUrl` on `calque-*` queues.
+
+    No `ec2:DeleteVolume`, `ec2:TerminateInstances` or
+    `ec2:DisassociateAddress`. Redeploy the member role stack before
+    switching either switch to `reap`. Until then each new delete fails
+    AccessDenied and the lease is released.
+- `pkg/aws.IsSporedRoleInlinePolicyName` and
+  `IsSporedRoleManagedPolicyARN` name the inline and managed policies
+  teardown owns on `spored-instance-role`: those spawn's own setup writes
+  and attaches.
+- `pkg/reaperconfig` `EnvAccountIdleReapConfirmed`,
+  `EnvCalqueIdleReapConfirmed`, `ReapConfirmed` and `ConfirmedMode`: the
+  confirmations a reap needs, and the mode the reaper runs.
+- The SAM deploy says when it adds a parameter the live stack does not have
+  yet, with its template default (`CalqueIdle: (new parameter) ->
+  'report'`), and counts only inherited parameters as inherited.
+
+### Changed
+
+- `pkg/teardown` deletes each type itself rather than through
+  `pkg/aws.RemoveResource`, so `docs/reference/cli-iam-actions.md` no
+  longer charges `spawn teardown` with calls it never makes: the log-group
+  and table deletes of `RemoveResource`'s other branches, and the IAM
+  creates (`CreatePolicy`, `PutRolePolicy`, `AttachRolePolicy`, ...) that
+  share its retry.
+- The reaper's instance-profile deletes (#1300's `spawn-instance-*`, and
+  #1657's `spored-instance-profile` and `calque-*`) are conditioned on
+  `aws:ResourceTag`, the key the Service Authorization Reference lists for
+  `RemoveRoleFromInstanceProfile` and `DeleteInstanceProfile`, instead of
+  `iam:ResourceTag`, in `pkg/reaperiam` and both templates. The roles keep
+  `iam:ResourceTag`. `iam:RemoveRoleFromInstanceProfile` is no longer
+  granted on `role/spawn-instance-*`: IAM authorizes it on the profile.
+- `lambda/ttl-reaper` depends on calque v0.9.0 (calque#251's
+  `calquefootprint.NewAccountDeleter`, and calque#253, whose creators mark
+  calque's lease).
+
 ## [0.179.0] - 2026-12-18
 
 ### Fixed

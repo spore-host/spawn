@@ -49,7 +49,6 @@ makes one of them:
 - `cloudformation:ListStackResources`
 - `cloudformation:ListStacks`
 - `dynamodb:DeleteItem`
-- `dynamodb:DeleteTable`
 - `dynamodb:GetItem`
 - `dynamodb:ListTables`
 - `dynamodb:ListTagsOfResource`
@@ -77,21 +76,14 @@ makes one of them:
 - `events:ListEventBuses`
 - `events:ListRules`
 - `events:ListTagsForResource`
-- `iam:AttachRolePolicy`
-- `iam:CreatePolicy`
-- `iam:CreatePolicyVersion`
-- `iam:CreateRole`
 - `iam:DeleteInstanceProfile`
 - `iam:DeletePolicy`
-- `iam:DeletePolicyVersion`
 - `iam:DeleteRole`
 - `iam:DeleteRolePolicy`
 - `iam:DetachRolePolicy`
 - `iam:GetInstanceProfile`
 - `iam:GetPolicy`
-- `iam:GetPolicyVersion`
 - `iam:GetRole`
-- `iam:GetRolePolicy`
 - `iam:ListAttachedRolePolicies`
 - `iam:ListInstanceProfileTags`
 - `iam:ListInstanceProfiles`
@@ -101,15 +93,9 @@ makes one of them:
 - `iam:ListRolePolicies`
 - `iam:ListRoleTags`
 - `iam:ListRoles`
-- `iam:PutRolePermissionsBoundary`
-- `iam:PutRolePolicy`
 - `iam:RemoveRoleFromInstanceProfile`
-- `iam:TagPolicy`
-- `iam:TagRole`
-- `iam:UpdateAssumeRolePolicy`
 - `lambda:ListFunctions`
 - `lambda:ListTags`
-- `logs:DeleteLogGroup`
 - `logs:DescribeLogGroups`
 - `logs:ListTagsForResource`
 - `s3:DeleteBucket`
@@ -264,7 +250,7 @@ makes one of them:
 | `spawn team list` | `dynamodb:GetItem`, `dynamodb:Query` |
 | `spawn team remove` | `dynamodb:DeleteItem`, `dynamodb:GetItem`, `dynamodb:UpdateItem` |
 | `spawn team show` | `dynamodb:GetItem`, `dynamodb:Query` |
-| `spawn teardown` | `dynamodb:ConditionCheckItem`, `dynamodb:CreateTable`, `dynamodb:DeleteItem`, `dynamodb:DeleteTable`, `dynamodb:DescribeTable`, `dynamodb:GetItem`, `dynamodb:PutItem`, `dynamodb:Scan`, `dynamodb:TagResource`, `dynamodb:UpdateItem`, `ec2:CancelSpotInstanceRequests`, `ec2:DeleteKeyPair`, `ec2:DeletePlacementGroup`, `ec2:DeleteSecurityGroup`, `ec2:DeleteVolume`, `ec2:DescribeAddresses`, `ec2:DescribeInstances`, `ec2:DescribeKeyPairs`, `ec2:DescribeNetworkInterfaces`, `ec2:DescribePlacementGroups`, `ec2:DescribeRegions`, `ec2:DescribeSecurityGroups`, `ec2:DescribeVolumes`, `ec2:DisassociateAddress`, `ec2:ReleaseAddress`, `ec2:RevokeSecurityGroupEgress`, `ec2:RevokeSecurityGroupIngress`, `ec2:TerminateInstances`, `iam:AttachRolePolicy`, `iam:CreatePolicy`, `iam:CreatePolicyVersion`, `iam:CreateRole`, `iam:DeleteInstanceProfile`, `iam:DeletePolicy`, `iam:DeletePolicyVersion`, `iam:DeleteRole`, `iam:DeleteRolePolicy`, `iam:DetachRolePolicy`, `iam:GetInstanceProfile`, `iam:GetPolicy`, `iam:GetPolicyVersion`, `iam:GetRole`, `iam:GetRolePolicy`, `iam:ListAttachedRolePolicies`, `iam:ListInstanceProfilesForRole`, `iam:ListRolePolicies`, `iam:PutRolePermissionsBoundary`, `iam:PutRolePolicy`, `iam:RemoveRoleFromInstanceProfile`, `iam:TagPolicy`, `iam:TagRole`, `iam:UpdateAssumeRolePolicy`, `logs:DeleteLogGroup`, `s3:DeleteBucket`, `s3:GetBucketTagging`, `s3:GetLifecycleConfiguration`, `s3:GetObject`, `s3:ListBucket`, `s3:ListBucketMultipartUploads`, `s3:ListBucketVersions`, `s3:PutBucketTagging`, `scheduler:GetScheduleGroup`, `scheduler:ListSchedules`, `scheduler:ListTagsForResource`, `sqs:DeleteQueue`, `sqs:GetQueueAttributes`, `sqs:GetQueueUrl`, `sqs:ListQueueTags` |
+| `spawn teardown` | `dynamodb:ConditionCheckItem`, `dynamodb:CreateTable`, `dynamodb:DeleteItem`, `dynamodb:DescribeTable`, `dynamodb:GetItem`, `dynamodb:PutItem`, `dynamodb:Scan`, `dynamodb:TagResource`, `dynamodb:UpdateItem`, `ec2:CancelSpotInstanceRequests`, `ec2:DeleteKeyPair`, `ec2:DeletePlacementGroup`, `ec2:DeleteSecurityGroup`, `ec2:DeleteVolume`, `ec2:DescribeAddresses`, `ec2:DescribeInstances`, `ec2:DescribeKeyPairs`, `ec2:DescribeNetworkInterfaces`, `ec2:DescribePlacementGroups`, `ec2:DescribeRegions`, `ec2:DescribeSecurityGroups`, `ec2:DescribeVolumes`, `ec2:DisassociateAddress`, `ec2:ReleaseAddress`, `ec2:RevokeSecurityGroupEgress`, `ec2:RevokeSecurityGroupIngress`, `ec2:TerminateInstances`, `iam:DeleteInstanceProfile`, `iam:DeletePolicy`, `iam:DeleteRole`, `iam:DeleteRolePolicy`, `iam:DetachRolePolicy`, `iam:GetInstanceProfile`, `iam:GetPolicy`, `iam:GetRole`, `iam:ListAttachedRolePolicies`, `iam:ListInstanceProfilesForRole`, `iam:ListRolePolicies`, `iam:RemoveRoleFromInstanceProfile`, `s3:DeleteBucket`, `s3:GetBucketTagging`, `s3:GetLifecycleConfiguration`, `s3:GetObject`, `s3:ListBucket`, `s3:ListBucketMultipartUploads`, `s3:ListBucketVersions`, `s3:PutBucketTagging`, `scheduler:GetScheduleGroup`, `scheduler:ListSchedules`, `scheduler:ListTagsForResource`, `sqs:DeleteQueue`, `sqs:GetQueueAttributes`, `sqs:GetQueueUrl`, `sqs:ListQueueTags` |
 | `spawn terminate` | `ec2:CancelSpotInstanceRequests`, `ec2:DeleteSecurityGroup`, `ec2:DescribeAddresses`, `ec2:DescribeInstances`, `ec2:DescribeRegions`, `ec2:DescribeSecurityGroups`, `ec2:DisassociateAddress`, `ec2:ReleaseAddress`, `ec2:TerminateInstances`, `fsx:DescribeFileSystems`, `ssm:GetCommandInvocation`, `ssm:SendCommand` |
 | `spawn upgrade-spored` | `ec2:CreateTags`, `ec2:DescribeInstances`, `ec2:DescribeRegions`, `ssm:GetCommandInvocation`, `ssm:SendCommand` |
 | `spawn validate` | `dynamodb:DescribeTable`, `ec2:DescribeInstances`, `ec2:DescribeRegions`, `lambda:GetFunction`, `s3:ListBucket` |
@@ -282,7 +268,7 @@ makes one of them:
 | `dynamodb:ConditionCheckItem` | `spawn app launch`, `spawn array retry`, `spawn burst`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn notify register`, `spawn onboard`, `spawn pipeline launch`, `spawn pool create`, `spawn reaper deploy`, `spawn resume`, `spawn schedule create`, `spawn schedule resume`, `spawn service`, `spawn setup-account`, `spawn snapshot mount`, `spawn sweep resume`, `spawn sweep setup`, `spawn task run`, `spawn teardown` |
 | `dynamodb:CreateTable` | `spawn app launch`, `spawn array retry`, `spawn burst`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn notify register`, `spawn onboard`, `spawn pipeline launch`, `spawn pool create`, `spawn reaper deploy`, `spawn resume`, `spawn schedule create`, `spawn schedule resume`, `spawn service`, `spawn setup-account`, `spawn snapshot mount`, `spawn sweep resume`, `spawn sweep setup`, `spawn task run`, `spawn teardown` |
 | `dynamodb:DeleteItem` | `spawn app launch`, `spawn array retry`, `spawn burst`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn notify deregister`, `spawn notify register`, `spawn notify workspace destroy`, `spawn notify workspace remove`, `spawn onboard`, `spawn pipeline launch`, `spawn pool create`, `spawn reaper deploy`, `spawn resume`, `spawn schedule cancel`, `spawn schedule create`, `spawn schedule resume`, `spawn service`, `spawn setup-account`, `spawn snapshot mount`, `spawn sweep resume`, `spawn sweep setup`, `spawn task run`, `spawn team delete`, `spawn team remove`, `spawn teardown` |
-| `dynamodb:DeleteTable` | `spawn cleanup`, `spawn teardown` |
+| `dynamodb:DeleteTable` | `spawn cleanup` |
 | `dynamodb:DescribeTable` | `spawn app launch`, `spawn array retry`, `spawn burst`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn notify register`, `spawn onboard`, `spawn pipeline launch`, `spawn pool create`, `spawn reaper deploy`, `spawn resume`, `spawn schedule create`, `spawn schedule resume`, `spawn service`, `spawn setup-account`, `spawn snapshot mount`, `spawn sweep resume`, `spawn sweep setup`, `spawn task run`, `spawn teardown`, `spawn validate` |
 | `dynamodb:GetItem` | `spawn availability`, `spawn cancel`, `spawn collect-results`, `spawn cost`, `spawn launch`, `spawn notify register`, `spawn notify workspace destroy`, `spawn pipeline collect`, `spawn pipeline launch`, `spawn pipeline status`, `spawn reaper teardown`, `spawn resume`, `spawn schedule cancel`, `spawn schedule pause`, `spawn schedule resume`, `spawn schedule show`, `spawn status`, `spawn sweep cancel`, `spawn sweep collect`, `spawn sweep resume`, `spawn sweep status`, `spawn team add`, `spawn team delete`, `spawn team list`, `spawn team remove`, `spawn team show`, `spawn teardown` |
 | `dynamodb:ListTables` | `spawn footprint` |
@@ -365,15 +351,15 @@ makes one of them:
 | `fsx:DescribeFileSystems` | `spawn fsx delete`, `spawn fsx list`, `spawn fsx show`, `spawn hibernate`, `spawn launch`, `spawn resume`, `spawn schedule create`, `spawn stop`, `spawn sweep resume`, `spawn task run`, `spawn terminate` |
 | `fsx:TagResource` | `spawn launch`, `spawn service`, `spawn task run` |
 | `iam:AddRoleToInstanceProfile` | `spawn app launch`, `spawn burst`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn sweep resume`, `spawn task run` |
-| `iam:AttachRolePolicy` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn reaper deploy`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run`, `spawn teardown` |
+| `iam:AttachRolePolicy` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn reaper deploy`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run` |
 | `iam:CreateInstanceProfile` | `spawn app launch`, `spawn burst`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn sweep resume`, `spawn task run` |
-| `iam:CreatePolicy` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run`, `spawn teardown` |
-| `iam:CreatePolicyVersion` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run`, `spawn teardown` |
-| `iam:CreateRole` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn notify register`, `spawn onboard`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn reaper deploy`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run`, `spawn teardown` |
+| `iam:CreatePolicy` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run` |
+| `iam:CreatePolicyVersion` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run` |
+| `iam:CreateRole` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn notify register`, `spawn onboard`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn reaper deploy`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run` |
 | `iam:CreateServiceLinkedRole` | `spawn image import` |
 | `iam:DeleteInstanceProfile` | `spawn cleanup`, `spawn pool drain`, `spawn teardown` |
 | `iam:DeletePolicy` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run`, `spawn teardown` |
-| `iam:DeletePolicyVersion` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run`, `spawn teardown` |
+| `iam:DeletePolicyVersion` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run` |
 | `iam:DeleteRole` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn reaper teardown`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run`, `spawn teardown` |
 | `iam:DeleteRolePolicy` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn reaper teardown`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run`, `spawn teardown` |
 | `iam:DetachGroupPolicy` | `spawn setup-account` |
@@ -381,9 +367,9 @@ makes one of them:
 | `iam:DetachUserPolicy` | `spawn setup-account` |
 | `iam:GetInstanceProfile` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn sweep resume`, `spawn task run`, `spawn teardown` |
 | `iam:GetPolicy` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run`, `spawn teardown` |
-| `iam:GetPolicyVersion` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run`, `spawn teardown` |
+| `iam:GetPolicyVersion` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run` |
 | `iam:GetRole` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn notify register`, `spawn onboard`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn reaper deploy`, `spawn reaper status`, `spawn reaper teardown`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run`, `spawn teardown` |
-| `iam:GetRolePolicy` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run`, `spawn teardown` |
+| `iam:GetRolePolicy` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run` |
 | `iam:ListAttachedGroupPolicies` | `spawn doctor` |
 | `iam:ListAttachedRolePolicies` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn footprint`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep teardown`, `spawn task run`, `spawn teardown` |
 | `iam:ListAttachedUserPolicies` | `spawn doctor` |
@@ -399,14 +385,14 @@ makes one of them:
 | `iam:ListRoleTags` | `spawn footprint` |
 | `iam:ListRoles` | `spawn cleanup`, `spawn footprint` |
 | `iam:PassRole` | `spawn app launch`, `spawn array retry`, `spawn burst`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn reaper deploy`, `spawn resume`, `spawn schedule create`, `spawn schedule pause`, `spawn schedule resume`, `spawn service`, `spawn sweep resume`, `spawn task run` |
-| `iam:PutRolePermissionsBoundary` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run`, `spawn teardown` |
-| `iam:PutRolePolicy` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn notify register`, `spawn onboard`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn reaper deploy`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run`, `spawn teardown` |
+| `iam:PutRolePermissionsBoundary` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run` |
+| `iam:PutRolePolicy` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn notify register`, `spawn onboard`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn reaper deploy`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run` |
 | `iam:RemoveRoleFromInstanceProfile` | `spawn cleanup`, `spawn pool drain`, `spawn teardown` |
 | `iam:SimulatePrincipalPolicy` | `spawn doctor`, `spawn launch` |
 | `iam:TagInstanceProfile` | `spawn app launch`, `spawn burst`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn sweep resume`, `spawn task run` |
-| `iam:TagPolicy` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run`, `spawn teardown` |
-| `iam:TagRole` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn notify register`, `spawn onboard`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn reaper deploy`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run`, `spawn teardown` |
-| `iam:UpdateAssumeRolePolicy` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn notify register`, `spawn onboard`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run`, `spawn teardown` |
+| `iam:TagPolicy` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run` |
+| `iam:TagRole` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn notify register`, `spawn onboard`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn reaper deploy`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run` |
+| `iam:UpdateAssumeRolePolicy` | `spawn app launch`, `spawn burst`, `spawn cleanup`, `spawn doctor`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn notify register`, `spawn onboard`, `spawn pipeline launch`, `spawn pool create`, `spawn pool drain`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn setup-account`, `spawn sweep resume`, `spawn sweep setup`, `spawn sweep teardown`, `spawn task run` |
 | `imagebuilder:CreateInfrastructureConfiguration` | `spawn image import` |
 | `imagebuilder:DeleteImage` | `spawn ami delete` |
 | `imagebuilder:GetImage` | `spawn image import`, `spawn image status` |
@@ -428,7 +414,7 @@ makes one of them:
 | `lambda:UpdateFunctionCode` | `spawn reaper deploy` |
 | `lambda:UpdateFunctionConfiguration` | `spawn reaper arm`, `spawn reaper deploy` |
 | `logs:CreateLogGroup` | `spawn reaper deploy` |
-| `logs:DeleteLogGroup` | `spawn cleanup`, `spawn reaper teardown`, `spawn teardown` |
+| `logs:DeleteLogGroup` | `spawn cleanup`, `spawn reaper teardown` |
 | `logs:DescribeLogGroups` | `spawn footprint`, `spawn reaper deploy` |
 | `logs:FilterLogEvents` | `spawn reaper status`, `spawn reaper teardown` |
 | `logs:ListTagsForResource` | `spawn footprint` |

@@ -48,7 +48,9 @@ const (
 	// (#1359). Unset means report, not reap: it is new deletion behaviour.
 	EnvLaunchConfigs = "REAPER_LAUNCH_CONFIGS"
 	// EnvAccountIdle is the account-idle sweep (#1654): off|report|reap,
-	// default report. It never deletes yet; reap reports until #1657.
+	// default report. Reap (#1657) deletes spawn's footprint in a scope idle
+	// past the grace; calque's has its own switch in the Lambda
+	// (REAPER_CALQUE_IDLE, not settable by `spawn reaper deploy`).
 	EnvAccountIdle = "REAPER_ACCOUNT_IDLE"
 	// EnvAccountIdleGrace is how long a scope must be idle before the
 	// account-idle sweep plans its teardown (DefaultAccountIdleGrace).
@@ -56,9 +58,48 @@ const (
 	// EnvSelfRemoval is the self-hosted reaper's removal of itself once
 	// every scope it scans is idle past the grace (#1655): off|report|reap,
 	// default report. Only the reaper `spawn reaper deploy` made reads it.
-	// It never deletes yet; reap reports until #1657.
+	// It never deletes yet: reap reports (#1657 arms the account-idle
+	// sweep's reap, not this).
 	EnvSelfRemoval = "REAPER_SELF_REMOVAL"
 )
+
+// The confirmations of a reap (spawn#1657). Before spawn#1657 the
+// account-idle sweep's reap only reported, so a reaper may carry
+// REAPER_ACCOUNT_IDLE=reap from a deploy that never meant it to delete. The
+// reaper therefore runs a reap switch as report unless its confirmation is
+// set (ConfirmedMode), and only a deploy that asked for reap writes one:
+// `spawn reaper deploy --account-idle reap` (its version), and `make deploy
+// ACCOUNT_IDLE=reap` or `CALQUE_IDLE=reap` (template parameters
+// AccountIdleReapConfirmed and CalqueIdleReapConfirmed, which the deploy
+// derives and never inherits). A code-only deploy onto a function that still
+// carries an old reap therefore cannot start deleting. Neither is settable on
+// its own.
+const (
+	EnvAccountIdleReapConfirmed = "REAPER_ACCOUNT_IDLE_REAP_CONFIRMED"
+	EnvCalqueIdleReapConfirmed  = "REAPER_CALQUE_IDLE_REAP_CONFIRMED"
+)
+
+// ReapConfirmed reports whether v, a reap confirmation's value, confirms
+// the reap: set, and not a value that reads as a refusal ("false", "0",
+// "no", "off"). Its value is otherwise not checked: it records which deploy
+// confirmed it.
+func ReapConfirmed(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "false", "0", "no", "off":
+		return false
+	}
+	return true
+}
+
+// ConfirmedMode is a sweep mode as the reaper runs it: ModeReap only when
+// confirmation confirms it (ReapConfirmed), ModeReport for an unconfirmed
+// reap, and any other mode unchanged.
+func ConfirmedMode(mode, confirmation string) string {
+	if mode == ModeReap && !ReapConfirmed(confirmation) {
+		return ModeReport
+	}
+	return mode
+}
 
 // DefaultAccountIdleGrace is the account-idle sweep's grace: the
 // leave-no-trace epic's 24 h (spore-host/spore-host#752).

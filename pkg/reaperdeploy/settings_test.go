@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -206,10 +207,22 @@ func discoverReaperEnv(t *testing.T) []string {
 }
 
 // TestEveryReaperSettingSurvivesARedeploy: every REAPER_* the reaper reads is
-// either preserved across a re-deploy, settable by one, or one of the few
-// values the deploy deliberately forces.
+// either preserved across a re-deploy, settable by one, one of the few values
+// the deploy deliberately forces, or a reap confirmation, which follows its
+// switch (TestTheConfirmationFollowsTheSwitch) and so here, with every switch
+// at a sentinel rather than reap, is dropped.
 func TestEveryReaperSettingSurvivesARedeploy(t *testing.T) {
 	vars := discoverReaperEnv(t)
+	confirmations := map[string]bool{
+		reaperconfig.EnvAccountIdleReapConfirmed: true,
+		reaperconfig.EnvCalqueIdleReapConfirmed:  true,
+	}
+	for k := range confirmations {
+		if !slices.Contains(vars, k) {
+			t.Errorf("the reaper no longer reads %s: a reap would run unconfirmed", k)
+		}
+	}
+	vars = slices.DeleteFunc(vars, func(k string) bool { return confirmations[k] })
 
 	existing := map[string]string{}
 	for _, k := range vars {

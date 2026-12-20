@@ -474,6 +474,15 @@ func TestEveryDestructiveActionIsContained(t *testing.T) {
 		"fsx:DeleteFileSystem":     true,
 		"s3:DeleteBucket":          true,
 		"s3:PutBucketTagging":      true,
+		// The account-idle reap's (#1657). It deletes no volume and
+		// terminates nothing, so ec2:DeleteVolume and
+		// ec2:DisassociateAddress are granted to no one (a test below says
+		// so).
+		"ec2:RevokeSecurityGroupIngress": true,
+		"ec2:RevokeSecurityGroupEgress":  true,
+		"iam:DeletePolicy":               true,
+		"sqs:DeleteQueue":                true,
+		"dynamodb:DeleteTable":           true,
 	}
 
 	// fsx:DeleteFileSystem is knowingly uncontained, and the reasoning is in

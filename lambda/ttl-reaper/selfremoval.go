@@ -51,8 +51,9 @@ import (
 //	reaper-selfremoval REPORT step=<i>/<n> action=<what> how=<direct|one-shot|kept> offset=+<d> target=<api> resource=<arn>
 //
 // with a summary line, and nothing is created or deleted.
-// REAPER_SELF_REMOVAL=reap is accepted and reports, saying so, until
-// spawn#1657 (effectiveSelfRemovalMode, pinned by a test).
+// REAPER_SELF_REMOVAL=reap is accepted and reports, saying so
+// (effectiveSelfRemovalMode, pinned by a test): the account-idle sweep's
+// reap (spawn#1657, REAPER_ACCOUNT_IDLE=reap) does not arm it.
 const (
 	selfRemovalOff    = reaperconfig.ModeOff
 	selfRemovalReport = reaperconfig.ModeReport
@@ -79,7 +80,8 @@ func selfRemovalModeFromEnv() string {
 }
 
 // effectiveSelfRemovalMode is the mode the self-removal acts in. Reap
-// reports until spawn#1657 arms it; a test pins this.
+// reports until the self-removal's own reap is armed (not by spawn#1657's
+// account-idle reap); a test pins this.
 func effectiveSelfRemovalMode(m string) string {
 	if m == selfRemovalReap {
 		return selfRemovalReport

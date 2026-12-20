@@ -45,6 +45,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -67,6 +68,7 @@ import (
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/spore-host/calque/pkg/calquefootprint"
+	"github.com/spore-host/libs/footprint"
 	"github.com/spore-host/libs/lifecycle"
 	spawnaws "github.com/spore-host/spawn/pkg/aws"
 	"github.com/spore-host/spawn/pkg/dns"
@@ -129,9 +131,16 @@ type account struct {
 	// teardown here with `spawn footprint`'s own scan, the listings it could
 	// not complete (spawn#1684), and a deleter that cannot delete; calqueFor
 	// inventories calque's footprint.
-	lease        *lifecycle.Client
-	footprintFor func(ctx context.Context, regions []string, refs instancerole.References, now time.Time) idleFootprint
-	calqueFor    func(ctx context.Context, now time.Time) (*calquefootprint.Footprint, error)
+	//
+	// reaperFor and calqueReaperFor are the deleters that do delete
+	// (spawn#1657, accountidle_reap.go): spawn's (pkg/teardown.NewAccountIdle) and
+	// calque's (calquefootprint.NewAccountDeleter). The sweep builds them
+	// only in reap mode; nil leaves that tool unreaped.
+	lease           *lifecycle.Client
+	footprintFor    func(ctx context.Context, regions []string, refs instancerole.References, now time.Time) idleFootprint
+	calqueFor       func(ctx context.Context, now time.Time) (*calquefootprint.Footprint, error)
+	reaperFor       func(refs instancerole.References, now time.Time) footprint.Deleter
+	calqueReaperFor func(ctx context.Context, now time.Time) (footprint.Deleter, error)
 }
 
 // ec2API / fsxAPI are the slices of the EC2 and FSx clients the reaper uses.
@@ -254,18 +263,28 @@ type reaper struct {
 
 	// The account-idle sweep (spawn#1654): one of accountIdleOff /
 	// accountIdleReport / accountIdleReap, from REAPER_ACCOUNT_IDLE, default
-	// report; reap reports too until spawn#1657. accountIdleGrace is
-	// REAPER_ACCOUNT_IDLE_GRACE (24h). infraTables reads the sweeps,
-	// pipelines and schedules tables on the reaper's own credentials.
+	// report; reap deletes spawn's footprint (spawn#1657). calqueIdle is
+	// accountIdleReport or accountIdleReap, from REAPER_CALQUE_IDLE, default
+	// report; reap deletes calque's (calque#229). dryRun wins over both.
+	// accountIdleGrace is REAPER_ACCOUNT_IDLE_GRACE (24h). infraTables reads
+	// the sweeps, pipelines and schedules tables on the reaper's own
+	// credentials.
 	accountIdle      string
+	calqueIdle       string
 	accountIdleGrace time.Duration
-	infraTables      infraTablesAPI
+	// reapUnconfirmed are the warnings for a reap run as report because
+	// nothing confirms it (reapSwitch.confirmed), logged at start and with
+	// every account's account-idle lines.
+	reapUnconfirmed []string
+	infraTables     infraTablesAPI
 
 	// The self-hosted reaper's removal of itself (spawn#1655,
 	// selfremoval.go): one of selfRemovalOff / selfRemovalReport /
 	// selfRemovalReap, from REAPER_SELF_REMOVAL, default report; reap
-	// reports too until spawn#1657. self is set only for the reaper `spawn
-	// reaper deploy` made; nil means this reaper never removes itself.
+	// reports too: the account-idle reap (spawn#1657) does not arm the
+	// self-removal, which has a switch of its own. self is set only for
+	// the reaper `spawn reaper deploy` made; nil means this reaper never
+	// removes itself.
 	selfRemoval string
 	self        *selfHosted
 
@@ -493,6 +512,8 @@ func configure() {
 	}
 
 	schedParamsClients := schedulesweep.NewClients(cfg)
+	accountIdle, spawnUnconfirmed := accountIdleModeFromEnv()
+	calqueIdle, calqueUnconfirmed := calqueIdleModeFromEnv()
 	r = &reaper{
 		accounts:     resolveAccounts(ctx, cfg),
 		regions:      parseRegions(os.Getenv("REAPER_REGIONS")),
@@ -523,7 +544,9 @@ func configure() {
 		schedParamsAccount: selfAccount(cfg),
 		// #1654: the account-idle sweep. The infra tables are in this (the
 		// infra) account, in pkg/scheduler.TableRegion; base creds.
-		accountIdle:      accountIdleModeFromEnv(),
+		accountIdle:      accountIdle,
+		calqueIdle:       calqueIdle,
+		reapUnconfirmed:  slices.DeleteFunc([]string{spawnUnconfirmed, calqueUnconfirmed}, func(w string) bool { return w == "" }),
 		accountIdleGrace: parseAccountIdleGrace(os.Getenv("REAPER_ACCOUNT_IDLE_GRACE")),
 		infraTables:      dynamodb.NewFromConfig(regionalCopy(cfg, scheduler.TableRegion)),
 		// #1655: the self-hosted reaper's removal of itself.
@@ -564,8 +587,9 @@ func configure() {
 		log.Printf("REAPER_DNS_LEASE_EXPIRE=true but the DNS sweep is off — lease expiry disabled (it runs inside the sweep)")
 		r.expireLeases = false
 	}
-	log.Printf("ttl-reaper initialized (accounts=%v, regions=%v, max-age=%s, dry-run=%t, graceful=%t, graceful-wait=%s, dns-sweep=%t, dns-expire=%t, dns-lease-expire=%t, net-resources=%s, spot-requests=%s, elastic-ips=%s, empty-buckets=%s, instance-roles=%s, pool-queues=%s, schedule-params=%s, launch-configs=%s, account-idle=%s, account-idle-grace=%s, self-removal=%s, self-hosted=%t)",
-		labels, r.regions, r.maxAge, r.dryRun, r.graceful, r.gracefulWait, r.sweepDNS, r.expireDNS, r.expireLeases, r.netResources, r.spotRequests, r.elasticIPs, r.emptyBuckets, r.instanceRoles, r.poolQueues, r.scheduleParams, r.launchConfigs, r.accountIdle, r.accountIdleGrace, r.selfRemoval, r.self != nil)
+	log.Printf("ttl-reaper initialized (accounts=%v, regions=%v, max-age=%s, dry-run=%t, graceful=%t, graceful-wait=%s, dns-sweep=%t, dns-expire=%t, dns-lease-expire=%t, net-resources=%s, spot-requests=%s, elastic-ips=%s, empty-buckets=%s, instance-roles=%s, pool-queues=%s, schedule-params=%s, launch-configs=%s, account-idle=%s, calque-idle=%s, account-idle-grace=%s, self-removal=%s, self-hosted=%t)",
+		labels, r.regions, r.maxAge, r.dryRun, r.graceful, r.gracefulWait, r.sweepDNS, r.expireDNS, r.expireLeases, r.netResources, r.spotRequests, r.elasticIPs, r.emptyBuckets, r.instanceRoles, r.poolQueues, r.scheduleParams, r.launchConfigs, r.accountIdle, r.calqueIdle, r.accountIdleGrace, r.selfRemoval, r.self != nil)
+	r.logReapModes()
 }
 
 // resolveAccounts builds the list of accounts to scan from configuration:
@@ -656,15 +680,12 @@ func newAccount(label, accountID string, cfg aws.Config) account {
 			return idleFootprint{report: rep, gaps: gaps,
 				deleter: teardown.NewReportOnly(cfg, teardown.Options{Account: accountID, Now: func() time.Time { return now }, RoleReferences: refs})}
 		},
-		calqueFor: calqueFootprintFor(calquefootprint.Clients{
-			IAM: iam.NewFromConfig(cfg),
-			SQS: func(region string) (calquefootprint.SQSAPI, error) {
-				return sqs.NewFromConfig(regionalCopy(cfg, region)), nil
-			},
-			EC2: func(region string) (calquefootprint.EC2API, error) {
-				return ec2.NewFromConfig(regionalCopy(cfg, region)), nil
-			},
-		}, ec2.NewFromConfig(cfg), accountID),
+		calqueFor: calqueFootprintFor(calqueClients(cfg), ec2.NewFromConfig(cfg), accountID),
+		// #1657: the deleters that delete, built only in reap mode.
+		reaperFor: func(refs instancerole.References, now time.Time) footprint.Deleter {
+			return teardown.NewAccountIdle(cfg, teardown.Options{Account: accountID, Now: func() time.Time { return now }, RoleReferences: refs})
+		},
+		calqueReaperFor: calqueReaperFor(calqueClients(cfg), ec2.NewFromConfig(cfg)),
 	}
 	if lc, err := newLeaseClient(cfg); err != nil {
 		log.Printf("account %s: lifecycle client: %v (the account-idle sweep skips it)", label, err)
@@ -895,15 +916,15 @@ type Summary struct {
 	SpotAccountsDenied int `json:"spot_accounts_denied"`
 
 	// The account-idle sweep (#1654), per scope (a scanned region or
-	// "global") of each account, under REAPER_ACCOUNT_IDLE. Report mode: it
-	// never deletes. Scopes counts those judged; LeaseUnavailable those
-	// skipped because no creator has marked them or the lease could not be
-	// read.
+	// "global") of each account, under REAPER_ACCOUNT_IDLE. Scopes counts
+	// those judged; LeaseUnavailable those skipped because no creator has
+	// marked them or the lease could not be read.
 	//
-	// WouldDelete and Kept count the rows of the plans reported. Kept is
-	// every row that is not would-delete: kept (left for good), refused (in
-	// use: left for now), skipped and failed alike (TODO(#1657): split
-	// before reap; accountidle.go reportScope).
+	// WouldDelete and Kept count the rows of the plans reported (report
+	// mode). Kept is every row that is not would-delete: kept (left for
+	// good), refused (in use: left for now), skipped and failed alike.
+	// Report mode deletes nothing, so the sum is enough there; reap counts
+	// them apart (AccountIdleLeftForNow, AccountIdleFailed, below).
 	//
 	// Refused counts accounts, not rows: those GuardTeardown refused (the
 	// infra account, or one the reaper could not identify), once each per
@@ -939,6 +960,31 @@ type Summary struct {
 	// account_idle_held_unmarked still read it.
 	AccountIdleHeldUnmarked   int `json:"account_idle_held_unmarked"`
 	AccountIdleHeldIncomplete int `json:"account_idle_held_incomplete"`
+
+	// The account-idle sweep's reap (#1657, REAPER_ACCOUNT_IDLE=reap; zero
+	// in report mode). Reaped counts the scopes whose plan ran in reap mode,
+	// Deleted the rows deleted, LeftForNow the rows a later teardown may
+	// remove (refused, failed, stopped, not run, or skipped behind one), and
+	// Failed the rows whose re-check or delete failed (and a stopped one,
+	// unless the lease was lost to a creator, which is the fence working):
+	// each scope with a failure also counts once in Errors. Finished counts
+	// the scopes whose lease was finished (every row deleted, gone, or kept
+	// for good). In reap mode Kept counts the rows kept for good: kept, and
+	// skipped behind a kept row only.
+	AccountIdleReaped     int `json:"account_idle_reaped"`
+	AccountIdleDeleted    int `json:"account_idle_deleted"`
+	AccountIdleLeftForNow int `json:"account_idle_left_for_now"`
+	AccountIdleFailed     int `json:"account_idle_failed"`
+	AccountIdleFinished   int `json:"account_idle_finished"`
+	// The same for calque's teardown (calque#229, REAPER_CALQUE_IDLE=reap),
+	// on the global scope's turn: Claimed counts its leases claimed, Reaped
+	// its plans run.
+	CalqueIdleClaimed    int `json:"calque_idle_claimed"`
+	CalqueIdleReaped     int `json:"calque_idle_reaped"`
+	CalqueIdleDeleted    int `json:"calque_idle_deleted"`
+	CalqueIdleLeftForNow int `json:"calque_idle_left_for_now"`
+	CalqueIdleFailed     int `json:"calque_idle_failed"`
+	CalqueIdleFinished   int `json:"calque_idle_finished"`
 
 	// The self-hosted reaper's removal of itself (#1655), report mode:
 	// Planned counts plans logged, OneShots their jobs, Blocked the runs
@@ -1140,9 +1186,10 @@ func (r *reaper) run(ctx context.Context) (Summary, error) {
 		// covers every enabled region.
 		r.reapPoolQueuesAccount(ctx, acct, start, &sum)
 
-		// The account-idle sweep (#1654), report mode: last for the account,
-		// so the instance reaps above are already shutting-down (and still
-		// count as active this run).
+		// The account-idle sweep (#1654; reap, #1657, only under
+		// REAPER_ACCOUNT_IDLE=reap / REAPER_CALQUE_IDLE=reap): last for the
+		// account, so the instance reaps above are already shutting-down
+		// (and still count as active this run).
 		r.sweepAccountIdle(ctx, acct, infra, start, &sum)
 
 		// DNS reconciliation sweep (#438): after scanning all regions for this

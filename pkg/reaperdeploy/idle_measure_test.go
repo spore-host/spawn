@@ -99,7 +99,9 @@ var (
 // nonActionSentinels are the leading words of reaper log lines that record
 // something it did NOT do: a dry run, a report, an unparseable input. REPORT
 // leads the account-idle sweep's plan rows (#1654), which delete nothing.
-var nonActionSentinels = map[string]bool{"WOULD": true, "UNMANAGED": true, "UNPARSEABLE": true, "REPORT": true}
+// REAP leads its reap's rows that deleted nothing (kept, refused, skipped,
+// failed, ...) and its summaries (#1657); a row it deleted leads with DELETED.
+var nonActionSentinels = map[string]bool{"WOULD": true, "UNMANAGED": true, "UNPARSEABLE": true, "REPORT": true, "REAP": true}
 
 type reaperLogLine struct {
 	file, format, sentinel string
