@@ -287,9 +287,11 @@ reads, at most once every 6 hours per account, and a read your identity is not
 allowed is skipped silently (one debug line under ` + "`--verbose`" + `), so none of its
 actions is needed for any command to work. The delete and write actions it
 can reach are the static over-approximation of the shared teardown executor
-(` + "`footprint.Execute`" + `), which the last mile runs in report mode only, with no
-lease, and a deleter and lifecycle client that refuse every write; it never
-makes one of them:
+(` + "`footprint.Execute`" + `) and of libs's reap mode (its lease, and the
+write-rights probes it sends before a claim, libs#79). spawn's last mile never
+reaps (` + "`SPORE_LASTMILE=reap`" + ` runs as report while ` + "`lastMileReapEnabled`" + ` is
+off): it runs the executor in report mode only, with no lease, and a deleter
+and lifecycle client that refuse every write; it never makes one of them:
 
 `)
 	if len(every) == 0 {

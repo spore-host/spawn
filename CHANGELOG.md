@@ -80,6 +80,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     region yet, doctor now explains that your first launch there creates
     the table and the check passes after that.
 
+### Changed
+
+- **spawn's last mile still only reports, now behind a switch**
+  (spore-host/libs#79, leave-no-trace spore-host/spore-host#752). spawn now
+  builds against a libs pre-release (`v0.60.1-0.20261220081451-f8da3ded6429`,
+  the lambda modules included) whose last mile reaps when
+  `SPORE_LASTMILE=reap`. spawn's does not: while `lastMileReapEnabled` is off,
+  a run asked to reap runs as report, writes nothing, and says so under
+  `--verbose` ("`SPORE_LASTMILE=reap runs as report`"). Unset, `report`, and
+  any other value run as report, as before.
+  `docs/reference/cli-iam-actions.md` now lists the DynamoDB actions the
+  reap mode can statically reach (`dynamodb:ConditionCheckItem`,
+  `CreateTable`, `DeleteTable`, `DescribeTable`, `PutItem`, `TagResource`)
+  under the last mile, which never makes them: no new permission is needed.
+
 ## [0.180.0] - 2026-12-19
 
 ### Added
