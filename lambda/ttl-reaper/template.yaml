@@ -283,10 +283,11 @@ Parameters:
       resource is re-read and re-judged right before its delete, and what
       spawn's footprint keeps (role=service, permanent=true, the boundary,
       spawn-user-lifecycle, legacy-named, another tool's, AMIs, snapshots,
-      results data) is never deleted. A scope whose plan completes has its
-      lease finished; anything left for now (in use, failed) releases it, so
-      the scope is judged again after the grace. It deletes spawn's resources
-      only: calque's are CalqueIdle's. DryRun forces report. 'off' skips the
+      results data, volumes) is never deleted: a detached volume is kept,
+      to be deleted by hand or with 'spawn teardown'. A scope whose plan
+      completes has its lease finished; anything left for now (in use,
+      failed) releases it, so the scope is judged again after the grace.
+      It deletes spawn's resources only: calque's are CalqueIdle's. DryRun forces report. 'off' skips the
       sweep, calque's report and reap with it. A scope no spawn creator has marked
       in the lease table (spawn never ran there, or no one who ran it could
       write the table) is skipped as lease unavailable. 'spawn setup-account'
@@ -306,6 +307,7 @@ Parameters:
       until then each scope is logged as lease unavailable, or its plan held
       as incomplete. 'reap' needs the delete grants of spawn#1657 there too;
       until then each delete fails (AccessDenied) and the lease is released.
+      'make deploy' refuses a live 'reap' unless ACCOUNT_IDLE=reap is given.
 
   CalqueIdle:
     Type: String
@@ -327,7 +329,8 @@ Parameters:
       AccountIdle=reap: each switch turns on its own tool's deletion only.
       DryRun forces report. The member accounts' role stack must be
       redeployed for the calque grants; until then each delete fails
-      (AccessDenied) and calque's lease is released.
+      (AccessDenied) and calque's lease is released. 'make deploy' refuses
+      a live 'reap' unless CALQUE_IDLE=reap is given.
 
   AccountIdleGrace:
     Type: String
@@ -912,6 +915,12 @@ Resources:
                     - iam:ListRolePolicies
                     - iam:GetRolePolicy
                   Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:role/calque-*'
+                # The names of spored-instance-role's inline policies: its re-check
+                # keeps a role carrying one spawn did not write (#1657).
+                - Effect: Allow
+                  Action:
+                    - iam:ListRolePolicies
+                  Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:role/spored-instance-role'
                 - Effect: Allow
                   Action:
                     - sqs:GetQueueAttributes
@@ -925,14 +934,7 @@ Resources:
                 # #1657 account-idle reap (AccountIdle=reap, CalqueIdle=reap): what
                 # spawn's and calque's teardowns delete with, every grant on a tag or
                 # name rail. pkg/reaperiam.AccountIdleReapStatements is the source.
-                - Effect: Allow
-                  Action:
-                    - ec2:DeleteVolume
-                    - ec2:DisassociateAddress
-                  Resource: '*'
-                  Condition:
-                    StringEquals:
-                      ec2:ResourceTag/spawn:managed: 'true'
+                # No volume is deleted and nothing terminated by it.
                 # Revoking the rules an egress proxy's groups name each other by,
                 # before deleting them, and calque's in a spawn group: only in a
                 # group tagged spawn:managed=true.
@@ -954,8 +956,9 @@ Resources:
                   Condition:
                     StringEquals:
                       ec2:ResourceTag/spore-host:managed-by: calque
-                # The rule resource of a revoke by rule ID: untagged, and alone it
-                # revokes nothing (the group grants above are required too).
+                # The rule resource of a revoke by rule ID. Neither spawn nor calque
+                # tags a rule, so no tag condition could match; alone it revokes
+                # nothing, as EC2 authorizes the revoke against the group too.
                 - Effect: Allow
                   Action:
                     - ec2:RevokeSecurityGroupIngress
@@ -966,11 +969,11 @@ Resources:
                     - ec2:DescribeSecurityGroupRules
                   Resource: '*'
                 # spawn's shared identity, residue once the account is idle: on the
-                # per-task roles' tag rail, by exact name.
+                # per-task roles' tag rail, by exact name. Managed policies are
+                # detached, never deleted here; out of its profile is the
+                # profile's grant.
                 - Effect: Allow
                   Action:
-                    - iam:ListRolePolicies
-                    - iam:RemoveRoleFromInstanceProfile
                     - iam:DeleteRolePolicy
                     - iam:DetachRolePolicy
                     - iam:DeleteRole
@@ -998,10 +1001,28 @@ Resources:
                     - iam:DeletePolicy
                     - iam:DeletePolicyVersion
                   Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:policy/spore-host/spawn-*'
+                # Never a managed policy tagged spore-host:permanent=true, nor one
+                # of spore.host's own service (#1657, as lagotto#333).
+                - Effect: Deny
+                  Action:
+                    - iam:DeletePolicy
+                    - iam:DeletePolicyVersion
+                  Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:policy/*'
+                  Condition:
+                    StringEquals:
+                      aws:ResourceTag/spore-host:permanent: 'true'
+                - Effect: Deny
+                  Action:
+                    - iam:DeletePolicy
+                    - iam:DeletePolicyVersion
+                  Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:policy/*'
+                  Condition:
+                    StringEquals:
+                      aws:ResourceTag/spore-host:role: service
                 # calque's roles and instance profiles (calque#229), on calque's tag.
+                # Out of a profile is the profile's grant.
                 - Effect: Allow
                   Action:
-                    - iam:RemoveRoleFromInstanceProfile
                     - iam:DeleteRolePolicy
                     - iam:DetachRolePolicy
                     - iam:DeleteRole

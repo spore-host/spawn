@@ -199,7 +199,7 @@ func registerReaperDeployFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&reaperLaunchCfgs, "launch-configs", "",
 		"Unreferenced launch config object sweep (spawn-staging-*/launch-config/config-<sha256>.json no instance or Spot request names, a day old), REAPER_LAUNCH_CONFIGS: "+strings.Join(reaperconfig.Modes(), "|")+" (default: keep; the reaper's default is report)")
 	fs.StringVar(&reaperAccountIdle, "account-idle", "",
-		"Account-idle sweep (judges this account idle from every activity signal and, after the grace, logs the teardown it would do; reap deletes spawn's footprint, never the boundary, permanent or service resources, AMIs, snapshots or results), REAPER_ACCOUNT_IDLE: "+strings.Join(reaperconfig.Modes(), "|")+" (default: keep; the reaper's default is report)")
+		"Account-idle sweep (judges this account idle from every activity signal and, after the grace, logs the teardown it would do; reap deletes spawn's footprint, never the boundary, permanent or service resources, volumes, AMIs, snapshots or results), REAPER_ACCOUNT_IDLE: "+strings.Join(reaperconfig.Modes(), "|")+" (default: keep; the reaper's default is report; a reap set before reap deleted is not kept unasked: the deploy is refused until you pass reap or report)")
 	fs.StringVar(&reaperIdleGrace, "account-idle-grace", "",
 		"How long nothing spawn manages may be active before the account-idle sweep reports (or reaps) the teardown, REAPER_ACCOUNT_IDLE_GRACE, e.g. 24h or 30d; also the longest 'teardown --if-idle-for' can wait for (default: keep; the reaper's default is "+shortDuration(reaperconfig.DefaultAccountIdleGrace)+")")
 	fs.StringVar(&reaperSelfRemoval, "self-removal", "",

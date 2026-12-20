@@ -16,6 +16,7 @@ import (
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
 	"github.com/spore-host/spawn/pkg/leasejudge"
 	"github.com/spore-host/spawn/pkg/reaperconfig"
+	"github.com/spore-host/spawn/pkg/teardown"
 )
 
 // The account-idle sweep's reap (spawn#1657): what REAPER_ACCOUNT_IDLE=reap
@@ -26,27 +27,54 @@ import (
 //
 // A scope due, claimed, still idle at the re-check after the claim, and not
 // held (accountidle.go, Held plans), has its plan run in footprint ModeReap
-// under the claimed lease, with pkg/teardown.New: the plan `spawn teardown`
-// runs, in its order (what depends on a resource goes first; footprint
-// NewPlan). For each row footprint.Execute re-reads the resource and applies
-// the guard (footprint.Deletable) to what it reads: spawn's ownership tags,
-// spawn's name patterns (pkg/footprintspawn), not spore-host:role=service,
-// not permanent=true, not the instance boundary, not user data, not owned by
-// a CloudFormation stack, not in use. It then heartbeats the lease
-// (Lease.Step, which fails once a creator has marked the scope active since
-// the claim) and deletes. pkg/teardown reads the instances again right before
-// it deletes an instance profile, a role or a pool queue (spawn#1743), and
-// refuses one a live instance holds. A delete that fails is failed, not
-// retried; Execute skips what depends on it.
+// under the claimed lease, with pkg/teardown.NewAccountIdle: the deleter
+// `spawn teardown` uses, less two types, run in its plan's order (what
+// depends on a resource goes first; footprint NewPlan). For each row
+// footprint.Execute re-reads the resource and applies the guard
+// (footprint.Deletable) to what it reads: spawn's ownership tags, spawn's
+// name patterns (pkg/footprintspawn), not spore-host:role=service, not
+// permanent=true, not the instance boundary, not user data, not owned by a
+// CloudFormation stack, not in use. It then heartbeats the lease (Lease.Step,
+// which fails once a creator has marked the scope active since the claim)
+// and deletes. pkg/teardown reads the instances again right before it deletes
+// an instance profile, a role or a pool queue (spawn#1743), and refuses one a
+// live instance holds. A delete that fails is failed, not retried; Execute
+// skips what depends on it.
+//
+// The two types NewAccountIdle does not delete, without an AWS call:
+// volumes, and instances. A detached spawn volume may hold the user's data,
+// so the plan classes it user data (keepVolume): it is kept for good, with
+// teardown.KeepVolumeReason telling the user to delete it by hand or with
+// `spawn teardown`, and it does not keep the lease from finishing. An
+// instance is refused (left for now): spawn's TTL sweeps end instances, and
+// one that is running makes the scope active anyway.
+//
+// The shared spored-instance-role is deleted only whole, and only when
+// everything on it is spawn's (pkg/teardown, "The shared role"): it is kept,
+// with the reason, when it carries an inline policy spawn did not write
+// (aws.IsSporedRoleInlinePolicyName) or sits in an instance profile the plan
+// does not remove; otherwise its delete deletes spawn's inline policies by
+// name, detaches its managed policies (never deleting one: a permanent
+// spored-policy-v<N> stays, and its own row says why) and deletes the role.
+// All of that is read before the first change, so a refusal changes nothing.
 //
 // What never goes, whatever the plan says: what Deletable keeps (above);
 // spawn-instance-boundary and spore-host/spawn-user-lifecycle, which `spawn
 // setup-account --remove` alone removes (pkg/footprintspawn classes them
 // permanent, and the member role's DeletePolicy is denied on
 // policy/spore-host/spawn-*); a resource of a legacy name or another tool's
-// (the name patterns); AMIs, snapshots and the objects in a results or
-// staging bucket (not in spawn's footprint; an empty bucket goes only after
-// pkg/bucketsweep's grace, as REAPER_EMPTY_BUCKETS deletes it).
+// (the name patterns); volumes (above); AMIs, snapshots and the objects in a
+// results or staging bucket (not in spawn's footprint; an empty bucket goes
+// only after pkg/bucketsweep's grace, as REAPER_EMPTY_BUCKETS deletes it).
+//
+// The member role is a second rail, not the first: it allows spawn's deletes
+// only on resources tagged spawn:managed=true (or by spawn's policy path and
+// names), and denies DeletePolicy and DeletePolicyVersion on any policy
+// tagged spore-host:permanent=true or spore-host:role=service
+// (pkg/reaperiam). The guard requires spore-host:managed-by=spawn. Every
+// spawn creator writes both tags, so both must hold; a resource with one and
+// not the other is kept by the guard or fails AccessDenied, and a failure
+// releases the lease. Either way it fails closed.
 //
 // The lease then ends one of three ways (leaseEnd): finished
 // (lifecycle.Lease.Finish deletes the scope's item, and CloseTableIfEmpty
@@ -61,10 +89,14 @@ import (
 // no item, so the next run finds it unmarked and skips it until a creator
 // marks it again.
 //
-// The global scope is finished only when calque's turn (below) left nothing
-// for now either, and, while REAPER_CALQUE_IDLE is report, only when calque
-// has nothing deletable: a finished global scope is never judged again until
-// a spawn creator marks it, and what calque left would wait for that.
+// The global scope is finished only when calque's turn (below) neither left
+// nor deleted anything, and, while REAPER_CALQUE_IDLE is report, only when
+// calque has nothing deletable: a finished global scope is never judged again
+// until a spawn creator marks it, and what calque left would wait for that.
+// When calque deleted something, spawn's global plan, read before that
+// delete, may have kept what calque's resources held (a spored policy still
+// attached to a calque role); the lease is released, not finished, so the
+// next run plans it again.
 //
 // # calque (REAPER_CALQUE_IDLE=reap, calque#229)
 //
@@ -74,25 +106,42 @@ import (
 // re-check that found the account still idle, and only when the global plan
 // is not held. It runs before spawn's global plan: calque's roles hold
 // spawn's managed policies, which spawn's plan deletes only once nothing
-// holds them.
+// holds them. So an account where spawn's global scope was never marked
+// (calque used there, spawn's own creators never) is skipped as unmarked,
+// and calque's footprint in it is never reaped; that is left to a follow-up.
 //
 // calque's footprint (calquefootprint.Inventory over every enabled region) is
 // read afresh. With nothing deletable in it, and no calque lease item, the
 // turn ends there: the lease table is not written for a tool that left
 // nothing. Otherwise calque's own lease (tool calque, scope global, in
 // us-east-1: the item `calque teardown --mode reap` claims) is observed idle
-// and claimed exactly as observed. A live lease on it (a `calque teardown`
-// running), a hold, or an item that was there before and has not been idle
-// for the grace, refuses the turn. An item this run's Observe made is claimed
-// at once (grace 0, as lifecycle ClaimIfUnchanged allows a caller that has
-// just recorded it idle): calque's creators do not mark the lease, so the
-// grace that applies is the global scope's, which every calque resource's
-// activity restarts, together with calque's own rule that a resource younger
-// than calquefootprint.Grace is active. The footprint is then read once more,
-// and anything active in it, or a listing that failed, releases the claim.
-// The plan (calquefootprint.Patterns) runs in ModeReap with
-// calquefootprint.NewAccountDeleter, which re-checks every resource before
-// its delete and has no S3 deleter: calque's S3 objects are left to `calque
+// and claimed exactly as observed (ClaimIfUnchanged). A live lease on it (a
+// `calque teardown` running), a hold, a creator's mark within the last hour,
+// or an item that was there before and has not been idle for the grace,
+// refuses the turn.
+//
+// The fence. From calque#253, calque's creators mark tool#calque#global
+// before every create, submit, scale-up and launch (lifecycle MarkActive:
+// global only, no regional calque items). A mark after the observation
+// bumps the epoch, so the claim fails; once the claim is made, a creator
+// waits for it and then refuses. That fence holds only for users who can
+// write the lifecycle table (spawn-user-lifecycle); without it calque is as
+// unfenced as spawn is. A calque from before calque#253 marks nothing: then
+// no item exists until this run's Observe makes one, which is claimed at once
+// (grace 0, as lifecycle ClaimIfUnchanged allows a caller that has just
+// recorded it idle), and what fences such a launch is reading calque's
+// resources: active at the verdict (the global scope's grace, which every
+// calque resource's activity restarts, and calque's own rule that a resource
+// younger than calquefootprint.Grace is active), at the re-read under the
+// claim, and in calque's deleter right before each delete. Only a launch
+// that starts after that last read is not seen.
+//
+// Under the claim the footprint is read once more, and anything active in
+// it, or a listing that failed, releases the claim. The plan
+// (calquefootprint.Patterns) runs in ModeReap with
+// calquefootprint.NewAccountDeleter, which re-reads each queue, instance
+// profile, role and security group right before its delete, refuses one in
+// use, and has no S3 deleter: calque's S3 objects are left to `calque
 // teardown --bucket`. calque's lease ends as spawn's does, by the same rule,
 // before the global scope's; the table is closed only after the global
 // scope's own finish.
@@ -112,7 +161,9 @@ import (
 // lease released, so the account is judged again after the grace. Neither
 // switch turns on the other tool's deletion. REAPER_DRY_RUN=true wins over
 // both: the sweep reports. GuardTeardown refuses the infra account and an
-// unidentified one before any read.
+// unidentified one before any read. A deploy does not carry a reap set
+// before reap deleted (pkg/reaperdeploy refuseCarriedReap; the SAM
+// Makefile's merge_deploy_params.py).
 
 // parseCalqueIdle maps REAPER_CALQUE_IDLE onto calque's mode: reap, or report
 // for anything else (unset, off, unrecognised). calque has no off of its own:
@@ -265,15 +316,32 @@ func endOf(t reapTally, execErr error) leaseEnd {
 }
 
 // scopeResources are the rows of rep in scope: the region's, or for the global
-// scope the account-wide ones.
+// scope the account-wide ones, with spawn's volumes kept (keepVolume).
 func scopeResources(rep *footprint.Report, scope string) []footprint.Resource {
 	var rs []footprint.Resource
 	for _, res := range rep.Resources {
 		if res.Region == scope || (scope == lifecycle.ScopeGlobal && res.Region == fs.RegionGlobal) {
-			rs = append(rs, res)
+			rs = append(rs, keepVolume(res))
 		}
 	}
 	return rs
+}
+
+// keepVolume plans a volume that spawn's footprint classes litter or residue
+// (one that is detached) as user data, which every teardown keeps: it may
+// hold a user's data, and the reaper never deletes a volume
+// (teardown.KeepVolumeReason). The row says so, in report mode as in reap
+// mode. `spawn teardown`, which a user runs, still deletes one. Any other
+// row is returned as it is.
+func keepVolume(res footprint.Resource) footprint.Resource {
+	if res.Type != fs.TypeVolume || (res.Class != footprint.ClassLitter && res.Class != footprint.ClassResidue) {
+		return res
+	}
+	res.Class = footprint.ClassUserData
+	var why string
+	res.Deletable, why = fs.Deletable(res)
+	res.Reason = why + " (" + string(footprint.ClassUserData) + ": " + teardown.KeepVolumeReason + ")"
+	return res
 }
 
 // reapScope runs scope's plan in reap mode, under the claimed lease, and logs
@@ -403,13 +471,13 @@ func (r *reaper) endLease(ctx context.Context, acct account, tool, scope string,
 
 // reapCalque is calque's turn (see calque above): its teardown, under its own
 // lease, while the sweep holds spawn's global one. It returns what it left
-// for a later teardown ("" for nothing), which keeps spawn's global lease
-// from being finished.
-func (r *reaper) reapCalque(ctx context.Context, acct account, grace time.Duration, now time.Time, sum *Summary) string {
-	left := func(format string, a ...any) string {
+// for a later teardown ("" for nothing), and how many resources it deleted:
+// either keeps spawn's global lease from being finished.
+func (r *reaper) reapCalque(ctx context.Context, acct account, grace time.Duration, now time.Time, sum *Summary) (string, int) {
+	left := func(format string, a ...any) (string, int) {
 		why := fmt.Sprintf(format, a...)
 		log.Printf("account-idle: account=%s tool=calque: %s", acct.accountID, why)
-		return "calque: " + why
+		return "calque: " + why, 0
 	}
 	if acct.calqueFor == nil || acct.calqueReaperFor == nil {
 		return left("no way to read or delete calque's footprint here; not reaped")
@@ -435,7 +503,7 @@ func (r *reaper) reapCalque(ctx context.Context, acct account, grace time.Durati
 	if deletable == 0 && !exists {
 		log.Printf("account-idle: account=%s tool=calque: nothing to reap (%d resource(s), none calque's to delete); its lease is not written",
 			acct.accountID, len(fp.Report.Resources))
-		return ""
+		return "", 0
 	}
 	observed, _, err := acct.lease.Observe(ctx, tool, lifecycle.ScopeGlobal, false)
 	if err != nil {
@@ -458,18 +526,19 @@ func (r *reaper) reapCalque(ctx context.Context, acct account, grace time.Durati
 		return left("not claimed: %v", err)
 	}
 	sum.CalqueIdleClaimed++
-	end, turn := r.reapCalqueClaimed(ctx, acct, lease, now, sum)
+	end, turn, deleted := r.reapCalqueClaimed(ctx, acct, lease, now, sum)
 	r.endLease(ctx, acct, string(tool), lifecycle.ScopeGlobal, lease, end, false, sum)
-	return turn
+	return turn, deleted
 }
 
 // reapCalqueClaimed runs calque's plan once its lease is claimed, and says
-// how the lease ends and what it left ("" for nothing).
-func (r *reaper) reapCalqueClaimed(ctx context.Context, acct account, lease *lifecycle.Lease, now time.Time, sum *Summary) (leaseEnd, string) {
-	left := func(format string, a ...any) (leaseEnd, string) {
+// how the lease ends, what it left ("" for nothing) and how many resources
+// it deleted.
+func (r *reaper) reapCalqueClaimed(ctx context.Context, acct account, lease *lifecycle.Lease, now time.Time, sum *Summary) (leaseEnd, string, int) {
+	left := func(format string, a ...any) (leaseEnd, string, int) {
 		why := fmt.Sprintf(format, a...)
 		log.Printf("account-idle: account=%s tool=calque: %s", acct.accountID, why)
-		return endRelease, "calque: " + why
+		return endRelease, "calque: " + why, 0
 	}
 	// Read again now that calque's lease is held: what started since the
 	// verdict releases it.
@@ -517,9 +586,9 @@ func (r *reaper) reapCalqueClaimed(ctx context.Context, acct account, lease *lif
 	switch end {
 	case endLost:
 		log.Printf("account-idle: account=%s tool=calque: the lease was lost mid-reap (a hold or another teardown took it); the rest was not deleted", acct.accountID)
-		return end, "calque: its lease was lost mid-reap"
+		return end, "calque: its lease was lost mid-reap", t.deleted
 	case endRelease:
-		return end, fmt.Sprintf("calque: %d of its resources are left for now", t.leftForNow)
+		return end, fmt.Sprintf("calque: %d of its resources are left for now", t.leftForNow), t.deleted
 	}
-	return end, ""
+	return end, "", t.deleted
 }

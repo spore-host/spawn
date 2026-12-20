@@ -651,21 +651,10 @@ func deleteSporedManagedPolicy(ctx context.Context, api sporedPolicyDeleter, arn
 	if !isSporedManagedPolicyARN(arn) {
 		return fmt.Errorf("refusing to delete %s: not a spored managed policy at %s", arn, sporedPolicyPath)
 	}
-	// Retried here, as retryIAMWrite retries, rather than through it: the
-	// IAM coverage of a program is derived from its call graph
-	// (internal/iamcoverage), which counts every function passed to
-	// retryIAMWrite as called from each of its callers. Through it, the
-	// reaper's account-idle teardown, which reaches this delete, would be
-	// held to grant every IAM write retryIAMWrite makes for spawn's creators
-	// (CreatePolicy, PutRolePolicy, AttachRolePolicy, ...) (spawn#1657).
-	var err error
-	for attempt := 0; attempt < 5; attempt++ {
-		_, err = api.DeletePolicy(ctx, &iam.DeletePolicyInput{PolicyArn: aws.String(arn)})
-		if err == nil || !isThrottle(err) && !isConcurrentModification(err) {
-			break
-		}
-		time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
-	}
+	err := retryIAMWrite(func() error {
+		_, e := api.DeletePolicy(ctx, &iam.DeletePolicyInput{PolicyArn: aws.String(arn)})
+		return e
+	})
 	if err == nil || isNoSuchEntity(err) || isDeleteConflict(err) {
 		return nil
 	}

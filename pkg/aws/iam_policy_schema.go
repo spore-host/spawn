@@ -112,6 +112,32 @@ const (
 	sporedBaselinePolicyBase = "spored-baseline-policy"
 )
 
+// IsSporedRoleInlinePolicyName reports whether name is an inline policy that
+// spawn writes on spored-instance-role: the spored grants under their
+// legacy unversioned name ("spored-policy", CLIs up to v0.161.0) or a
+// versioned one ("spored-policy-v<N>", putSporedGrants's inline fallback),
+// and a self-hosted DNS updater's invoke grant ("spored-dns-invoke-<8 hex>",
+// DNSInvokePolicyName). pkg/teardown deletes these alone with the role, and
+// refuses a role that carries any other inline policy (spawn#1657).
+func IsSporedRoleInlinePolicyName(name string) bool {
+	if name == sporedRolePolicyBase {
+		return true
+	}
+	if _, ok := parseVersionedPolicyName(sporedRolePolicyBase, name); ok {
+		return true
+	}
+	h, ok := strings.CutPrefix(name, "spored-dns-invoke-")
+	if !ok || len(h) != 8 {
+		return false
+	}
+	for _, r := range h {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // versionedPolicyName is base's policy name at schema.
 func versionedPolicyName(base string, schema int) string {
 	return fmt.Sprintf("%s-v%d", base, schema)

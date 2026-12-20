@@ -763,3 +763,28 @@ func keys(m map[string]string) []string {
 	sort.Strings(out)
 	return out
 }
+
+// IsSporedRoleInlinePolicyName names exactly what spawn writes inline on
+// spored-instance-role, under the names its writers use, and nothing a user
+// might have added (spawn#1657).
+func TestIsSporedRoleInlinePolicyName(t *testing.T) {
+	for _, name := range []string{
+		sporedRolePolicyBase,
+		versionedPolicyName(sporedRolePolicyBase, 1),
+		versionedPolicyName(sporedRolePolicyBase, sporedPolicySchema),
+		DNSInvokePolicyName("arn:aws:lambda:us-east-1:123456789012:function:dns"),
+	} {
+		if !IsSporedRoleInlinePolicyName(name) {
+			t.Errorf("%q, which spawn writes, is not spawn's", name)
+		}
+	}
+	for _, name := range []string{
+		"", "spored-policy-v", "spored-policy-v0", "spored-policy-vx", "spored-policy-v4-extra",
+		"spored-baseline-policy", "spored-dns-invoke-", "spored-dns-invoke-0123abc", "spored-dns-invoke-0123abcd0",
+		"spored-dns-invoke-0123ABCD", "microbiome-demo-ec2-describe", "omics-demo-ec2", "spawn-inline-policy",
+	} {
+		if IsSporedRoleInlinePolicyName(name) {
+			t.Errorf("%q is taken for spawn's", name)
+		}
+	}
+}

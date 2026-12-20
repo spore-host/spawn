@@ -13,6 +13,7 @@ import (
 	"github.com/spore-host/libs/lifecycle"
 	libtags "github.com/spore-host/libs/tags"
 
+	spawnaws "github.com/spore-host/spawn/pkg/aws"
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
 	"github.com/spore-host/spawn/pkg/leasejudge"
 	"github.com/spore-host/spawn/pkg/teardown"
@@ -367,15 +368,18 @@ func TestAccountIdleReapBothToolsEndToEnd(t *testing.T) {
 			t.Errorf("calque's %s was re-read: %s", res.Name, res.Reason)
 		}
 	}
+	// calque deleted something after spawn's footprint was read, so
+	// spawn's global lease is released, not finished (see
+	// TestAccountIdleCalqueDeletingReleasesSpawnsGlobal).
 	if sum.CalqueIdleClaimed != 1 || sum.CalqueIdleReaped != 1 || sum.CalqueIdleDeleted != 3 || sum.CalqueIdleFinished != 1 ||
-		sum.CalqueIdleLeftForNow != 0 || sum.CalqueIdleFailed != 0 || sum.AccountIdleFinished != 2 || sum.Errors != 0 {
+		sum.CalqueIdleLeftForNow != 0 || sum.CalqueIdleFailed != 0 || sum.AccountIdleFinished != 1 || sum.Errors != 0 {
 		t.Errorf("summary %+v", sum)
 	}
-	if w.exists(string(calquefootprint.Tool), lifecycle.ScopeGlobal) || w.exists(string(fs.Tool), lifecycle.ScopeGlobal) {
-		t.Error("a lease item is left after both reaps finished")
+	if w.exists(string(calquefootprint.Tool), lifecycle.ScopeGlobal) {
+		t.Error("calque's lease item is left after its reap finished")
 	}
-	if d := w.table.Deletions(); len(d) != 1 {
-		t.Errorf("table deletions %+v, want one, after spawn's global finish", d)
+	if it := w.item(lifecycle.ScopeGlobal); it.State != lifecycle.StateActive || it.Lease != nil {
+		t.Errorf("spawn's global: %+v, want released", it)
 	}
 	logs := w.logs.String()
 	wantLogs(t, logs,
@@ -386,6 +390,7 @@ func TestAccountIdleReapBothToolsEndToEnd(t *testing.T) {
 		"account-idle REAP tool=calque account="+idleAcct+" deleted=3 gone=0 kept=3 refused=0 skipped=0 failed=0 left_for_now=0 lease=finish",
 		"account-idle: tool=calque account="+idleAcct+" region=global: finished: the lease item is deleted",
 		"account-idle REAP account="+idleAcct+" region=global deleted=3",
+		"region=global: spawn's plan is done, but the lease is released, not finished: calque deleted 3 resource(s) after spawn's footprint was read",
 	)
 	// calque's lines come before spawn's global plan's.
 	if strings.Index(logs, "account-idle REAP tool=calque account="+idleAcct+" deleted=") > strings.Index(logs, "account-idle DELETED account="+idleAcct+" region=global ") {
@@ -393,6 +398,52 @@ func TestAccountIdleReapBothToolsEndToEnd(t *testing.T) {
 	}
 	if strings.Contains(logs, "account-idle REPORT") {
 		t.Errorf("a reap logged a report:\n%s", logs)
+	}
+}
+
+// spawn's plan is made from a footprint read before calque's turn. A spored
+// policy attached to calque-pool-worker is skipped behind that role, which
+// spawn's footprint lists as calque's (kept); calque then deletes the role.
+// Were spawn's global lease finished, the scope would not be judged again
+// until a creator marked it, and the policy would stay. It is released
+// instead, and the next run, from a fresh footprint, deletes the policy and
+// finishes.
+func TestAccountIdleCalqueDeletingReleasesSpawnsGlobal(t *testing.T) {
+	w, order := reapWorld(t, accountIdleReap)
+	held := "arn:aws:iam::" + idleAcct + ":policy/spore-host/spored-policy-v4"
+	policy := reapRes(held, fs.TypeManagedPolicy, fs.RegionGlobal, "spored-policy-v4", spawnTags(), fs.Facts{})
+	theirs := reapRes(calqueRole, fs.TypeRole, fs.RegionGlobal, "calque-pool-worker",
+		map[string]string{libtags.ManagedBy: string(calquefootprint.Tool), "calque:managed": "true"}, fs.Facts{}, held)
+	w.report.Resources = []footprint.Resource{policy, theirs}
+	w.calque = calquePlan(w)
+	sum := w.due(reapScopes...)
+	if slices.Contains(*order, held) {
+		t.Fatalf("the policy was deleted while spawn's plan had calque's role holding it: %v", *order)
+	}
+	if want := []string{calqueQueue, calqueProfile, calqueRole}; !slices.Equal(*order, want) {
+		t.Errorf("deleted %v, want calque's %v", *order, want)
+	}
+	if it := w.item(lifecycle.ScopeGlobal); it.State != lifecycle.StateActive || it.Lease != nil {
+		t.Fatalf("spawn's global: %+v, want released, so that it is judged again", it)
+	}
+	if sum.CalqueIdleDeleted != 3 || sum.AccountIdleFinished != 1 {
+		t.Errorf("summary %+v; want calque's 3 deleted and only us-east-1 finished", sum)
+	}
+	wantLogs(t, w.logs.String(), "outcome=skipped type=AWS::IAM::ManagedPolicy name=spored-policy-v4",
+		"region=global: spawn's plan is done, but the lease is released, not finished: calque deleted 3 resource(s) after spawn's footprint was read; the next run plans what they held")
+
+	// The next run: calque's role is gone from both footprints.
+	w.report.Resources = []footprint.Resource{policy}
+	w.calque = nil
+	*order = nil
+	w.run() // the release left it ACTIVE: observed idle from now
+	w.clock.add(leasejudge.MarkBound + 25*time.Hour)
+	sum = w.run()
+	if want := []string{held}; !slices.Equal(*order, want) {
+		t.Errorf("next run deleted %v, want %v", *order, want)
+	}
+	if sum.AccountIdleFinished != 1 || w.exists(string(fs.Tool), lifecycle.ScopeGlobal) {
+		t.Errorf("next run: %+v; want spawn's global finished", sum)
 	}
 }
 
@@ -569,6 +620,159 @@ func TestAccountIdleReapHeldGlobalReapsNoCalque(t *testing.T) {
 	}
 	if strings.Contains(w.logs.String(), "tool=calque") {
 		t.Errorf("calque was read or reported under a held reap:\n%s", w.logs.String())
+	}
+}
+
+// A global plan held for an incomplete footprint (a listing that failed) is
+// claimed, then released unplanned, and calque's turn never comes either:
+// nothing of calque's is deleted and no calque lease is written, though
+// calque's own footprint is complete. Its reap runs only for a global plan
+// with no hold of either kind.
+func TestAccountIdleReapIncompleteGlobalReapsNoCalque(t *testing.T) {
+	w, order := reapWorld(t, accountIdleReap)
+	w.calque = calquePlan(w)
+	w.gaps = []spawnaws.FootprintGap{{Region: lifecycle.ScopeGlobal, Warning: "global: iam roles: AccessDenied"}}
+	sum := w.due(reapScopes...)
+	// The global gap holds the global plan only: the region's is reaped.
+	if want := []string{reapSG}; !slices.Equal(*order, want) || len(w.calqueDeleter.deleted) != 0 || sum.CalqueIdleClaimed != 0 || sum.AccountIdleHeldIncomplete != 1 {
+		t.Errorf("deleted %v (want %v), calque deleted %v; %+v", *order, want, w.calqueDeleter.deleted, sum)
+	}
+	if w.exists(string(calquefootprint.Tool), lifecycle.ScopeGlobal) {
+		t.Error("calque's lease was written under a held global plan")
+	}
+	if it := w.item(lifecycle.ScopeGlobal); it.State != lifecycle.StateActive || it.Lease != nil {
+		t.Errorf("spawn's global: %+v, want released", it)
+	}
+	if strings.Contains(w.logs.String(), "tool=calque") {
+		t.Errorf("calque was read, reaped or reported under a held reap:\n%s", w.logs.String())
+	}
+	wantLogs(t, w.logs.String(), "region=global: held: the footprint is incomplete, listings failed: global: iam roles: AccessDenied; released, nothing planned or deleted")
+}
+
+// calque's own lease, there before this run and idle for less than the
+// grace by its own record, refuses calque's turn: nothing of calque's is
+// deleted, and spawn's global lease is released, not finished. (A fresh
+// item, written by this turn, is claimed at once: spawn's grace has passed.)
+func TestAccountIdleCalqueLeaseIdleUnderTheGraceRefusesTheTurn(t *testing.T) {
+	w, order := reapWorld(t, accountIdleReap)
+	w.calque = calquePlan(w)
+	w.markActive(reapScopes...)
+	w.run()
+	w.clock.add(leasejudge.MarkBound + 25*time.Hour)
+	// A calque client observed calque idle two hours ago: the item exists
+	// and has been idle 2 h of the 24 h grace.
+	cq := w.creator("calque-teardown")
+	w.clock.add(-2 * time.Hour)
+	if _, _, err := cq.Observe(context.Background(), calquefootprint.Tool, lifecycle.ScopeGlobal, false); err != nil {
+		t.Fatal(err)
+	}
+	w.clock.add(2 * time.Hour)
+	sum := w.run()
+	if len(w.calqueDeleter.deleted) != 0 || sum.CalqueIdleClaimed != 0 {
+		t.Errorf("calque deleted %v inside its own grace; %+v", w.calqueDeleter.deleted, sum)
+	}
+	if want := []string{reapSG, reapProfile, reapRole, reapPolicy}; !slices.Equal(*order, want) {
+		t.Errorf("deleted %v, want spawn's plan, %v", *order, want)
+	}
+	if it := w.item(lifecycle.ScopeGlobal); it.State != lifecycle.StateActive || it.Lease != nil {
+		t.Errorf("spawn's global: %+v, want released", it)
+	}
+	wantLogs(t, w.logs.String(), "tool=calque: its lease has been idle for 2h0m0s of the 24h0m0s grace; not reaped",
+		"the lease is released, not finished: calque: its lease has been idle for 2h0m0s")
+}
+
+// calque's creators mark tool#calque#global before each create (calque#253).
+// A mark within the hour refuses calque's turn, and so does one made after
+// the reaper observed calque's lease idle, as late as right before the
+// claim's write: the mark bumps the epoch, so the claim, made exactly as
+// observed, fails. Either way
+// nothing of calque's is deleted, and spawn's global lease is released.
+func TestAccountIdleACalqueCreatorsMarkFencesTheTurn(t *testing.T) {
+	calqueGlobal := "tool#" + string(calquefootprint.Tool) + "#" + lifecycle.ScopeGlobal
+	for name, tc := range map[string]struct {
+		before  bool // mark before the run, rather than between the claim's read and its write
+		wantLog string
+	}{
+		"marked within the hour":      {true, "tool=calque: in use by its lease: a creator"},
+		"marked as the reaper claims": {false, "tool=calque: not claimed: lifecycle: calque/global not claimable: changed while claiming"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, order := reapWorld(t, accountIdleReap)
+			w.calque = calquePlan(w)
+			w.markActive(reapScopes...)
+			w.run()
+			w.clock.add(leasejudge.MarkBound + 25*time.Hour)
+			cq := w.creator("calque-cli")
+			if tc.before {
+				w.clock.add(-30 * time.Minute)
+				if err := cq.MarkActive(context.Background(), calquefootprint.Tool, lifecycle.ScopeGlobal); err != nil {
+					t.Fatal(err)
+				}
+				w.clock.add(30 * time.Minute)
+			} else {
+				marked := false
+				w.beforeClaim = func(key string) {
+					if key != calqueGlobal || marked {
+						return
+					}
+					marked = true
+					if err := cq.MarkActive(context.Background(), calquefootprint.Tool, lifecycle.ScopeGlobal); err != nil {
+						t.Errorf("the calque creator's MarkActive: %v", err)
+					}
+				}
+			}
+			sum := w.run()
+			if len(w.calqueDeleter.deleted) != 0 || len(w.calqueDeleter.describedARNs) != 0 || sum.CalqueIdleClaimed != 0 {
+				t.Errorf("calque's turn ran past a creator's mark: deleted %v, read %v; %+v",
+					w.calqueDeleter.deleted, w.calqueDeleter.describedARNs, sum)
+			}
+			if want := []string{reapSG, reapProfile, reapRole, reapPolicy}; !slices.Equal(*order, want) {
+				t.Errorf("deleted %v, want spawn's plan, %v", *order, want)
+			}
+			if it := w.item(lifecycle.ScopeGlobal); it.State != lifecycle.StateActive || it.Lease != nil {
+				t.Errorf("spawn's global: %+v, want released", it)
+			}
+			// The creator's mark stands: no lease, and its time is on the item,
+			// so the next run's verdict sees it too.
+			it, ok, err := w.lease.Get(context.Background(), calquefootprint.Tool, lifecycle.ScopeGlobal)
+			if err != nil || !ok || it.Lease != nil || it.PulseAt.IsZero() {
+				t.Errorf("calque's global: %+v (exists %v, %v), want the creator's mark standing", it, ok, err)
+			}
+			wantLogs(t, w.logs.String(), tc.wantLog, "the lease is released, not finished: calque:")
+		})
+	}
+}
+
+// A detached spawn volume (litter in spawn's footprint) may hold a user's
+// data: the reaper plans it as user data, which every teardown keeps, and
+// says so, in report mode as in reap mode. It is never re-read or deleted,
+// and it is kept for good: the region's lease is still finished.
+func TestAccountIdleKeepsSpawnsVolumes(t *testing.T) {
+	vol := "arn:aws:ec2:us-east-1:" + idleAcct + ":volume/vol-0123456789abcdef0"
+	for _, mode := range []string{accountIdleReport, accountIdleReap} {
+		t.Run(mode, func(t *testing.T) {
+			w, order := reapWorld(t, accountIdleReport)
+			w.setMode(mode)
+			w.report.Resources = append(w.report.Resources,
+				reapRes(vol, fs.TypeVolume, "us-east-1", "vol-0123456789abcdef0", spawnTags(), fs.Facts{}))
+			if r := w.report.Resources[len(w.report.Resources)-1]; r.Class != footprint.ClassLitter || !r.Deletable {
+				t.Fatalf("spawn's footprint plans the detached volume %s deletable=%v; the test assumes litter", r.Class, r.Deletable)
+			}
+			sum := w.due(reapScopes...)
+			if slices.Contains(*order, vol) || slices.Contains(w.deleter.describedARNs, vol) {
+				t.Errorf("a volume was re-read or deleted: deleted %v, re-read %v", *order, w.deleter.describedARNs)
+			}
+			label := "REPORT"
+			if mode == accountIdleReap {
+				label = "REAP"
+				if sum.AccountIdleFinished != 2 {
+					t.Errorf("summary %+v; want both leases finished: the volume is kept for good", sum)
+				}
+			}
+			wantLogs(t, w.logs.String(),
+				"account-idle "+label+" account="+idleAcct+" region=us-east-1 outcome=kept type=AWS::EC2::Volume name=vol-0123456789abcdef0 arn="+vol+
+					` reason="class user-data is never deleted by teardown (user-data: `+teardown.KeepVolumeReason+`)"`)
+		})
 	}
 }
 

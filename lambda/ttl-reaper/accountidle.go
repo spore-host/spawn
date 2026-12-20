@@ -46,7 +46,7 @@ import (
 // (pkg/teardown.NewReportOnly) that cannot delete, logs every row and a
 // summary, and releases the lease: it deletes nothing. In reap mode
 // (REAPER_ACCOUNT_IDLE=reap, spawn#1657) it runs the same plan in ModeReap
-// with pkg/teardown.New, and finishes the lease when nothing is left for now,
+// with pkg/teardown.NewAccountIdle, and finishes the lease when nothing is left for now,
 // else releases it; calque's footprint is deleted only under
 // REAPER_CALQUE_IDLE=reap (calque#229). What reap deletes, in what order,
 // what it never deletes, and how each lease ends are in accountidle_reap.go.
@@ -882,10 +882,10 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 		}
 		// calque's turn, when it reaps: before spawn's global plan, whose
 		// managed policies calque's roles may hold (accountidle_reap.go).
-		calqueLeft := ""
+		calqueLeft, calqueDeleted := "", 0
 		calqueReaped := scope == lifecycle.ScopeGlobal && h.none() && r.calqueReaps()
 		if calqueReaped {
-			calqueLeft = r.reapCalque(ctx, acct, grace, now, sum)
+			calqueLeft, calqueDeleted = r.reapCalque(ctx, acct, grace, now, sum)
 		}
 		end := endRelease
 		if r.spawnReaps() {
@@ -905,11 +905,21 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 			if !calqueReaped && (h.none() || r.accountIdle != accountIdleReap) {
 				calqueLeft = r.reportCalque(ctx, acct, now)
 			}
-			if end == endFinish && calqueLeft != "" {
+			switch {
+			case end != endFinish:
+			case calqueLeft != "":
 				// A finished global scope is not judged again until a spawn
 				// creator marks it: keep it while calque has anything left.
 				end = endRelease
 				log.Printf("account-idle: account=%s region=%s: spawn's plan is done, but the lease is released, not finished: %s", acct.accountID, scope, calqueLeft)
+			case calqueDeleted > 0:
+				// spawn's plan was made from a footprint read before
+				// calque's turn: a spored policy that a calque role held
+				// then was kept with it, though the role is gone now. The
+				// next run plans from a fresh footprint (spawn#1657).
+				end = endRelease
+				log.Printf("account-idle: account=%s region=%s: spawn's plan is done, but the lease is released, not finished: calque deleted %d resource(s) after spawn's footprint was read; the next run plans what they held",
+					acct.accountID, scope, calqueDeleted)
 			}
 			// Global is the last scope: every other one has been judged
 			// and, if it was due, reported.
@@ -938,7 +948,7 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 // idleFootprint is what account.footprintFor gives the sweep: spawn's
 // footprint, the listings it could not complete that leave a plan a blind
 // spot (pkg/aws FootprintGap), and a deleter that re-checks a plan and
-// cannot delete. reaper is the deleter that does delete (pkg/teardown.New),
+// cannot delete. reaper is the deleter that does delete (pkg/teardown.NewAccountIdle),
 // set by the sweep only when spawn reaps (account.reaperFor).
 type idleFootprint struct {
 	report  *footprint.Report
@@ -1060,13 +1070,7 @@ func (r *reaper) reportScope(ctx context.Context, acct account, scope string, fp
 	for _, w := range rep.Warnings {
 		log.Printf("account-idle REPORT account=%s region=%s%s warning=%q", acct.accountID, scope, label, w)
 	}
-	var rs []footprint.Resource
-	for _, res := range rep.Resources {
-		if res.Region == scope || (scope == lifecycle.ScopeGlobal && res.Region == fs.RegionGlobal) {
-			rs = append(rs, res)
-		}
-	}
-	plan, err := footprint.NewPlan(fs.Tool, fs.Patterns, rs)
+	plan, err := footprint.NewPlan(fs.Tool, fs.Patterns, scopeResources(rep, scope))
 	if err != nil {
 		log.Printf("account-idle: account=%s region=%s: plan: %v", acct.accountID, scope, err)
 		return false

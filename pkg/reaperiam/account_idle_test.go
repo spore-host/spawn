@@ -1,6 +1,7 @@
 package reaperiam
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -114,6 +115,67 @@ func TestReaperCannotDeleteAPolicy(t *testing.T) {
 		}
 		if !deletes {
 			t.Errorf("%s grants no iam:DeletePolicy on %s: the account-idle reap cannot delete spawn's policies", where, SporedPolicyARN)
+		}
+	}
+}
+
+// spawn#1657: every copy denies iam:DeletePolicy and DeletePolicyVersion on
+// any managed policy tagged spore-host:permanent=true, and on any tagged
+// spore-host:role=service, as lagotto#333 denies role=service: whatever a
+// teardown's code decides, IAM keeps them. One Deny per tag: a condition
+// block ANDs its keys, so one statement with both would deny only a policy
+// that carries both.
+func TestReaperCannotDeleteAPermanentOrServicePolicy(t *testing.T) {
+	want := map[string]bool{}
+	for _, c := range []map[string]map[string]string{PermanentTagCondition, ServiceTagCondition} {
+		for _, a := range []string{"iam:DeletePolicy", "iam:DeletePolicyVersion"} {
+			want[grant{Effect: "Deny", Action: a, Resources: AnyPolicyARN, Condition: canonicalJSON(t, c)}.String()] = true
+		}
+	}
+	if got := PermanentTagCondition["StringEquals"]["aws:ResourceTag/spore-host:permanent"]; got != "true" {
+		t.Errorf("PermanentTagCondition matches %q, want true", got)
+	}
+	if got := ServiceTagCondition["StringEquals"]["aws:ResourceTag/spore-host:role"]; got != "service" {
+		t.Errorf("ServiceTagCondition matches %q, want service", got)
+	}
+	for where, grants := range map[string]map[grant]bool{
+		"pkg/reaperiam":                 reaperIAMGrants(t),
+		samTemplatePath + " (ScanSelf)": explode(t, samTemplatePath, samScanSelfStatements(t)),
+		crossAccountRolePath:            explode(t, crossAccountRolePath, crossAccountRoleStatements(t)),
+	} {
+		have := map[string]bool{}
+		for g := range grants {
+			have[g.String()] = true
+		}
+		for w := range want {
+			if !have[w] {
+				t.Errorf("%s lacks %s", where, w)
+			}
+		}
+	}
+}
+
+// spawn#1657: the account-idle reap deletes no volume (a detached one may
+// hold a user's data; pkg/teardown.NewAccountIdle keeps them) and terminates
+// nothing, so no copy grants ec2:DeleteVolume, or ec2:DisassociateAddress,
+// which only a terminate's Elastic IP release made. And IAM authorizes
+// RemoveRoleFromInstanceProfile on the instance profile alone: the reap's
+// grants of it are on profiles, never on a role.
+func TestTheReapDeletesNoVolume(t *testing.T) {
+	for where, grants := range map[string]map[grant]bool{
+		"pkg/reaperiam":                 reaperIAMGrants(t),
+		samTemplatePath + " (ScanSelf)": explode(t, samTemplatePath, samScanSelfStatements(t)),
+		crossAccountRolePath:            explode(t, crossAccountRolePath, crossAccountRoleStatements(t)),
+	} {
+		for g := range grants {
+			if g.Effect == "Allow" && (g.Action == "ec2:DeleteVolume" || g.Action == "ec2:DisassociateAddress") {
+				t.Errorf("%s: %s", where, g)
+			}
+		}
+	}
+	for _, st := range AccountIdleReapStatements() {
+		if slices.Contains(st.Action, "iam:RemoveRoleFromInstanceProfile") && !strings.Contains(st.Resource, ":instance-profile/") {
+			t.Errorf("RemoveRoleFromInstanceProfile on %s: IAM authorizes it on the profile only, so a grant on a role is dead", st.Resource)
 		}
 	}
 }

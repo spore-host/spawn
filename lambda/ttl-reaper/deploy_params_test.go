@@ -2,10 +2,12 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -120,6 +122,17 @@ const liveParams = `[
 // params file plus whatever it reported on stderr.
 func runMerge(t *testing.T, summary, live, explicit string) (map[string]string, string) {
 	t.Helper()
+	got, stderr, err := runMergeResult(t, summary, live, explicit)
+	if err != nil {
+		t.Fatalf("merge failed: %v\nstderr: %s", err, stderr)
+	}
+	return got, stderr
+}
+
+// runMergeResult is runMerge that returns the script's failure instead of
+// failing the test.
+func runMergeResult(t *testing.T, summary, live, explicit string) (map[string]string, string, error) {
+	t.Helper()
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not available")
 	}
@@ -140,7 +153,7 @@ func runMerge(t *testing.T, summary, live, explicit string) (map[string]string, 
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("merge failed: %v\nstderr: %s", err, stderr.String())
+		return nil, stderr.String(), err
 	}
 
 	got := map[string]string{}
@@ -154,7 +167,38 @@ func runMerge(t *testing.T, summary, live, explicit string) (map[string]string, 
 		}
 		got[k] = strings.Trim(v, `"`)
 	}
-	return got, stderr.String()
+	return got, stderr.String(), nil
+}
+
+// completeLive is live with every other parameter summary declares added at
+// its template default: a stack deployed from this template, as live has it.
+// except are left out, as parameters the stack predates.
+func completeLive(t *testing.T, summary, live string, except ...string) string {
+	t.Helper()
+	var sum struct {
+		Parameters []struct{ ParameterKey, DefaultValue string }
+	}
+	var have []map[string]string
+	if err := json.Unmarshal([]byte(summary), &sum); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(live), &have); err != nil {
+		t.Fatal(err)
+	}
+	present := map[string]bool{}
+	for _, p := range have {
+		present[p["ParameterKey"]] = true
+	}
+	for _, p := range sum.Parameters {
+		if !present[p.ParameterKey] && !slices.Contains(except, p.ParameterKey) {
+			have = append(have, map[string]string{"ParameterKey": p.ParameterKey, "ParameterValue": p.DefaultValue})
+		}
+	}
+	b, err := json.Marshal(have)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
 
 // TestDeployWithNoOverridesChangesNothing is spawn#650, and the assertion that
@@ -169,13 +213,15 @@ func runMerge(t *testing.T, summary, live, explicit string) (map[string]string, 
 // fired into nothing, including the not-invoked alarm that exists to catch a
 // stopped reaper.
 func TestDeployWithNoOverridesChangesNothing(t *testing.T) {
-	got, stderr := runMerge(t, templateSummaryFromTemplate(t), liveParams, "")
+	summary := templateSummaryFromTemplate(t)
+	full := completeLive(t, summary, liveParams)
+	got, stderr := runMerge(t, summary, full, "")
 
 	var live []struct {
 		ParameterKey   string
 		ParameterValue string
 	}
-	if err := json.Unmarshal([]byte(liveParams), &live); err != nil {
+	if err := json.Unmarshal([]byte(full), &live); err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range live {
@@ -190,8 +236,22 @@ func TestDeployWithNoOverridesChangesNothing(t *testing.T) {
 		t.Errorf("DryRun = %q, want \"false\": a plain `make deploy` must NOT disarm an "+
 			"armed reaper", got["DryRun"])
 	}
-	if !strings.Contains(stderr, "changes no parameters") {
-		t.Errorf("a no-override deploy should say it changes nothing, got: %s", stderr)
+	if want := fmt.Sprintf("changes no parameters (code only); %d inherited", len(live)); !strings.Contains(stderr, want) {
+		t.Errorf("a no-override deploy should say %q, got: %s", want, stderr)
+	}
+}
+
+// A parameter this template adds to a stack that predates it (CalqueIdle,
+// spawn#1657) starts at its template default, and the deploy says so: it is
+// a change, not "code only".
+func TestANewParameterIsAddedAndSaidSo(t *testing.T) {
+	summary := templateSummaryFromTemplate(t)
+	got, stderr := runMerge(t, summary, completeLive(t, summary, liveParams, "CalqueIdle"), "")
+	if got["CalqueIdle"] != "report" {
+		t.Errorf("CalqueIdle = %q, want the template default report", got["CalqueIdle"])
+	}
+	if !strings.Contains(stderr, "CalqueIdle: (new parameter) -> 'report'  (template default)") || strings.Contains(stderr, "changes no parameters") {
+		t.Errorf("the new parameter is not reported as added, with its default:\n%s", stderr)
 	}
 }
 
@@ -1143,15 +1203,42 @@ func TestAccountIdleSwitchesSurviveAMakeDeploy(t *testing.T) {
 		return out
 	}
 	plain, _ := explicitFromMakefile(t)
-	for _, live := range [][2]string{{"reap", "report"}, {"report", "reap"}, {"reap", "reap"}, {"off", "reap"}} {
+	for _, live := range [][2]string{{"report", "report"}, {"off", "report"}, {"report", "report"}} {
 		got, _ := runMerge(t, summary, withLive("AccountIdle", live[0], "CalqueIdle", live[1]), toExplicit(plain))
 		if got["AccountIdle"] != live[0] || got["CalqueIdle"] != live[1] {
 			t.Errorf("plain make deploy over a stack with AccountIdle=%s CalqueIdle=%s sent AccountIdle=%q CalqueIdle=%q: "+
 				"a deploy that did not mention them changed them", live[0], live[1], got["AccountIdle"], got["CalqueIdle"])
 		}
 	}
+	// A live reap is never carried by a deploy that did not ask for it: it is
+	// refused, naming the switch and both ways out (spawn#1657's release
+	// gate: a reaper built before #1657 only reported under reap).
+	for _, live := range [][2]string{{"reap", "report"}, {"report", "reap"}, {"reap", "reap"}, {"off", "reap"}} {
+		_, stderr, err := runMergeResult(t, summary, withLive("AccountIdle", live[0], "CalqueIdle", live[1]), toExplicit(plain))
+		if err == nil {
+			t.Errorf("plain make deploy over AccountIdle=%s CalqueIdle=%s was not refused", live[0], live[1])
+			continue
+		}
+		for i, key := range []string{"AccountIdle", "CalqueIdle"} {
+			mk := map[string]string{"AccountIdle": "ACCOUNT_IDLE", "CalqueIdle": "CALQUE_IDLE"}[key]
+			named := strings.Contains(stderr, "REFUSED: "+key+"=reap is live")
+			if named != (live[i] == "reap") || (named && !strings.Contains(stderr, "make deploy "+mk+"=reap") ||
+				named && !strings.Contains(stderr, "make deploy "+mk+"=report")) {
+				t.Errorf("over AccountIdle=%s CalqueIdle=%s the refusal names %s wrongly:\n%s", live[0], live[1], key, stderr)
+			}
+		}
+	}
+	both, _ := explicitFromMakefile(t, "ACCOUNT_IDLE=reap", "CALQUE_IDLE=reap")
+	got, stderr := runMerge(t, summary, withLive("AccountIdle", "reap", "CalqueIdle", "reap"), toExplicit(both))
+	if got["AccountIdle"] != "reap" || got["CalqueIdle"] != "reap" || !strings.Contains(stderr, "!!! AccountIdle=reap (explicit): this reaper DELETES") {
+		t.Errorf("make deploy ACCOUNT_IDLE=reap CALQUE_IDLE=reap over both live reap: AccountIdle=%q CalqueIdle=%q\n%s", got["AccountIdle"], got["CalqueIdle"], stderr)
+	}
+	off, _ := explicitFromMakefile(t, "ACCOUNT_IDLE=report")
+	if got, _ := runMerge(t, summary, withLive("AccountIdle", "reap", "CalqueIdle", "report"), toExplicit(off)); got["AccountIdle"] != "report" {
+		t.Errorf("make deploy ACCOUNT_IDLE=report over a live reap sent %q", got["AccountIdle"])
+	}
 
-	got, _ := runMerge(t, summary, liveParams, toExplicit(plain))
+	got, _ = runMerge(t, summary, liveParams, toExplicit(plain))
 	if got["AccountIdle"] != "report" || got["CalqueIdle"] != "report" {
 		t.Errorf("a stack predating the switches got AccountIdle=%q CalqueIdle=%q, want the template default 'report' "+
 			"for both: deploying this change must delete nothing", got["AccountIdle"], got["CalqueIdle"])
@@ -1164,9 +1251,9 @@ func TestAccountIdleSwitchesSurviveAMakeDeploy(t *testing.T) {
 			got["CalqueIdle"], got["AccountIdle"])
 	}
 	set, _ = explicitFromMakefile(t, "ACCOUNT_IDLE=reap")
-	got, _ = runMerge(t, summary, withLive("AccountIdle", "report", "CalqueIdle", "reap"), toExplicit(set))
-	if got["AccountIdle"] != "reap" || got["CalqueIdle"] != "reap" {
-		t.Errorf("make deploy ACCOUNT_IDLE=reap sent AccountIdle=%q CalqueIdle=%q, want reap and the live reap",
+	got, _ = runMerge(t, summary, withLive("AccountIdle", "report", "CalqueIdle", "report"), toExplicit(set))
+	if got["AccountIdle"] != "reap" || got["CalqueIdle"] != "report" {
+		t.Errorf("make deploy ACCOUNT_IDLE=reap sent AccountIdle=%q CalqueIdle=%q, want reap and the live report",
 			got["AccountIdle"], got["CalqueIdle"])
 	}
 }

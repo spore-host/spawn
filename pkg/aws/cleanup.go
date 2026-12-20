@@ -619,12 +619,64 @@ func DeletionOrder(resources []ManagedResource) []ManagedResource {
 // remove a running/pending EC2 instance — cleanup never terminates live compute
 // (#259); callers must stop/terminate those explicitly.
 func (c *Client) RemoveResource(ctx context.Context, r ManagedResource) error {
-	if handled, err := c.removeTeardownResource(ctx, r); handled {
-		return err
-	}
 	cfg := c.regionalConfig(r.Region)
 
 	switch {
+	case r.ResourceType == "instance":
+		if r.IsRunningInstance() {
+			return fmt.Errorf("refusing to remove running instance %s — stop or terminate it first", r.ID)
+		}
+		// stopped/stopping instances: terminate. Tolerate NotFound like every
+		// other branch here — an instance already gone (e.g. tag-mapping
+		// residue that slipped past the removable/alreadyGone split) is a
+		// satisfied request, not a failure (spawn#516).
+		return ignoreNotFound(c.Terminate(ctx, cfg.Region, r.ID), "InvalidInstanceID.NotFound")
+
+	case r.ResourceType == "security-group":
+		ec2c := ec2.NewFromConfig(cfg)
+		_, err := ec2c.DeleteSecurityGroup(ctx, &ec2.DeleteSecurityGroupInput{GroupId: aws.String(r.ID)})
+		return ignoreNotFound(err, "InvalidGroup.NotFound")
+
+	case r.ResourceType == "placement-group":
+		// r.ID is the group NAME — a placement group has no id. The retrying
+		// delete is used here too: cleanup commonly follows a terminate, and
+		// TerminateInstances is asynchronous, so the same race applies (#685).
+		return ignoreNotFound(
+			c.DeletePlacementGroupWithRetry(ctx, r.ID, cfg.Region),
+			"InvalidPlacementGroup.Unknown")
+
+	case r.ResourceType == "key-pair":
+		ec2c := ec2.NewFromConfig(cfg)
+		// r.ID is the key-pair id (key-xxxx); delete by id.
+		_, err := ec2c.DeleteKeyPair(ctx, &ec2.DeleteKeyPairInput{KeyPairId: aws.String(r.ID)})
+		return ignoreNotFound(err, "InvalidKeyPair.NotFound")
+
+	case r.ResourceType == "volume":
+		ec2c := ec2.NewFromConfig(cfg)
+		_, err := ec2c.DeleteVolume(ctx, &ec2.DeleteVolumeInput{VolumeId: aws.String(r.ID)})
+		return ignoreNotFound(err, "InvalidVolume.NotFound")
+
+	case IsOrphanedSpawnAddress(r):
+		// The Elastic IP a multi-interface EFA launch allocated (#661), left
+		// behind by an instance that ended without `spawn terminate`. Ours, and
+		// billing while attached to nothing.
+		ec2c := ec2.NewFromConfig(cfg)
+		_, err := ec2c.ReleaseAddress(ctx, &ec2.ReleaseAddressInput{AllocationId: aws.String(r.ID)})
+		return ignoreNotFound(err, "InvalidAllocationID.NotFound")
+
+	case r.ResourceType == "address":
+		// Any other Elastic IP is the user's. cleanup reports it (via orphans)
+		// but must not destroy it: releasing an EIP is irreversible and it isn't
+		// ours (#262).
+		return fmt.Errorf("refusing to release Elastic IP %s (%s) — spawn does not own it; "+
+			"release it yourself with 'aws ec2 release-address --allocation-id %s' if unneeded", r.ID, r.PublicIP, r.ID)
+
+	case r.Service == "iam" && r.ResourceType == "instance-profile":
+		return c.deleteInstanceProfile(ctx, cfg, r.ID)
+
+	case r.Service == "iam" && r.ResourceType == "role":
+		return c.deleteRole(ctx, cfg, r.ID)
+
 	case r.Service == "logs":
 		// r.ID for a log-group ARN tail is "log-group:<name>[:*]"; normalize.
 		name := strings.TrimSuffix(strings.TrimPrefix(r.ID, "log-group:"), ":*")
@@ -640,90 +692,6 @@ func (c *Client) RemoveResource(ctx context.Context, r ManagedResource) error {
 	default:
 		return fmt.Errorf("don't know how to remove %s resource %q", r.Service, r.ResourceType)
 	}
-}
-
-// RemoveTeardownResource is RemoveResource for the resources `spawn teardown`
-// and the reaper's account-idle teardown delete (pkg/teardown): EC2
-// instances (refusing a running or pending one), security groups, placement
-// groups, key pairs, volumes, the Elastic IPs spawn allocated, and IAM
-// instance profiles and roles. Any other resource it refuses, deleting
-// nothing.
-//
-// It is RemoveResource without the log group and DynamoDB table deletes. The
-// IAM coverage of a program is derived from its call graph
-// (internal/iamcoverage), which counts every branch of RemoveResource as
-// callable, so a teardown through RemoveResource is held to grant
-// logs:DeleteLogGroup and dynamodb:DeleteTable, which it never calls
-// (spawn#1657).
-func (c *Client) RemoveTeardownResource(ctx context.Context, r ManagedResource) error {
-	if handled, err := c.removeTeardownResource(ctx, r); handled {
-		return err
-	}
-	return fmt.Errorf("don't know how to remove %s resource %q in a teardown", r.Service, r.ResourceType)
-}
-
-// removeTeardownResource removes r when it is of a type RemoveTeardownResource
-// removes, reporting whether it was (handled) and the delete's error.
-func (c *Client) removeTeardownResource(ctx context.Context, r ManagedResource) (handled bool, err error) {
-	cfg := c.regionalConfig(r.Region)
-
-	switch {
-	case r.ResourceType == "instance":
-		if r.IsRunningInstance() {
-			return true, fmt.Errorf("refusing to remove running instance %s — stop or terminate it first", r.ID)
-		}
-		// stopped/stopping instances: terminate. Tolerate NotFound like every
-		// other branch here — an instance already gone (e.g. tag-mapping
-		// residue that slipped past the removable/alreadyGone split) is a
-		// satisfied request, not a failure (spawn#516).
-		return true, ignoreNotFound(c.Terminate(ctx, cfg.Region, r.ID), "InvalidInstanceID.NotFound")
-
-	case r.ResourceType == "security-group":
-		ec2c := ec2.NewFromConfig(cfg)
-		_, err := ec2c.DeleteSecurityGroup(ctx, &ec2.DeleteSecurityGroupInput{GroupId: aws.String(r.ID)})
-		return true, ignoreNotFound(err, "InvalidGroup.NotFound")
-
-	case r.ResourceType == "placement-group":
-		// r.ID is the group NAME — a placement group has no id. The retrying
-		// delete is used here too: cleanup commonly follows a terminate, and
-		// TerminateInstances is asynchronous, so the same race applies (#685).
-		return true, ignoreNotFound(
-			c.DeletePlacementGroupWithRetry(ctx, r.ID, cfg.Region),
-			"InvalidPlacementGroup.Unknown")
-
-	case r.ResourceType == "key-pair":
-		ec2c := ec2.NewFromConfig(cfg)
-		// r.ID is the key-pair id (key-xxxx); delete by id.
-		_, err := ec2c.DeleteKeyPair(ctx, &ec2.DeleteKeyPairInput{KeyPairId: aws.String(r.ID)})
-		return true, ignoreNotFound(err, "InvalidKeyPair.NotFound")
-
-	case r.ResourceType == "volume":
-		ec2c := ec2.NewFromConfig(cfg)
-		_, err := ec2c.DeleteVolume(ctx, &ec2.DeleteVolumeInput{VolumeId: aws.String(r.ID)})
-		return true, ignoreNotFound(err, "InvalidVolume.NotFound")
-
-	case IsOrphanedSpawnAddress(r):
-		// The Elastic IP a multi-interface EFA launch allocated (#661), left
-		// behind by an instance that ended without `spawn terminate`. Ours, and
-		// billing while attached to nothing.
-		ec2c := ec2.NewFromConfig(cfg)
-		_, err := ec2c.ReleaseAddress(ctx, &ec2.ReleaseAddressInput{AllocationId: aws.String(r.ID)})
-		return true, ignoreNotFound(err, "InvalidAllocationID.NotFound")
-
-	case r.ResourceType == "address":
-		// Any other Elastic IP is the user's. cleanup reports it (via orphans)
-		// but must not destroy it: releasing an EIP is irreversible and it isn't
-		// ours (#262).
-		return true, fmt.Errorf("refusing to release Elastic IP %s (%s) — spawn does not own it; "+
-			"release it yourself with 'aws ec2 release-address --allocation-id %s' if unneeded", r.ID, r.PublicIP, r.ID)
-
-	case r.Service == "iam" && r.ResourceType == "instance-profile":
-		return true, c.deleteInstanceProfile(ctx, cfg, r.ID)
-
-	case r.Service == "iam" && r.ResourceType == "role":
-		return true, c.deleteRole(ctx, cfg, r.ID)
-	}
-	return false, nil
 }
 
 // deleteRole detaches managed policies, deletes inline policies, removes the

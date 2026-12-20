@@ -765,6 +765,50 @@ func TestReportOnlyCoversEveryType(t *testing.T) {
 	}
 }
 
+// NewAccountIdle covers the same types as New, so the reaper's plan never
+// fails a row for want of a deleter.
+func TestAccountIdleCoversEveryType(t *testing.T) {
+	full, ai := New(aws.Config{}, Options{Account: acct}), NewAccountIdle(aws.Config{}, Options{Account: acct})
+	if len(full) != len(ai) {
+		t.Fatalf("New has %d types, NewAccountIdle %d", len(full), len(ai))
+	}
+	for typ := range full {
+		if _, ok := ai[typ]; !ok {
+			t.Errorf("NewAccountIdle has no deleter for %s", typ)
+		}
+	}
+}
+
+// NewAccountIdle (the reaper's, spawn#1657) deletes what New deletes, but
+// never a volume: a detached one may hold a user's data. Its delete is
+// refused, with why, and no DeleteVolume is called. The rest goes.
+func TestAccountIdleNeverDeletesAVolume(t *testing.T) {
+	a := newAccount()
+	plan, err := footprint.NewPlan(fs.Tool, fs.Patterns, iamPlan())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := NewAccountIdle(sdkanswer.Config("us-east-1", a.answer), Options{
+		Account: acct, Now: func() time.Time { return now }, RoleReferences: collected(t),
+		Workers: func(context.Context) (poolqueue.InUse, error) { return a.workers, a.workersErr },
+	})
+	res, _ := footprint.Execute(ctx, plan, footprint.ModeReap, d, testLease(t))
+	got := outcomes(res)
+	if v := got[volARN]; v.Outcome != footprint.OutcomeRefused || v.Reason != "at the delete: "+KeepVolumeReason {
+		t.Errorf("volume: %s %q %v, want refused %q", v.Outcome, v.Reason, v.Err, "at the delete: "+KeepVolumeReason)
+	}
+	for _, c := range a.deletes() {
+		if c == "EC2.DeleteVolume" || c == "EC2.TerminateInstances" {
+			t.Errorf("NewAccountIdle called %s", c)
+		}
+	}
+	for _, arn := range []string{roleARN, profileARN, policyARN, sgARN} {
+		if got[arn].Outcome != footprint.OutcomeDeleted {
+			t.Errorf("%s: %s (%s %v), want deleted", arn, got[arn].Outcome, got[arn].Reason, got[arn].Err)
+		}
+	}
+}
+
 // --- spawn#1720: nothing in use is deleted, nor anything it depends on ----
 
 const instID = "i-0123456789abcdef0"

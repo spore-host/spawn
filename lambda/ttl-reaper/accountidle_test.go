@@ -254,8 +254,11 @@ type idleWorld struct {
 	gaps []spawnaws.FootprintGap
 	// unreadable fails every lease read of these scopes.
 	unreadable map[string]bool
-	calque     *calquefootprint.Footprint
-	calqErr    error
+	// beforeClaim, when set, runs right before each lease claim's
+	// conditional write, with the item's key (tool#<tool>#<scope>).
+	beforeClaim func(key string)
+	calque      *calquefootprint.Footprint
+	calqErr     error
 	// calqueDeleter is calque's deleter in reap mode (spawn#1657).
 	calqueDeleter *recordingDeleter
 	r             *reaper
@@ -334,6 +337,20 @@ func (t leaseTable) GetItem(ctx context.Context, in *dynamodb.GetItemInput, o ..
 		}
 	}
 	return t.API.GetItem(ctx, in, o...)
+}
+
+// UpdateItem runs w.beforeClaim before a claim's write (the update that sets
+// a lease), so a test can change the item between the claim's read and the
+// condition its write is made on.
+func (t leaseTable) UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput, o ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
+	if _, claim := in.ExpressionAttributeValues[":lease"]; claim && t.w.beforeClaim != nil {
+		for _, v := range in.Key {
+			if k, ok := v.(*ddbtypes.AttributeValueMemberS); ok {
+				t.w.beforeClaim(k.Value)
+			}
+		}
+	}
+	return t.API.UpdateItem(ctx, in, o...)
 }
 
 // markActive is a spawn creator marking scope, as pkg/lifecyclemark does.

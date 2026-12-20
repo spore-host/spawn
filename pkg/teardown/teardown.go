@@ -3,34 +3,37 @@
 // Delete that github.com/spore-host/libs/footprint.Execute calls to carry out
 // a plan built from `spawn footprint -o json`.
 //
-// It adds no new way to delete anything. Each type reuses the deleter spawn
+// Each type's delete is the one call that deletes it, or the deleter spawn
 // already has for it:
 //
-//	AWS::EC2::Instance          pkg/aws RemoveTeardownResource (terminate)
-//	AWS::EC2::Volume            pkg/aws RemoveTeardownResource
+//	AWS::EC2::Instance          pkg/aws Client.Terminate, never a live one
+//	AWS::EC2::Volume            DeleteVolume, never an attached one
 //	AWS::EC2::SecurityGroup     pkg/egressproxy/deploy Delete for an egress
 //	                            proxy's groups (they name each other), else
-//	                            pkg/aws RemoveTeardownResource
-//	AWS::EC2::PlacementGroup    pkg/aws RemoveTeardownResource (the retrying delete)
-//	AWS::EC2::KeyPair           pkg/aws RemoveTeardownResource, session keys only
+//	                            DeleteSecurityGroup
+//	AWS::EC2::PlacementGroup    pkg/aws Client.DeletePlacementGroupWithRetry
+//	AWS::EC2::KeyPair           DeleteKeyPair, session keys only
 //	                            (pkg/keypairsweep.IsSessionKey)
-//	AWS::EC2::EIP               pkg/aws RemoveTeardownResource, launch-allocated only
-//	AWS::IAM::InstanceProfile   pkg/aws RemoveTeardownResource, or pkg/instancerole
-//	                            DeleteOrphan for a per-task profile whose
-//	                            role is gone
-//	AWS::IAM::Role              pkg/instancerole Delete for a per-task role,
-//	                            else pkg/aws RemoveTeardownResource
+//	AWS::EC2::EIP               ReleaseAddress, launch-allocated and orphaned
+//	                            only (pkg/aws.IsOrphanedSpawnAddress)
+//	AWS::IAM::InstanceProfile   its roles taken out, then DeleteInstanceProfile;
+//	                            or pkg/instancerole DeleteOrphan for a
+//	                            per-task profile whose role is gone
+//	AWS::IAM::Role              pkg/instancerole Delete for a per-task role;
+//	                            for spored-instance-role, deleteSharedRole
+//	                            ("The shared role")
 //	AWS::IAM::ManagedPolicy     DeletePolicy, spored managed policies only
 //	                            (pkg/instancerole.IsSporedPolicyName)
 //	AWS::S3::Bucket             pkg/bucketsweep Sweep (empty, past its grace)
 //	AWS::SQS::Queue             DeleteQueue once pkg/poolqueue.Decide allows
 //
-// RemoveTeardownResource is pkg/aws RemoveResource for these types alone,
-// so that no delete of another type (a log group, a DynamoDB table) is
-// reachable from a teardown, and its IAM coverage asks for none
-// (internal/iamcoverage, spawn#1657). The reaper's network sweeps are package
-// main of the reaper module, so they are reached through it, which makes the
-// same EC2 calls.
+// These are made here rather than through pkg/aws RemoveResource, so that no
+// delete of another type (a log group, a DynamoDB table) is reachable from a
+// teardown, and its IAM coverage asks for none (internal/iamcoverage,
+// spawn#1657); and so that a role is never taken apart the way
+// RemoveResource takes one apart (every inline policy, every spored policy
+// attached, every profile, errors ignored). NewAccountIdle, the reaper's,
+// reaches neither an instance's delete nor a volume's.
 //
 // # Nothing in use is deleted
 //
@@ -109,6 +112,29 @@
 // count lags a removal, so in reap mode the policy's re-check notes the count
 // before the first of them went and re-reads it, a bounded while, until it is
 // that less the roles removed (describePolicy).
+//
+// # The shared role
+//
+// spored-instance-role is shared by every launch in the account, and a user
+// may have added to it. So its delete (deleteSharedRole) changes nothing
+// unless all of this holds, read right before the first change:
+//
+//   - it is in no instance profile. The plan's profiles go before their role
+//     (each DependsOn it), so a profile that still holds it is one this
+//     teardown does not remove: in use, refused, nothing changed.
+//   - it carries no inline policy but the ones spawn writes on it
+//     (pkg/aws.IsSporedRoleInlinePolicyName). Any other is refused with its
+//     name, nothing changed: remove it, or delete the role by hand.
+//
+// spored-instance-profile is refused with it, at its re-check and its delete
+// (sharedPairKept), so that the profile is not deleted from under a role that
+// is kept. Then the role's delete deletes spawn's inline policies, detaches
+// every managed policy and deletes the role. A managed policy is only detached, never deleted here: a
+// spored one is the plan's own row, re-checked after the role and judged on
+// its own tags (one tagged spore-host:permanent=true is kept), and any other
+// is not spawn's. The re-check (describeRole) makes the same two checks, so
+// report mode shows the refusal too; there a profile counts as removed when
+// its own re-check in this teardown passed.
 package teardown
 
 import (
@@ -201,6 +227,49 @@ func New(cfg aws.Config, opts Options) footprint.ByType {
 	}
 }
 
+// NewAccountIdle is New for the reaper's account-idle sweep in reap mode
+// (spawn#1657): every type New deletes, but an instance or a volume. Their
+// Describe re-reads them as New's does; their Delete refuses (keepInstance,
+// keepVolume), making no AWS call.
+//
+// A detached volume may hold a user's data, so the reaper never deletes one
+// (it plans spawn's volumes as user data, which the guard keeps); `spawn
+// teardown` does, when a user asks. An instance in any state but terminated
+// is in use, so New's delete of one is never reached from a plan either;
+// leaving it out keeps a terminate, and the Elastic IP calls behind it, out
+// of what this Deleter can reach. As NewReportOnly says of the deletes, the
+// IAM coverage of a program follows its call graph (internal/iamcoverage):
+// the reaper's role is held to grant no ec2:DeleteVolume,
+// ec2:TerminateInstances or ec2:DisassociateAddress for its teardown.
+func NewAccountIdle(cfg aws.Config, opts Options) footprint.ByType {
+	d := buildDeleter(cfg, opts)
+	return footprint.ByType{
+		fs.TypeInstance:        typed{d, d.describeInstance, keepInstance},
+		fs.TypeVolume:          typed{d, d.describeVolume, keepVolume},
+		fs.TypeSecurityGroup:   typed{d, d.describeSecurityGroup, d.deleteSecurityGroup},
+		fs.TypePlacementGroup:  typed{d, d.describePlacementGroup, d.deletePlacementGroup},
+		fs.TypeKeyPair:         typed{d, d.describeKeyPair, d.deleteKeyPair},
+		fs.TypeEIP:             typed{d, d.describeEIP, d.deleteEIP},
+		fs.TypeInstanceProfile: typed{d, d.describeProfile, d.deleteProfile},
+		fs.TypeRole:            typed{d, d.describeRole, d.deleteRole},
+		fs.TypeManagedPolicy:   typed{d, d.describePolicy, d.deletePolicy},
+		fs.TypeBucket:          typed{d, d.describeBucket, d.deleteBucket},
+		fs.TypeQueue:           typed{d, d.describeQueue, d.deleteQueue},
+	}
+}
+
+// KeepVolumeReason is why NewAccountIdle keeps a volume, and why the reaper
+// plans one as user data: the guard's reason for user data, then this.
+const KeepVolumeReason = "the reaper never deletes a volume: a detached volume may hold your data; delete it by hand, or with `spawn teardown`"
+
+func keepInstance(_ context.Context, _ footprint.Resource, _ seen) error {
+	return footprint.Refuse("the reaper never terminates an instance; `spawn teardown` or `spawn terminate` does")
+}
+
+func keepVolume(_ context.Context, _ footprint.Resource, _ seen) error {
+	return footprint.Refuse(KeepVolumeReason)
+}
+
 // ErrReportOnly is what a report-only Deleter's Delete returns: it was built
 // to re-check a plan, never to carry one out.
 var ErrReportOnly = errors.New("report-only deleter: nothing is deleted")
@@ -215,8 +284,8 @@ var ErrReportOnly = errors.New("report-only deleter: nothing is deleted")
 // method value as callable wherever it is created: New creates every
 // d.deleteX, so a program that calls New is held to grant every delete. This
 // function never names one, so a report-mode sweep cannot delete through
-// it even through a bug. The reaper calls New too, for its reap mode
-// (spawn#1657), and builds it only then; its role holds the deletes.
+// it even through a bug. The reaper calls NewAccountIdle for its reap mode
+// (spawn#1657), and builds it only then; its role holds those deletes.
 func NewReportOnly(cfg aws.Config, opts Options) footprint.ByType {
 	d := buildDeleter(cfg, opts)
 	return footprint.ByType{
@@ -243,7 +312,8 @@ func buildDeleter(cfg aws.Config, opts Options) *deleter {
 		opts.Now = time.Now
 	}
 	d := &deleter{cfg: cfg, opts: opts, client: spawnaws.NewClientFromConfig(cfg), seen: map[string]seen{},
-		releasing: map[string][]string{}, removed: map[string][]string{}, before: map[string]int32{}}
+		releasing: map[string][]string{}, removed: map[string][]string{}, before: map[string]int32{},
+		profilesPassed: map[string]bool{}, profilesDeleted: map[string]bool{}}
 	if d.opts.Workers == nil {
 		d.opts.Workers = d.defaultWorkers
 	}
@@ -302,6 +372,11 @@ type deleter struct {
 	// before is each held policy's attachment count, read at the re-check
 	// of the first role that holds it: before this teardown removed any.
 	before map[string]int32
+	// The instance profiles, by name, whose re-check passed in this
+	// teardown (in report mode, the ones it would delete), and those it
+	// deleted (or found gone at the delete): the shared role's ("The
+	// shared role").
+	profilesPassed, profilesDeleted map[string]bool
 
 	// The workers as last read: for the first re-check that needs them,
 	// and again by each delete that rests on them (rereadWorkers). A mutex
@@ -358,6 +433,9 @@ func (t typed) Describe(ctx context.Context, r footprint.Resource) (footprint.Re
 	live.Ownership = fs.OwnershipOf(name, live.Tags)
 	t.d.mu.Lock()
 	t.d.seen[r.ARN] = s
+	if r.Type == fs.TypeInstanceProfile {
+		t.d.profilesPassed[r.Name] = true
+	}
 	t.d.mu.Unlock()
 	return live, nil
 }
@@ -541,8 +619,17 @@ func (d *deleter) describeInstance(ctx context.Context, r footprint.Resource) (f
 	return r, seen{}, notFound("instance " + id)
 }
 
-func (d *deleter) deleteInstance(ctx context.Context, _ footprint.Resource, s seen) error {
-	return d.client.RemoveTeardownResource(ctx, s.mr)
+// deleteInstance terminates an instance its re-check found not live (no
+// state of liveStates); a live one is refused before this is called.
+func (d *deleter) deleteInstance(ctx context.Context, r footprint.Resource, s seen) error {
+	if isLive(s.mr.State) {
+		return InUse("instance is " + s.mr.State)
+	}
+	err := d.client.Terminate(ctx, d.regional(r.Region).Region, s.mr.ID)
+	if errCode(err, "InvalidInstanceID.NotFound") {
+		return notFound("instance " + s.mr.ID)
+	}
+	return err
 }
 
 func (d *deleter) describeVolume(ctx context.Context, r footprint.Resource) (footprint.Resource, seen, error) {
@@ -564,8 +651,15 @@ func (d *deleter) describeVolume(ctx context.Context, r footprint.Resource) (foo
 	return r, seen{}, notFound("volume " + id)
 }
 
-func (d *deleter) deleteVolume(ctx context.Context, _ footprint.Resource, s seen) error {
-	return d.client.RemoveTeardownResource(ctx, s.mr)
+func (d *deleter) deleteVolume(ctx context.Context, r footprint.Resource, s seen) error {
+	_, err := d.ec2(r).DeleteVolume(ctx, &ec2.DeleteVolumeInput{VolumeId: aws.String(s.mr.ID)})
+	switch {
+	case errCode(err, "InvalidVolume.NotFound"):
+		return notFound("volume " + s.mr.ID)
+	case errCode(err, "VolumeInUse"):
+		return InUse("EC2 reports it attached")
+	}
+	return err
 }
 
 // Egress proxy groups (pkg/egressproxy/deploy): their rules name each other,
@@ -637,7 +731,14 @@ func egressProxyThere(ctx context.Context, ec *ec2.Client, vpcID string) (string
 
 func (d *deleter) deleteSecurityGroup(ctx context.Context, r footprint.Resource, s seen) error {
 	if !isEgressGroup(r.Name) {
-		return d.client.RemoveTeardownResource(ctx, s.mr)
+		_, err := d.ec2(r).DeleteSecurityGroup(ctx, &ec2.DeleteSecurityGroupInput{GroupId: aws.String(s.mr.ID)})
+		switch {
+		case errCode(err, "InvalidGroup.NotFound"):
+			return notFound("security group " + s.mr.ID)
+		case errCode(err, "DependencyViolation"):
+			return InUse("EC2 reports a dependency on it")
+		}
+		return err
 	}
 	ec := d.ec2(r)
 	inv, err := deploy.Inventory(ctx, ec, s.vpcID, deploy.Want{})
@@ -687,8 +788,14 @@ func (d *deleter) describePlacementGroup(ctx context.Context, r footprint.Resour
 	return footprint.Resource{Tags: tagMap(out.PlacementGroups[0].Tags)}, s, nil
 }
 
-func (d *deleter) deletePlacementGroup(ctx context.Context, _ footprint.Resource, s seen) error {
-	return d.client.RemoveTeardownResource(ctx, s.mr)
+// deletePlacementGroup uses the retrying delete: a teardown commonly follows
+// a terminate, and TerminateInstances is asynchronous (#685).
+func (d *deleter) deletePlacementGroup(ctx context.Context, r footprint.Resource, s seen) error {
+	err := d.client.DeletePlacementGroupWithRetry(ctx, s.mr.ID, d.regional(r.Region).Region)
+	if errCode(err, "InvalidPlacementGroup.Unknown") {
+		return notFound("placement group " + s.mr.ID)
+	}
+	return err
 }
 
 func (d *deleter) describeKeyPair(ctx context.Context, r footprint.Resource) (footprint.Resource, seen, error) {
@@ -712,8 +819,14 @@ func (d *deleter) describeKeyPair(ctx context.Context, r footprint.Resource) (fo
 	return live, seen{mr: spawnaws.ManagedResource{Service: "ec2", ResourceType: "key-pair", ID: id, Region: r.Region}}, nil
 }
 
-func (d *deleter) deleteKeyPair(ctx context.Context, _ footprint.Resource, s seen) error {
-	return d.client.RemoveTeardownResource(ctx, s.mr)
+// deleteKeyPair deletes a key pair by its id. One that is not a session key
+// is classed user data at the re-check, which the guard keeps.
+func (d *deleter) deleteKeyPair(ctx context.Context, r footprint.Resource, s seen) error {
+	_, err := d.ec2(r).DeleteKeyPair(ctx, &ec2.DeleteKeyPairInput{KeyPairId: aws.String(s.mr.ID)})
+	if errCode(err, "InvalidKeyPair.NotFound") {
+		return notFound("key pair " + s.mr.ID)
+	}
+	return err
 }
 
 func (d *deleter) describeEIP(ctx context.Context, r footprint.Resource) (footprint.Resource, seen, error) {
@@ -763,8 +876,18 @@ func (d *deleter) describeEIP(ctx context.Context, r footprint.Resource) (footpr
 	return live, s, nil
 }
 
-func (d *deleter) deleteEIP(ctx context.Context, _ footprint.Resource, s seen) error {
-	return d.client.RemoveTeardownResource(ctx, s.mr)
+// deleteEIP releases an Elastic IP a launch allocated, once it is orphaned:
+// unassociated, its instance terminated or gone (#661). Any other address is
+// the user's, and refused: releasing one is irreversible (#262).
+func (d *deleter) deleteEIP(ctx context.Context, r footprint.Resource, s seen) error {
+	if !spawnaws.IsOrphanedSpawnAddress(s.mr) {
+		return footprint.Refuse("not an orphaned Elastic IP a spawn launch allocated: releasing one is irreversible")
+	}
+	_, err := d.ec2(r).ReleaseAddress(ctx, &ec2.ReleaseAddressInput{AllocationId: aws.String(s.mr.ID)})
+	if errCode(err, "InvalidAllocationID.NotFound") {
+		return notFound("Elastic IP " + s.mr.ID)
+	}
+	return err
 }
 
 // --- IAM ---------------------------------------------------------------------
@@ -806,12 +929,20 @@ func (d *deleter) describeProfile(ctx context.Context, r footprint.Resource) (fo
 		tags[aws.ToString(t.Key)] = aws.ToString(t.Value)
 	}
 	s := seen{mr: spawnaws.ManagedResource{Service: "iam", ResourceType: "instance-profile", ID: r.Name}}
+	var roles []string
+	for _, role := range got.InstanceProfile.Roles {
+		roles = append(roles, aws.ToString(role.RoleName))
+	}
 	u, err := d.liveWorkers(ctx)
 	switch {
 	case err != nil:
 		return r, seen{}, workersUnread(err, "use this profile")
 	case u.Profiles[r.Name]:
 		s.inUse = "attached to a live instance"
+	case r.Name == instancerole.SharedProfileName:
+		if s.inUse, err = d.sharedPairKept(ctx, d.iam(), r.Name, roles); err != nil {
+			return r, seen{}, err
+		}
 	case instancerole.IsCandidate(r.Name):
 		// A per-task profile goes with its role, by the role's rule. One
 		// whose role is gone is not a failed read: it is orphaned, and
@@ -872,7 +1003,54 @@ func (d *deleter) deleteProfile(ctx context.Context, r footprint.Resource, s see
 	case u.Profiles[r.Name]:
 		return InUse("attached to a live instance")
 	}
-	return d.client.RemoveTeardownResource(ctx, s.mr)
+	err = d.deleteProfileAndRoles(ctx, d.iam(), r.Name)
+	if err == nil || errors.Is(err, footprint.ErrNotFound) {
+		d.mu.Lock()
+		d.profilesDeleted[r.Name] = true
+		d.mu.Unlock()
+	}
+	return err
+}
+
+// deleteProfileAndRoles takes every role out of profile name, then deletes
+// it. The roles stay: each is its own row of the plan, after the profile.
+// Every error is returned, so that a profile left holding a role is not
+// reported deleted. The shared profile is refused first, with nothing
+// changed, when the shared role in it would be (sharedPairKept).
+func (d *deleter) deleteProfileAndRoles(ctx context.Context, ic *iam.Client, name string) error {
+	got, err := ic.GetInstanceProfile(ctx, &iam.GetInstanceProfileInput{InstanceProfileName: aws.String(name)})
+	switch {
+	case errCode(err, "NoSuchEntity"):
+		return notFound("instance profile " + name)
+	case err != nil:
+		return err
+	}
+	var roles []string
+	for _, role := range got.InstanceProfile.Roles {
+		roles = append(roles, aws.ToString(role.RoleName))
+	}
+	switch why, err := d.sharedPairKept(ctx, ic, name, roles); {
+	case err != nil:
+		return err
+	case why != "":
+		return InUse(why)
+	}
+	for _, role := range got.InstanceProfile.Roles {
+		_, err := ic.RemoveRoleFromInstanceProfile(ctx, &iam.RemoveRoleFromInstanceProfileInput{
+			InstanceProfileName: aws.String(name), RoleName: role.RoleName,
+		})
+		if err != nil && !errCode(err, "NoSuchEntity") {
+			return fmt.Errorf("taking role %s out of it: %w", aws.ToString(role.RoleName), err)
+		}
+	}
+	_, err = ic.DeleteInstanceProfile(ctx, &iam.DeleteInstanceProfileInput{InstanceProfileName: aws.String(name)})
+	switch {
+	case errCode(err, "NoSuchEntity"):
+		return notFound("instance profile " + name)
+	case errCode(err, "DeleteConflict"):
+		return InUse("IAM reports a role in it: a launch has put one back")
+	}
+	return err
 }
 
 // deleteOrphan deletes an orphaned per-task profile, once the orphan rule
@@ -925,11 +1103,21 @@ func (d *deleter) describeRole(ctx context.Context, r footprint.Resource) (footp
 	if err != nil {
 		return r, seen{}, workersUnread(err, "use this role")
 	}
-	switch s.inUse, err = roleHeld(ctx, ic, r.Name, u); {
+	var profiles []string
+	switch s.inUse, profiles, err = roleHeld(ctx, ic, r.Name, u); {
 	case err != nil:
 		return r, seen{}, err
 	case s.inUse != "":
 		return footprint.Resource{Tags: tags}, s, nil
+	}
+	if r.Name == instancerole.SharedRoleName {
+		// The shared role's delete refuses these; so does its re-check.
+		if s.inUse = d.profileKept(profiles, "", d.profilesPassed); s.inUse != "" {
+			return footprint.Resource{Tags: tags}, s, nil
+		}
+		if _, err := spawnInline(ctx, ic, r.Name); err != nil {
+			return r, seen{}, err
+		}
 	}
 	if instancerole.IsCandidate(r.Name) {
 		if s.inUse, s.profileExists, err = d.perTaskInUse(ctx, r.Name, u.Profiles); err != nil {
@@ -985,21 +1173,163 @@ func (d *deleter) holds(ctx context.Context, ic *iam.Client, r footprint.Resourc
 }
 
 // roleHeld is why a live instance in u holds role name, through one of the
-// instance profiles IAM lists it in now, or "" when none does.
-func roleHeld(ctx context.Context, ic *iam.Client, name string, u poolqueue.InUse) (string, error) {
-	profs, err := ic.ListInstanceProfilesForRole(ctx, &iam.ListInstanceProfilesForRoleInput{RoleName: aws.String(name)})
-	switch {
-	case errCode(err, "NoSuchEntity"):
-		return "", notFound("role " + name)
-	case err != nil:
-		return "", fmt.Errorf("its instance profiles could not be read: %w", err)
-	}
-	for _, p := range profs.InstanceProfiles {
-		if n := aws.ToString(p.InstanceProfileName); u.Profiles[n] {
-			return "its instance profile " + n + " is attached to a live instance", nil
+// instance profiles IAM lists it in now, or "" when none does; and the names
+// of those profiles.
+func roleHeld(ctx context.Context, ic *iam.Client, name string, u poolqueue.InUse) (string, []string, error) {
+	var names []string
+	p := iam.NewListInstanceProfilesForRolePaginator(ic, &iam.ListInstanceProfilesForRoleInput{RoleName: aws.String(name)})
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		switch {
+		case errCode(err, "NoSuchEntity"):
+			return "", nil, notFound("role " + name)
+		case err != nil:
+			return "", nil, fmt.Errorf("its instance profiles could not be read: %w", err)
+		}
+		for _, prof := range page.InstanceProfiles {
+			names = append(names, aws.ToString(prof.InstanceProfileName))
 		}
 	}
+	for _, n := range names {
+		if u.Profiles[n] {
+			return "its instance profile " + n + " is attached to a live instance", names, nil
+		}
+	}
+	return "", names, nil
+}
+
+// profileKept is why the shared role is in use through profiles, the
+// instance profiles IAM lists it in: one other than self that removed does
+// not name, "" when there is none. removed are the profiles this teardown
+// removes first (at the role's re-check, those whose own re-check passed; at
+// its delete, none: by then every profile of the plan that held it is
+// deleted). self is the profile asking, at its own re-check and delete.
+func (d *deleter) profileKept(profiles []string, self string, removed map[string]bool) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, n := range profiles {
+		switch {
+		case n == self, removed[n]:
+		case d.profilesDeleted[n]:
+			return "IAM still lists it in instance profile " + n + ", which this teardown deleted"
+		default:
+			return "in instance profile " + n + ", which this teardown does not remove"
+		}
+	}
+	return ""
+}
+
+// spawnInline are role name's inline policies, when spawn wrote every one
+// (spawnaws.IsSporedRoleInlinePolicyName). It refuses the role
+// (footprint.Refuse) when it carries any other: a user's, which deleting the
+// role would delete.
+func spawnInline(ctx context.Context, ic *iam.Client, name string) ([]string, error) {
+	names, err := inlinePolicies(ctx, ic, name)
+	if err != nil {
+		return nil, err
+	}
+	for _, n := range names {
+		if !spawnaws.IsSporedRoleInlinePolicyName(n) {
+			return nil, footprint.Refuse(fmt.Sprintf("it carries inline policy %s, which spawn did not write: remove it, or delete the role by hand", n))
+		}
+	}
+	return names, nil
+}
+
+// sharedPairKept refuses the shared profile, at its re-check and its
+// delete, when the shared role in it would be refused (deleteSharedRole):
+// the role is in another profile this teardown does not remove (in use), or
+// carries an inline policy spawn did not write. The pair stays together:
+// the profile is not deleted from under a role that is kept.
+func (d *deleter) sharedPairKept(ctx context.Context, ic *iam.Client, profile string, roles []string) (string, error) {
+	if profile != instancerole.SharedProfileName || !slices.Contains(roles, instancerole.SharedRoleName) {
+		return "", nil
+	}
+	role := instancerole.SharedRoleName
+	_, profiles, err := roleHeld(ctx, ic, role, poolqueue.InUse{})
+	if errors.Is(err, footprint.ErrNotFound) {
+		return "", nil // gone since the profile was read: nothing to keep together
+	}
+	if err != nil {
+		return "", fmt.Errorf("its role %s: %w", role, err)
+	}
+	if why := d.profileKept(profiles, profile, nil); why != "" {
+		return "its role " + role + ": " + why, nil
+	}
+	if _, err := spawnInline(ctx, ic, role); err != nil {
+		var refusal *footprint.RefusalError
+		if errors.As(err, &refusal) {
+			return "", footprint.Refuse("its role " + role + ": " + refusal.Reason)
+		}
+		return "", fmt.Errorf("its role %s: %w", role, err)
+	}
 	return "", nil
+}
+
+// inlinePolicies are the names of role name's inline policies.
+func inlinePolicies(ctx context.Context, ic *iam.Client, name string) ([]string, error) {
+	var names []string
+	p := iam.NewListRolePoliciesPaginator(ic, &iam.ListRolePoliciesInput{RoleName: aws.String(name)})
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		switch {
+		case errCode(err, "NoSuchEntity"):
+			return nil, notFound("role " + name)
+		case err != nil:
+			return nil, fmt.Errorf("its inline policies could not be read: %w", err)
+		}
+		names = append(names, page.PolicyNames...)
+	}
+	return names, nil
+}
+
+// deleteSharedRole deletes spored-instance-role as the package
+// documentation's "The shared role" says: every read first, refusing with
+// nothing changed; then spawn's inline policies, every managed policy
+// detached (never deleted), and the role. profiles are the instance profiles
+// IAM lists it in, read by the caller right before.
+func (d *deleter) deleteSharedRole(ctx context.Context, ic *iam.Client, name string, profiles []string) error {
+	if why := d.profileKept(profiles, "", nil); why != "" {
+		return InUse(why)
+	}
+	inline, err := spawnInline(ctx, ic, name)
+	if err != nil {
+		return err
+	}
+	var attached []string
+	p := iam.NewListAttachedRolePoliciesPaginator(ic, &iam.ListAttachedRolePoliciesInput{RoleName: aws.String(name)})
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		switch {
+		case errCode(err, "NoSuchEntity"):
+			return notFound("role " + name)
+		case err != nil:
+			return fmt.Errorf("the policies attached to it could not be read: %w", err)
+		}
+		for _, ap := range page.AttachedPolicies {
+			attached = append(attached, aws.ToString(ap.PolicyArn))
+		}
+	}
+	for _, n := range inline {
+		_, err := ic.DeleteRolePolicy(ctx, &iam.DeleteRolePolicyInput{RoleName: aws.String(name), PolicyName: aws.String(n)})
+		if err != nil && !errCode(err, "NoSuchEntity") {
+			return fmt.Errorf("deleting its inline policy %s: %w", n, err)
+		}
+	}
+	for _, arn := range attached {
+		_, err := ic.DetachRolePolicy(ctx, &iam.DetachRolePolicyInput{RoleName: aws.String(name), PolicyArn: aws.String(arn)})
+		if err != nil && !errCode(err, "NoSuchEntity") {
+			return fmt.Errorf("detaching %s: %w", arn, err)
+		}
+	}
+	_, err = ic.DeleteRole(ctx, &iam.DeleteRoleInput{RoleName: aws.String(name)})
+	switch {
+	case errCode(err, "NoSuchEntity"):
+		return notFound("role " + name)
+	case errCode(err, "DeleteConflict"):
+		return InUse("IAM refuses to delete it: a launch has given it a profile or a policy since it was read")
+	}
+	return err
 }
 
 // deleteRole deletes a role once no live instance holds it, by the workers
@@ -1013,7 +1343,7 @@ func (d *deleter) deleteRole(ctx context.Context, r footprint.Resource, s seen) 
 	if err != nil {
 		return workersUnread(err, "use this role")
 	}
-	why, err := roleHeld(ctx, ic, r.Name, u)
+	why, profiles, err := roleHeld(ctx, ic, r.Name, u)
 	switch {
 	case err != nil:
 		return err
@@ -1023,10 +1353,14 @@ func (d *deleter) deleteRole(ctx context.Context, r footprint.Resource, s seen) 
 	if why != "" {
 		return InUse(why)
 	}
-	if instancerole.IsCandidate(r.Name) {
+	switch {
+	case instancerole.IsCandidate(r.Name):
 		return instancerole.Delete(ctx, ic, r.Name, s.profileExists)
+	case r.Name == instancerole.SharedRoleName:
+		return d.deleteSharedRole(ctx, ic, r.Name, profiles)
 	}
-	return d.client.RemoveTeardownResource(ctx, s.mr)
+	// fs.Patterns name no other role.
+	return fmt.Errorf("refusing to delete role %s: neither a per-task role nor %s", r.Name, instancerole.SharedRoleName)
 }
 
 // policySettle are the waits between a policy's re-reads while IAM may still

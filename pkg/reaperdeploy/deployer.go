@@ -245,7 +245,73 @@ func MergeEnv(existing map[string]string, opts Options) map[string]string {
 		}
 		env[k] = strings.TrimSpace(v)
 	}
+	// The confirmation follows the switch: written by a deploy that set
+	// reap explicitly, kept while reap is carried, dropped when it is not reap.
+	if mode, _ := reaperconfig.ParseMode(env[reaperconfig.EnvAccountIdle]); mode != reaperconfig.ModeReap {
+		delete(env, EnvAccountIdleReapConfirmed)
+	} else if explicitReap(opts.Settings) {
+		confirmed := strings.TrimSpace(opts.Version)
+		if confirmed == "" {
+			confirmed = "true"
+		}
+		env[EnvAccountIdleReapConfirmed] = confirmed
+	}
 	return env
+}
+
+// EnvAccountIdleReapConfirmed records that REAPER_ACCOUNT_IDLE=reap on this
+// function was set by a `spawn reaper deploy --account-idle reap`, whose value
+// is that deploy's version (spawn#1657). The reaper does not read it.
+//
+// Before #1657 the account-idle sweep's reap only reported, so a reaper could
+// carry REAPER_ACCOUNT_IDLE=reap from a deploy that never meant to delete
+// anything. The upgrade to a reaper whose reap deletes must not carry that
+// value across silently: Deploy refuses a reap the function has without this
+// confirmation unless the command line says what the sweep does.
+const EnvAccountIdleReapConfirmed = "REAPER_ACCOUNT_IDLE_REAP_CONFIRMED"
+
+// explicitReap reports whether this deploy sets the account-idle sweep to
+// reap.
+func explicitReap(settings map[string]string) bool {
+	v, ok := settings[reaperconfig.EnvAccountIdle]
+	if !ok {
+		return false
+	}
+	mode, _ := reaperconfig.ParseMode(v)
+	return mode == reaperconfig.ModeReap
+}
+
+// refuseCarriedReap is the release gate on the account-idle sweep's reap
+// (spawn#1657). It reads the function before a deploy writes anything, and
+// refuses when the function has REAPER_ACCOUNT_IDLE=reap that no deploy
+// confirmed (EnvAccountIdleReapConfirmed) and this deploy does not set the
+// sweep itself. It returns the function's environment, nil for none.
+func (d *Deployer) refuseCarriedReap(ctx context.Context, opts Options) (map[string]string, error) {
+	out, err := d.Lambda.GetFunction(ctx, &lambda.GetFunctionInput{FunctionName: awssdk.String(FunctionName)})
+	if err != nil {
+		var nf *lambdatypes.ResourceNotFoundException
+		if errors.As(err, &nf) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("reaperdeploy: get function: %w", err)
+	}
+	var env map[string]string
+	if cur := out.Configuration; cur != nil && cur.Environment != nil {
+		env = cur.Environment.Variables
+	}
+	if _, set := opts.Settings[reaperconfig.EnvAccountIdle]; set {
+		return env, nil
+	}
+	if mode, _ := reaperconfig.ParseMode(env[reaperconfig.EnvAccountIdle]); mode != reaperconfig.ModeReap {
+		return env, nil
+	}
+	if strings.TrimSpace(env[EnvAccountIdleReapConfirmed]) != "" {
+		return env, nil
+	}
+	return nil, fmt.Errorf("reaperdeploy: refused: %s=reap is set on %s, and from this release reap DELETES "+
+		"spawn's footprint in a scope idle past the grace (spawn#1657); before it, reap only reported, so this "+
+		"deploy will not carry it over unasked. Nothing was changed. Pass --account-idle reap to deploy it "+
+		"deleting, or --account-idle report to keep it reporting", reaperconfig.EnvAccountIdle, FunctionName)
 }
 
 // ForcedEnv is what every deploy writes regardless of the existing
@@ -395,6 +461,10 @@ func (d *Deployer) Deploy(ctx context.Context, opts Options) (*Result, error) {
 	if err := validateSettings(opts.Settings); err != nil {
 		return nil, err
 	}
+	existingEnv, err := d.refuseCarriedReap(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
 	if opts.Bucket == "" {
 		opts.Bucket = DefaultBucketName(opts.AccountID, opts.Region)
 	}
@@ -474,6 +544,15 @@ func (d *Deployer) Deploy(ctx context.Context, opts Options) (*Result, error) {
 	res.DryRun = dryRun
 	res.Actions = append(res.Actions, actionWord(fnCreated, "function", FunctionName))
 	res.Actions = append(res.Actions, settingActions(opts.Settings)...)
+	if mode, _ := reaperconfig.ParseMode(MergeEnv(existingEnv, opts)[reaperconfig.EnvAccountIdle]); mode == reaperconfig.ModeReap {
+		live := "DELETES"
+		if dryRun {
+			live = "will delete, once `spawn reaper arm` arms the reaper,"
+		}
+		res.Actions = append(res.Actions, fmt.Sprintf("!!! %s=reap: the account-idle sweep %s spawn's footprint "+
+			"in a scope idle past the grace (never volumes, AMIs, snapshots, results, or the boundary, permanent "+
+			"or service resources); --account-idle report keeps it reporting", reaperconfig.EnvAccountIdle, live))
+	}
 
 	if opts.Schedule == "" {
 		opts.Schedule = d.liveSchedule(ctx)

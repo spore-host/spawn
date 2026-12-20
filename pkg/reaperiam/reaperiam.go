@@ -574,6 +574,14 @@ func AccountIdleStatements() []Statement {
 			Resource: CalqueRoleARN,
 		},
 		{
+			// The names of spored-instance-role's inline policies, never a
+			// document: its re-check, in either mode, keeps a role that
+			// carries one spawn did not write (pkg/teardown, spawn#1657).
+			Effect:   "Allow",
+			Action:   []string{"iam:ListRolePolicies"},
+			Resource: SporedRoleARN,
+		},
+		{
 			// GetQueueUrl is the reap's re-check of a queue (#1657,
 			// calquefootprint's deleter); read-only like the other two.
 			Effect:   "Allow",
@@ -607,14 +615,19 @@ func AccountIdleStatements() []Statement {
 // CalqueProfileARN is calque's instance profiles, beside CalqueRoleARN.
 // SecurityGroupARN and SecurityGroupRuleARN are EC2's resource ARNs for a
 // group and for one of its rules: calque revokes a rule by its ID, which EC2
-// authorizes against the rule as well as the group, and a rule has no tags
-// for a condition to match.
+// authorizes against the rule as well as the group. A rule can carry tags,
+// but neither spawn nor calque tags its rules, so there is none for a
+// condition to match there; the group's grant carries the rail.
+//
+// AnyPolicyARN is every customer managed policy, for the Denies that keep
+// one tagged spore-host:permanent=true or spore-host:role=service.
 const (
 	SporedRoleARN        = "arn:aws:iam::*:role/spored-instance-role"
 	SporedProfileARN     = "arn:aws:iam::*:instance-profile/spored-instance-profile"
 	SporedPolicyARN      = "arn:aws:iam::*:policy/spore-host/spored-*"
 	SetupPolicyARN       = "arn:aws:iam::*:policy/spore-host/spawn-*"
 	CalqueProfileARN     = "arn:aws:iam::*:instance-profile/calque-*"
+	AnyPolicyARN         = "arn:aws:iam::*:policy/*"
 	SecurityGroupARN     = "arn:aws:ec2:*:*:security-group/*"
 	SecurityGroupRuleARN = "arn:aws:ec2:*:*:security-group-rule/*"
 )
@@ -635,30 +648,48 @@ var (
 	}
 )
 
+// The Denies' conditions (spawn#1657, as lagotto#333 denies role=service): a
+// managed policy tagged spore-host:permanent=true, or spore-host:role=service,
+// is never deleted, whatever is allowed. Two statements, as one condition
+// block ANDs its keys. A managed policy's tags are the global key.
+var (
+	PermanentTagCondition = map[string]map[string]string{
+		"StringEquals": {"aws:ResourceTag/spore-host:permanent": "true"},
+	}
+	ServiceTagCondition = map[string]map[string]string{
+		"StringEquals": {"aws:ResourceTag/spore-host:role": "service"},
+	}
+)
+
 // AccountIdleReapStatements are what the account-idle sweep's reap (#1657)
 // deletes with, in a member account, beyond the sweeps' grants above, which
-// it shares: spawn's teardown (pkg/teardown.New: REAPER_ACCOUNT_IDLE=reap)
-// and calque's (calquefootprint.NewAccountDeleter: REAPER_CALQUE_IDLE=reap).
-// The member role holds them whatever the switches say; the code deletes
-// only under its switch, and only what its footprint's guard allows.
+// it shares: spawn's teardown (pkg/teardown.NewAccountIdle:
+// REAPER_ACCOUNT_IDLE=reap) and calque's (calquefootprint.NewAccountDeleter:
+// REAPER_CALQUE_IDLE=reap). The member role holds them whatever the switches
+// say; the code deletes only under its switch, and only what its
+// footprint's guard allows.
 //
 // Every delete is on a rail, by tag or by name: spawn's on
 // ec2:ResourceTag/spawn:managed=true or iam:ResourceTag/spawn:managed=true,
 // or spawn's own policy names; calque's on spore-host:managed-by=calque and
 // calque's names. Nothing here can delete the boundary, the user lifecycle
-// policy, an AMI, a snapshot, an S3 object, a user's role, or a resource of
-// any other tool.
+// policy, a managed policy tagged spore-host:permanent=true or
+// spore-host:role=service, a volume, an AMI, a snapshot, an S3 object, a
+// user's role, or a resource of any other tool.
+//
+// spawn's rail and its code's guard are two tags, and both must hold: IAM
+// allows the delete only on spawn:managed=true, which every spawn creator
+// writes, and footprint.Deletable deletes only what carries
+// spore-host:managed-by=spawn. A resource with one and not the other is
+// kept, by the guard or by AccessDenied: it fails closed.
+//
+// No volume is deleted (NewAccountIdle keeps them: a detached one may hold
+// a user's data), and no instance is terminated by the teardown (every state
+// but terminated is in use), so ec2:DeleteVolume, and the
+// ec2:DisassociateAddress behind a terminate, are not granted for it. The
+// instance terminate the TTL sweep holds is its own grant, above.
 func AccountIdleReapStatements() []Statement {
 	return []Statement{
-		{
-			// spawn's volumes (a launch tags them with its instance's tags),
-			// and the Elastic IP a terminate disassociates before releasing
-			// (pkg/aws Terminate), on the TerminateInstances rail.
-			Effect:    "Allow",
-			Action:    []string{"ec2:DeleteVolume", "ec2:DisassociateAddress"},
-			Resource:  "*",
-			Condition: ManagedTagCondition,
-		},
 		{
 			// An egress proxy's two groups name each other, and its teardown
 			// revokes those rules before deleting them (pkg/egressproxy/deploy);
@@ -679,9 +710,11 @@ func AccountIdleReapStatements() []Statement {
 			Condition: CalqueEC2TagCondition,
 		},
 		{
-			// The rule resource of a revoke by rule ID. It carries no tags,
-			// and alone revokes nothing: the group grants above are required
-			// too.
+			// The rule resource of a revoke by rule ID. Neither spawn nor
+			// calque tags a rule, so no tag condition could match it; alone
+			// it revokes nothing, as EC2 authorizes the revoke against the
+			// group too, which the grants above confine to spawn's and
+			// calque's.
 			Effect:   "Allow",
 			Action:   []string{"ec2:RevokeSecurityGroupIngress", "ec2:RevokeSecurityGroupEgress"},
 			Resource: SecurityGroupRuleARN,
@@ -693,17 +726,14 @@ func AccountIdleReapStatements() []Statement {
 			Resource: "*",
 		},
 		{
-			// spawn's shared identity, on the per-task roles' rails: its
-			// inline policies listed and deleted, its managed ones detached,
-			// out of its profile, then deleted (pkg/aws RemoveTeardownResource).
-			Effect: "Allow",
-			Action: []string{
-				"iam:ListRolePolicies",
-				"iam:RemoveRoleFromInstanceProfile",
-				"iam:DeleteRolePolicy",
-				"iam:DetachRolePolicy",
-				"iam:DeleteRole",
-			},
+			// spawn's shared identity, on the per-task roles' rails
+			// (pkg/teardown deleteSharedRole): spawn's own inline policies
+			// deleted, its managed ones detached, never deleted, then the
+			// role, once it is in no profile. Taking it out of its profile
+			// is the profile's grant: IAM authorizes
+			// RemoveRoleFromInstanceProfile on the profile only.
+			Effect:    "Allow",
+			Action:    []string{"iam:DeleteRolePolicy", "iam:DetachRolePolicy", "iam:DeleteRole"},
 			Resource:  SporedRoleARN,
 			Condition: ManagedIAMTagCondition,
 		},
@@ -730,16 +760,25 @@ func AccountIdleReapStatements() []Statement {
 			Resource: SetupPolicyARN,
 		},
 		{
+			// Never a managed policy tagged spore-host:permanent=true...
+			Effect:    "Deny",
+			Action:    []string{"iam:DeletePolicy", "iam:DeletePolicyVersion"},
+			Resource:  AnyPolicyARN,
+			Condition: PermanentTagCondition,
+		},
+		{
+			// ...nor one of spore.host's own service.
+			Effect:    "Deny",
+			Action:    []string{"iam:DeletePolicy", "iam:DeletePolicyVersion"},
+			Resource:  AnyPolicyARN,
+			Condition: ServiceTagCondition,
+		},
+		{
 			// calque's roles: its queue grants (q-*) and other inline
 			// policies deleted, managed policies detached (never deleted),
-			// out of its profiles, then deleted.
-			Effect: "Allow",
-			Action: []string{
-				"iam:RemoveRoleFromInstanceProfile",
-				"iam:DeleteRolePolicy",
-				"iam:DetachRolePolicy",
-				"iam:DeleteRole",
-			},
+			// then deleted. Out of its profiles is the profile's grant.
+			Effect:    "Allow",
+			Action:    []string{"iam:DeleteRolePolicy", "iam:DetachRolePolicy", "iam:DeleteRole"},
 			Resource:  CalqueRoleARN,
 			Condition: CalqueIAMTagCondition,
 		},

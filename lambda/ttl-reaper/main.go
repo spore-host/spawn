@@ -132,7 +132,7 @@ type account struct {
 	// inventories calque's footprint.
 	//
 	// reaperFor and calqueReaperFor are the deleters that do delete
-	// (spawn#1657, accountidle_reap.go): spawn's (pkg/teardown.New) and
+	// (spawn#1657, accountidle_reap.go): spawn's (pkg/teardown.NewAccountIdle) and
 	// calque's (calquefootprint.NewAccountDeleter). The sweep builds them
 	// only in reap mode; nil leaves that tool unreaped.
 	lease           *lifecycle.Client
@@ -675,7 +675,7 @@ func newAccount(label, accountID string, cfg aws.Config) account {
 		calqueFor: calqueFootprintFor(calqueClients(cfg), ec2.NewFromConfig(cfg), accountID),
 		// #1657: the deleters that delete, built only in reap mode.
 		reaperFor: func(refs instancerole.References, now time.Time) footprint.Deleter {
-			return teardown.New(cfg, teardown.Options{Account: accountID, Now: func() time.Time { return now }, RoleReferences: refs})
+			return teardown.NewAccountIdle(cfg, teardown.Options{Account: accountID, Now: func() time.Time { return now }, RoleReferences: refs})
 		},
 		calqueReaperFor: calqueReaperFor(calqueClients(cfg), ec2.NewFromConfig(cfg)),
 	}

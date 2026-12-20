@@ -13,11 +13,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#1657, leave-no-trace spore-host/spore-host#752). Both switches default
   to `report`, so deploying this release deletes nothing until one is set
   to `reap`.
+  - **Upgrading a reaper that already has `REAPER_ACCOUNT_IDLE=reap`:**
+    before this release reap only reported, so a deploy will not carry it
+    over unasked. `spawn reaper deploy` refuses, before it changes
+    anything, until you pass `--account-idle reap` (deploy it deleting) or
+    `--account-idle report`. An explicit reap is recorded on the function
+    (`REAPER_ACCOUNT_IDLE_REAP_CONFIRMED`), so later deploys carry it. The
+    SAM `make deploy` refuses a live `AccountIdle=reap` or `CalqueIdle=reap`
+    on every deploy that does not name it (`ACCOUNT_IDLE=reap`,
+    `CALQUE_IDLE=reap`), and both print a live reap prominently.
   - `REAPER_ACCOUNT_IDLE=reap` (template parameter `AccountIdle`) runs
-    spawn's plan for a scope idle past the grace, the plan `spawn teardown`
-    runs (`pkg/teardown.New`), in its order, under the claimed lease. Each
-    resource is re-read and judged again right before its delete, and the
-    lease is heartbeated before each one. The boundary,
+    spawn's plan for a scope idle past the grace, in `spawn teardown`'s
+    order, under the claimed lease, with `pkg/teardown.NewAccountIdle`.
+    Each resource is re-read and judged again right before its delete,
+    and the lease is heartbeated before each one. The boundary,
     `spawn-user-lifecycle`, anything tagged `permanent=true` or
     `role=service`, legacy-named or another tool's resources, AMIs,
     snapshots and results data are never deleted. A scope whose plan
@@ -25,12 +34,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     deleted once no tool's item is left in it. Anything refused, failed or
     not run releases the lease, so the scope is judged again after the
     grace.
+  - **Volumes are never deleted by the reaper.** A detached spawn volume is
+    reported as kept, "the reaper never deletes a volume: a detached volume
+    may hold your data; delete it by hand, or with `spawn teardown`".
+    `NewAccountIdle` refuses volumes and instances without an AWS call.
+  - **The shared `spored-instance-role`** is deleted only whole and only
+    when spawn wrote everything on it: its managed policies are detached
+    (never deleted with it), its inline policies are deleted by spawn's
+    names (`spored-policy`, `spored-policy-v<N>`,
+    `spored-dns-invoke-<hash>`), and it is kept, with the reason, when it
+    carries an inline policy spawn did not write or sits in an instance
+    profile the plan does not remove. All of that is read before the first
+    change. This applies to `spawn teardown` too.
   - `REAPER_CALQUE_IDLE=report|reap` (new template parameter `CalqueIdle`,
     default `report`; make variable `CALQUE_IDLE`) deletes calque's
     footprint (calque#229) on the global scope's turn. It runs under
     calque's own lease and before spawn's global plan, with
-    `calquefootprint.NewAccountDeleter`, which has no S3 deleter. Anything
-    calque leaves keeps spawn's global lease from being finished.
+    `calquefootprint.NewAccountDeleter`, which has no S3 deleter and
+    re-reads each queue, profile, role and security group right before its
+    delete. Anything calque leaves keeps spawn's global lease from being
+    finished, and so does anything calque deletes: spawn's plan was read
+    before calque's delete, so the lease is released and the next run
+    plans what calque's resources held.
   - New log lines: `account-idle DELETED ...` for each row deleted (the
     sentinel `spawn reaper status` counts as work), `account-idle REAP
     ...` for every other row and each summary, and the same with
@@ -42,34 +67,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The member role (`ttl-reaper-cross-account-role.yaml`) and the
     self-hosted reaper's scan-self policy gain the reap's grants
     (`pkg/reaperiam` `AccountIdleReapStatements`):
-    - `ec2:DeleteVolume`, `ec2:DisassociateAddress`, and revoking rules in a
-      group, all only when tagged `spawn:managed=true`;
-    - `spored-instance-role` and `spored-instance-profile`, when tagged
-      `spawn:managed=true`;
-    - `iam:DeletePolicy` on `policy/spore-host/spored-*` only, with
-      `iam:DeletePolicy` and `iam:DeletePolicyVersion` denied on
-      `policy/spore-host/spawn-*`;
+    - revoking rules in a group tagged `spawn:managed=true`;
+    - deleting `spored-instance-role` (its inline policies, detaching its
+      managed ones, the role) and `spored-instance-profile`, when tagged
+      `spawn:managed=true`, and reading the role's inline policy names;
+    - `iam:DeletePolicy` on `policy/spore-host/spored-*` only;
+    - `iam:DeletePolicy` and `iam:DeletePolicyVersion` denied on
+      `policy/spore-host/spawn-*` and on any policy tagged
+      `spore-host:permanent=true` or `spore-host:role=service`;
     - calque's `calque-*` roles, instance profiles and queues, and
       `calque-nfs-sg`, when tagged `spore-host:managed-by=calque`;
     - `dynamodb:Scan` and `dynamodb:DeleteTable` on the lifecycle table,
       and `sqs:GetQueueUrl` on `calque-*` queues.
 
-    Redeploy the member role stack before switching either switch to
-    `reap`. Until then each new delete fails AccessDenied and the lease is
-    released.
+    No `ec2:DeleteVolume`, `ec2:TerminateInstances` or
+    `ec2:DisassociateAddress`. Redeploy the member role stack before
+    switching either switch to `reap`. Until then each new delete fails
+    AccessDenied and the lease is released.
+- `pkg/aws.IsSporedRoleInlinePolicyName` names the inline policies spawn
+  writes on `spored-instance-role`.
+- The SAM deploy says when it adds a parameter the live stack does not have
+  yet, with its template default (`CalqueIdle: (new parameter) ->
+  'report'`), and counts only inherited parameters as inherited.
 
 ### Changed
 
-- `pkg/aws`: `RemoveTeardownResource` is the teardown's half of
-  `RemoveResource`, which now calls it, and `pkg/teardown` uses it.
-  `deleteSporedManagedPolicy` retries on its own instead of through the
-  shared IAM write retry. No behaviour changes. The IAM call graph
-  (`internal/iamcoverage`) no longer charges `spawn teardown`, `spawn
-  cleanup`, `spawn pool drain` or the reaper with calls they never make:
-  the log-group and table deletes of `RemoveResource`'s other branches,
-  and the IAM creates (`CreatePolicy`, `PutRolePolicy`,
-  `AttachRolePolicy`, ...) that share the retry.
-  `docs/reference/cli-iam-actions.md` is regenerated.
+- `pkg/teardown` deletes each type itself rather than through
+  `pkg/aws.RemoveResource`, so `docs/reference/cli-iam-actions.md` no
+  longer charges `spawn teardown` with calls it never makes: the log-group
+  and table deletes of `RemoveResource`'s other branches, and the IAM
+  creates (`CreatePolicy`, `PutRolePolicy`, `AttachRolePolicy`, ...) that
+  share its retry.
+- `lambda/ttl-reaper` depends on calque
+  `v0.8.1-0.20261219235116-df883bff9096` (calque#251).
 
 ## [0.179.0] - 2026-12-18
 
