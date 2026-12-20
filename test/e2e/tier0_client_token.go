@@ -139,6 +139,7 @@ func writeRecorded(w http.ResponseWriter, status int, header http.Header, body [
 		w.Header()[k] = append([]string(nil), vs...)
 	}
 	w.WriteHeader(status)
+	// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter -- test fixture: replays Substrate's own EC2 Query API XML to the SDK, not HTML served to a browser
 	_, _ = w.Write(body)
 }
 
@@ -147,6 +148,7 @@ func writeRecorded(w http.ResponseWriter, status int, header http.Header, body [
 func writeIdempotentParameterMismatch(w http.ResponseWriter, token string) {
 	w.Header().Set("Content-Type", "text/xml;charset=UTF-8")
 	w.WriteHeader(http.StatusBadRequest)
+	// nosemgrep: go.lang.security.audit.xss.no-fprintf-to-responsewriter.no-fprintf-to-responsewriter -- test fixture: an EC2 Query API XML error for the SDK, not HTML served to a browser; the token is escaped
 	_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
 <Response><Errors><Error><Code>IdempotentParameterMismatch</Code><Message>client token %s was already used by a RunInstances request with different parameters</Message></Error></Errors><RequestID>idempotent-parameter-mismatch</RequestID></Response>`,
 		html.EscapeString(token))
