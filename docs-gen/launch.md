@@ -83,7 +83,7 @@ spawn launch <name> [flags]
 | `--iam-policy-file` |  | string |  | Custom IAM policy JSON file |
 | `--iam-policy` |  | stringSlice |  | Service-level policies (e.g., s3:ReadOnly,dynamodb:WriteOnly). Wildcard *:FullAccess templates require --iam-allow-full-access |
 | `--iam-role-tags` |  | stringSlice |  | Tags for IAM role (key=value format) |
-| `--iam-role` |  | string |  | IAM role name (creates if doesn't exist) |
+| `--iam-role` |  | string |  | IAM role name (creates if doesn't exist, and writes this launch's policies onto it). spored-* and spawn-instance-* names are refused: those are spawn's own roles, shared by other launches (#1763) |
 | `--iam-trust-services` |  | stringSlice | `[ec2]` | Services that can assume role |
 | `--idle-cpu-threshold` |  | string |  | CPU percentage below which spored counts the instance as idle (above 0, at most 100; default 5). Stored in the launch's config object, not a tag |
 | `--idle-timeout` |  | string |  | Stop the instance after this much idleness (see --on-idle), e.g. 30m, 2h, 1d (defaults to 1h if neither --ttl nor --idle-timeout set) |

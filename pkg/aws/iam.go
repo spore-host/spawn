@@ -487,8 +487,9 @@ func (c *Client) CreateOrGetInstanceProfile(ctx context.Context, config IAMRoleC
 	// A nested-spawn role is created only by SetupNestedSpawnProfile, with its
 	// own baseline. Through here a caller-named one would be created with
 	// caller-chosen grants, or an existing one would have its fixed grants and
-	// baseline overwritten (#1375).
-	if IsNestedSpawnRole(config.RoleName) {
+	// baseline overwritten (#1375). Matched without regard to case, as IAM
+	// matches names (iam_reserved_role.go).
+	if hasNamePrefix(config.RoleName, NestedSpawnRolePrefix) {
 		return "", NestedSpawnRoleReservedError("IAM role", config.RoleName,
 			"spawn would create or rewrite its grants, which are fixed so they can be audited")
 	}
@@ -502,6 +503,14 @@ func (c *Client) CreateOrGetInstanceProfile(ctx context.Context, config IAMRoleC
 // baseline is attached as (#1573): one per document, since a managed policy
 // name is per account.
 func (c *Client) createOrGetInstanceProfile(ctx context.Context, config IAMRoleConfig, baselineDoc, managedBase string) (string, error) {
+	// The shared spored identity (spored-instance-role) is SetupSporedIAMRole's
+	// alone. Named here, this launch's policies would be written onto the role
+	// every spored instance uses, and a second profile made under its name
+	// (#1763). Refused before any AWS call, whoever the caller is; the CLI
+	// refuses it, and spawn-instance-* names, earlier (CheckCallerRoleName).
+	if IsSporedName(config.RoleName) {
+		return "", SporedRoleReservedError("IAM role", config.RoleName)
+	}
 	// IAM is account-wide: the global scope of the lifecycle lease (spawn#1654).
 	if err := lifecyclemark.Mark(ctx, c.cfg, lifecyclemark.ScopeGlobal); err != nil {
 		return "", err
@@ -591,7 +600,9 @@ func (c *Client) createOrGetInstanceProfile(ctx context.Context, config IAMRoleC
 	// created or reused (spawn#1739): teardown's grace for a per-task
 	// profile counts from it, since the profile's CreateDate does not show
 	// a launch reusing it. A profile a user named (--iam-role) is not
-	// stamped: teardown never deletes one, so nothing reads it.
+	// stamped: teardown never deletes one, so nothing reads it. (The CLI
+	// refuses a user's name inside spawn-instance-*, #1763, which would
+	// otherwise be stamped and deleted as per-task.)
 	perTask := instancerole.IsCandidate(profileName)
 	launched := instancerole.FormatLastLaunch(tagClock())
 	if profileExists {

@@ -251,6 +251,13 @@ func recreateResumeProfiles(ctx context.Context, e resumeProfileEnsurer, recreat
 func canRecreate(t resumeProfileTarget) error {
 	switch {
 	case t.rec != nil && t.rec.Config != nil:
+		// A checkpoint written before #1763 may record an --iam-role that
+		// launch now refuses: re-creating it would write the sweep's policies
+		// onto spawn's own role, as the launch did then.
+		if err := aws.CheckCallerRoleName("the sweep's recorded --iam-role", t.rec.Config.RoleName); err != nil {
+			return fmt.Errorf("instance profile %s no longer exists, and spawn will not re-create it: %w. "+
+				"Nothing was launched. Launch a new sweep with --iam-role naming a role of your own", t.name, err)
+		}
 		pfPath := t.rec.Config.PolicyFile
 		if pfPath == "" {
 			return nil

@@ -29,7 +29,9 @@
 //
 //   - spored-instance-role / spored-instance-profile, the shared default
 //     identity every IAM-flag-free launch uses. Not per-task, never deleted.
-//   - a role a user named with --iam-role. It does not carry the prefix.
+//   - a role a user named with --iam-role. It does not carry the prefix:
+//     spawn launch refuses an --iam-role inside it (pkg/aws.CheckCallerRoleName,
+//     #1763).
 //
 // Pool workers (#1319). `spawn pool create` makes one role per pool, named
 // spawn-instance-pool-<hash of the run id> (PoolWorkerRoleName), and `spawn
