@@ -3,6 +3,10 @@ package aws
 import (
 	"context"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -42,7 +46,9 @@ type snapshotMountEC2 struct {
 	modifyErr error
 	deleteErr error
 
-	// The volume's life. creatingFor: how long it creates (<0: forever).
+	// The volume's life. creatingFor: how long it creates (<0: forever), on
+	// the mount's virtual clock (virtualClock): it passes only as the mount's
+	// own waits pause, not during the SDK waiters' polls.
 	// attaching: describes, once the attach starts, that still find it
 	// attaching (<0: forever). attachStarts: the attach starts although
 	// AttachVolume answers attachErr. attachFails: the attach fails once it
@@ -98,13 +104,16 @@ type snapshotMountEC2 struct {
 	modifies            int // ModifyInstanceAttribute calls
 	modifyRefusals      int // of them, refused for want of the attach
 
-	createdAt   time.Time
+	clock       *virtualClock // set by mountSnapshotWith
+	createdAt   time.Duration // on clock
 	state       ec2types.VolumeState
 	attachState ec2types.VolumeAttachmentState // "" while not attached
-	// reportedAttached: a describe reported the attachment attached;
-	// modifiedAttached: one had when DeleteOnTermination was set.
-	reportedAttached bool
-	modifiedAttached bool
+	// reportedAttached: a describe reported the attachment attached (busy
+	// included), first in describe describesAtAttached; modifiedAttached: one
+	// had when DeleteOnTermination was set.
+	reportedAttached    bool
+	describesAtAttached int
+	modifiedAttached    bool
 }
 
 // errConnectionReset is a call whose answer never arrived.
@@ -125,7 +134,7 @@ func (f *snapshotMountEC2) answer(ctx context.Context, service, op string, in an
 			if f.volumes++; f.volumes > 1 {
 				return nil, errors.New("snapshotMountEC2: a second volume, for one mount")
 			}
-			f.create, f.createdAt, f.state = in, time.Now(), ec2types.VolumeStateCreating
+			f.create, f.createdAt, f.state = in, f.clock.Now(), ec2types.VolumeStateCreating
 		}
 		if f.onCreate != nil {
 			f.onCreate()
@@ -220,7 +229,7 @@ func (f *snapshotMountEC2) answer(ctx context.Context, service, op string, in an
 
 // settleCreate ends the volume's creation once creatingFor has passed.
 func (f *snapshotMountEC2) settleCreate() {
-	if f.state == ec2types.VolumeStateCreating && f.creatingFor >= 0 && time.Since(f.createdAt) >= f.creatingFor {
+	if f.state == ec2types.VolumeStateCreating && f.creatingFor >= 0 && f.clock.Now()-f.createdAt >= f.creatingFor {
 		f.state = ec2types.VolumeStateAvailable
 	}
 }
@@ -263,15 +272,24 @@ func (f *snapshotMountEC2) describe() (any, error) {
 		case f.attaching > 0:
 			f.attaching--
 		}
-		if st := v.Attachments[0].State; st == ec2types.VolumeAttachmentStateAttached || st == ec2types.VolumeAttachmentStateBusy {
-			f.reportedAttached = true
+		if st := v.Attachments[0].State; (st == ec2types.VolumeAttachmentStateAttached || st == ec2types.VolumeAttachmentStateBusy) && !f.reportedAttached {
+			f.reportedAttached, f.describesAtAttached = true, f.describes
 		}
 	}
 	return &ec2.DescribeVolumesOutput{Volumes: []ec2types.Volume{v}}, nil
 }
 
 // mountRun is how mountSnapshotWith runs a mount: its context (nil:
-// Background), and its waits (zero: short ones).
+// Background), and its waits (zero: the defaults below).
+//
+// settleWait and attachLook bound the mount's own waits, which run on a
+// virtualClock: each is a number of polls (one per millisecond of it), the
+// same on any runner, so a slow one cannot run a wait out early (#1768).
+// mountWait bounds the SDK's waiters, which run on the wall clock. By default
+// it is long, so a wait that is to end does, however slow the runner. A test
+// whose SDK wait is to run out sets it short, and the fake must make no
+// progress meanwhile, which a virtual creatingFor cannot: no virtual time
+// passes during an SDK wait.
 type mountRun struct {
 	ctx        context.Context
 	mountWait  time.Duration
@@ -294,13 +312,15 @@ func mountSnapshotWith(t *testing.T, f *snapshotMountEC2, opts SnapshotMountOpti
 		out.InstanceID, out.Region, out.AvailabilityZone = "i-0self", "us-west-2", "us-west-2a"
 		return out, nil
 	}
-	delays, mountWait, settleWait, attachLook := snapshotPollDelays, snapshotMountWait, snapshotSettleWait, snapshotAttachLook
+	delays, mountWait, settleWait, attachLook, clock := snapshotPollDelays, snapshotMountWait, snapshotSettleWait, snapshotAttachLook, snapshotClock
 	t.Cleanup(func() {
-		instanceIdentity, snapshotPollDelays, snapshotMountWait, snapshotSettleWait, snapshotAttachLook =
-			restore, delays, mountWait, settleWait, attachLook
+		instanceIdentity, snapshotPollDelays, snapshotMountWait, snapshotSettleWait, snapshotAttachLook, snapshotClock =
+			restore, delays, mountWait, settleWait, attachLook, clock
 	})
+	f.clock = newVirtualClock()
+	snapshotClock = f.clock
 	snapshotPollDelays = [2]time.Duration{time.Millisecond, time.Millisecond}
-	snapshotMountWait, snapshotSettleWait, snapshotAttachLook = 2*time.Second, 2*time.Second, 50*time.Millisecond
+	snapshotMountWait, snapshotSettleWait, snapshotAttachLook = time.Minute, 2*time.Second, 50*time.Millisecond
 	if run.mountWait > 0 {
 		snapshotMountWait = run.mountWait
 	}
@@ -844,16 +864,17 @@ func TestSnapshotMountARefusedDeleteIsNotADeletedVolume(t *testing.T) {
 
 // "busy" is an attached volume whose device is in use: the attach wait ends
 // on it at once, rather than running out, and the volume is set to die with
-// the instance.
+// the instance. "At once" is counted, not timed (#1768): the describe that
+// shows the attachment busy is the mount's last.
 func TestSnapshotMountABusyAttachmentIsAttached(t *testing.T) {
 	f := &snapshotMountEC2{attachBusy: true, attaching: 1}
-	start := time.Now()
 	res, err := mountSnapshotWith(t, f, SnapshotMountOptions{}, mountRun{mountWait: 3 * time.Second})
 	if err != nil {
 		t.Fatalf("a busy attachment failed the mount: %v (deletes %d)", err, f.deletes)
 	}
-	if d := time.Since(start); d > time.Second {
-		t.Errorf("the mount took %v: the attach wait did not end on the busy attachment", d)
+	if !f.reportedAttached || f.describes != f.describesAtAttached {
+		t.Errorf("describe %d of %d showed the attachment busy: the attach wait did not end on it",
+			f.describesAtAttached, f.describes)
 	}
 	if !res.DeleteOnTermination || f.modify == nil || f.deletes != 0 {
 		t.Errorf("result %+v, modify %+v, %d deletes: want the busy volume set to die with the instance", res, f.modify, f.deletes)
@@ -1016,5 +1037,250 @@ func TestSnapshotMountCtrlCDoesNotStopAskingForDeleteOnTermination(t *testing.T)
 	if !res.DeleteOnTermination || f.modifies != 2 {
 		t.Errorf("result %+v after %d ModifyInstanceAttribute calls: a Ctrl-C stopped DeleteOnTermination being asked again",
 			res, f.modifies)
+	}
+}
+
+// virtualClock is a waitClock on virtual time (#1768). A pause takes no wall
+// time: it moves the clock on by its length, or to the bound of the context it
+// pauses under if that comes first, and a bound runs out once the pauses taken
+// add up to it. So a mount's wait is a number of polls, the same on a fast
+// laptop and on a slow Windows runner with a coarse timer: a 30 ms settle
+// polling every millisecond describes the volume 30 times on either. On the
+// wall clock the slower Windows runner ran such a wait out after two or three
+// polls, before the fake reached the state the test was about.
+type virtualClock struct {
+	mu    sync.Mutex
+	now   time.Duration
+	bound map[*virtualCtx]struct{} // contexts not yet done
+}
+
+func newVirtualClock() *virtualClock {
+	return &virtualClock{bound: map[*virtualCtx]struct{}{}}
+}
+
+// Now is the virtual time since the clock was made.
+func (c *virtualClock) Now() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *virtualClock) WithTimeout(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	v := &virtualCtx{parent: parent, done: make(chan struct{})}
+	c.mu.Lock()
+	v.deadline = c.now + d
+	if d > 0 {
+		c.bound[v] = struct{}{}
+	}
+	c.mu.Unlock()
+	if d <= 0 {
+		v.end(context.DeadlineExceeded)
+	}
+	stop := context.AfterFunc(parent, func() { v.end(parent.Err()) })
+	return v, func() {
+		stop()
+		c.mu.Lock()
+		delete(c.bound, v)
+		c.mu.Unlock()
+		v.end(context.Canceled)
+	}
+}
+
+// Sleep moves the clock on by d, ending every context whose bound that
+// reaches. It may only pause under a context this clock bounds: a pause bound
+// by nothing on virtual time would never run out.
+func (c *virtualClock) Sleep(ctx context.Context, d time.Duration) bool {
+	v, ok := ctx.Value(virtualCtxKey{}).(*virtualCtx)
+	if !ok {
+		panic("virtualClock: a pause under a context with no virtual bound would never end")
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	c.mu.Lock()
+	to := c.now + d
+	if v.deadline < to {
+		to = v.deadline // a real pause ends when its context does
+	}
+	if to > c.now {
+		c.now = to
+	}
+	var ended []*virtualCtx
+	for b := range c.bound {
+		if b.deadline <= c.now {
+			ended = append(ended, b)
+			delete(c.bound, b)
+		}
+	}
+	c.mu.Unlock()
+	for _, b := range ended {
+		b.end(context.DeadlineExceeded)
+	}
+	return ctx.Err() == nil
+}
+
+type virtualCtxKey struct{}
+
+// virtualCtx is a context bounded on a virtualClock. Its Err is
+// DeadlineExceeded once the clock passes its bound, as a real timeout's is;
+// its values, and cancellation, come from its parent.
+type virtualCtx struct {
+	parent   context.Context
+	deadline time.Duration
+	done     chan struct{}
+	mu       sync.Mutex
+	err      error
+}
+
+func (v *virtualCtx) Deadline() (time.Time, bool) { return v.parent.Deadline() }
+func (v *virtualCtx) Done() <-chan struct{}       { return v.done }
+
+func (v *virtualCtx) Err() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.err
+}
+
+func (v *virtualCtx) Value(key any) any {
+	if key == (virtualCtxKey{}) {
+		return v
+	}
+	return v.parent.Value(key)
+}
+
+func (v *virtualCtx) end(err error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.err == nil {
+		v.err = err
+		close(v.done)
+	}
+}
+
+// The virtual clock is what a real one would be to the mount: a bound runs
+// out by the pauses under it, and not before; a pause ends with its context;
+// a cancelled parent ends its children; and an ended bound reads as a
+// deadline, not a cancellation.
+func TestVirtualClockKeepsTime(t *testing.T) {
+	c := newVirtualClock()
+	ctx, cancel := c.WithTimeout(context.Background(), 3*time.Millisecond)
+	defer cancel()
+	polls := 0
+	for c.Sleep(ctx, time.Millisecond) {
+		polls++
+	}
+	if polls != 2 || c.Now() != 3*time.Millisecond || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Errorf("a 3ms bound polled every 1ms: %d polls, clock %v, err %v; want 2 polls, 3ms, DeadlineExceeded", polls, c.Now(), ctx.Err())
+	}
+
+	long, lcancel := c.WithTimeout(context.Background(), time.Hour)
+	defer lcancel()
+	short, scancel := c.WithTimeout(context.Background(), 2*time.Millisecond)
+	defer scancel()
+	if c.Sleep(short, 10*time.Millisecond) || c.Now() != 5*time.Millisecond || long.Err() != nil {
+		t.Errorf("a 10ms pause under a 2ms bound: clock %v, long bound err %v; want it ended at the bound (5ms), the long one alive", c.Now(), long.Err())
+	}
+
+	parent, pcancel := context.WithCancel(context.Background())
+	child, ccancel := c.WithTimeout(parent, time.Hour)
+	defer ccancel()
+	pcancel()
+	<-child.Done()
+	if !errors.Is(child.Err(), context.Canceled) {
+		t.Errorf("a child of a cancelled context: err %v, want Canceled", child.Err())
+	}
+
+	sdkChild, sdkCancel := context.WithCancel(ctx) // as the SDK derives one
+	defer sdkCancel()
+	<-sdkChild.Done()
+	if !errors.Is(sdkChild.Err(), context.DeadlineExceeded) {
+		t.Errorf("a context derived from an ended bound: err %v, want DeadlineExceeded", sdkChild.Err())
+	}
+}
+
+// Gate (#1768): the mount's own waits run on snapshotClock, so a test's budget
+// for them is a number of polls. A wall-clock timer, sleep or timeout in the
+// mount's code, or a direct call of wallClock, would bring the Windows flake
+// back, and the tests above would not show it on a fast runner. Only
+// wallClock's own methods may use one, and only snapshotClock's initializer
+// may name wallClock; the SDK waiters' bound (snapshotMountWait) is handed to
+// them, not waited on here. The files are discovered: every non-test file of
+// the package that uses the mount's waits.
+func TestSnapshotMountWaitsRunOnTheSnapshotClock(t *testing.T) {
+	waitNames := map[string]bool{"snapshotClock": true, "cleanupContext": true, "mountVolume": true,
+		"snapshotPollDelays": true, "snapshotSettleWait": true, "snapshotAttachLook": true}
+	wall := map[string]map[string]bool{
+		"time":    {"Sleep": true, "After": true, "AfterFunc": true, "NewTimer": true, "NewTicker": true, "Tick": true},
+		"context": {"WithTimeout": true, "WithDeadline": true, "WithTimeoutCause": true, "WithDeadlineCause": true},
+	}
+	paths, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	files, wallUses := 0, 0
+	for _, path := range paths {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		uses := false
+		ast.Inspect(file, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && waitNames[id.Name] {
+				uses = true
+			}
+			return !uses
+		})
+		if !uses {
+			continue
+		}
+		files++
+		for _, decl := range file.Decls {
+			allowed := false // a wallClock method, its type, or snapshotClock's initializer
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Recv != nil && len(d.Recv.List) == 1 {
+					if id, ok := d.Recv.List[0].Type.(*ast.Ident); ok && id.Name == "wallClock" {
+						allowed = true
+					}
+				}
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					switch sp := spec.(type) {
+					case *ast.TypeSpec:
+						allowed = allowed || sp.Name.Name == "wallClock"
+					case *ast.ValueSpec:
+						for _, n := range sp.Names {
+							allowed = allowed || n.Name == "snapshotClock"
+						}
+					}
+				}
+			}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.SelectorExpr:
+					if pkg, ok := n.X.(*ast.Ident); ok && wall[pkg.Name][n.Sel.Name] {
+						if allowed {
+							wallUses++
+						} else {
+							t.Errorf("%s: %s.%s runs a snapshot mount wait on the wall clock; use snapshotClock (cleanupContext, pause)",
+								fset.Position(n.Pos()), pkg.Name, n.Sel.Name)
+						}
+					}
+				case *ast.Ident:
+					if n.Name == "wallClock" && !allowed {
+						t.Errorf("%s: wallClock used directly; a snapshot mount wait must go through snapshotClock", fset.Position(n.Pos()))
+					}
+				}
+				return true
+			})
+		}
+	}
+	if files == 0 || wallUses == 0 {
+		t.Fatalf("found %d file(s) using the mount's waits and %d wall-clock call(s) in wallClock: the gate no longer sees what it looks for",
+			files, wallUses)
 	}
 }

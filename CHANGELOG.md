@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The snapshot-mount tests no longer fail on the slower Windows runner**
+  (#1768). `TestSnapshotMountARefusedDeleteIsNotADeletedVolume` and
+  `TestSnapshotMountSetsDeleteOnTerminationOnceTheAttachIsDone` gave a wait
+  30 to 40 ms of wall time to reach the state they were about. On the
+  Windows runner, with its coarser timer, the wait ran out after two or three
+  polls (`DescribeVolumes, context deadline exceeded`). Four more tests in
+  the file had little more margin. With each EC2 answer delayed 16 ms, as
+  on that runner, four of them failed locally; at 60 ms, six did. The
+  mount's own waits now go through one clock, and the tests run them on
+  virtual time: a pause takes no wall time, and a bound runs out only by the
+  pauses taken under it. So a test's budget is a number of polls, the same
+  on any runner, and every snapshot-mount test passes with answers delayed
+  up to 200 ms. The busy-attachment test now counts describes instead of
+  timing the mount. A new gate fails if the mount's code waits on the wall
+  clock anywhere but in the real clock. Test-only: a mount waits exactly as
+  long as before.
+
 ## [0.181.0] - 2026-12-20
 
 ### Changed

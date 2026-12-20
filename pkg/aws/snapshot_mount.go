@@ -137,6 +137,41 @@ const (
 	snapshotCreateCall = time.Minute
 )
 
+// waitClock is what the mount's own waits run on: the bound of each cleanup
+// context (cleanupContext) and the pause between two polls. snapshotClock is
+// the wall clock. A test runs the waits on virtual time instead, where a pause
+// takes no wall time and a bound runs out only by the pauses taken under it,
+// so the budget of a wait is a number of polls, the same on any runner (#1768).
+// The SDK waiters, bounded by snapshotMountWait, take no clock and stay on the
+// wall clock.
+type waitClock interface {
+	// WithTimeout is context.WithTimeout on this clock.
+	WithTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc)
+	// Sleep waits d. It is false, without waiting it out, if ctx is done
+	// first.
+	Sleep(ctx context.Context, d time.Duration) bool
+}
+
+var snapshotClock waitClock = wallClock{}
+
+// wallClock is the real clock.
+type wallClock struct{}
+
+func (wallClock) WithTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, d)
+}
+
+func (wallClock) Sleep(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
 // attachSnapshot creates the volume from snapshotID in az, tagged tags,
 // attaches it to instanceID and, unless opts.Keep, sets it
 // DeleteOnTermination.
@@ -325,9 +360,9 @@ func (v *mountVolume) input() *ec2.DescribeVolumesInput {
 }
 
 // cleanupContext is a context for cleaning up after a failure: not cancelled
-// with ctx, which may be what failed, and bounded by d.
+// with ctx, which may be what failed, and bounded by d on snapshotClock.
 func cleanupContext(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), d)
+	return snapshotClock.WithTimeout(context.WithoutCancel(ctx), d)
 }
 
 // describe is the volume now. One EC2 does not list is deleted once it has
@@ -418,12 +453,8 @@ func (v *mountVolume) attachmentAppears(ctx context.Context) *ec2types.VolumeAtt
 				return a
 			}
 		}
-		t := time.NewTimer(delay)
-		select {
-		case <-cctx.Done():
-			t.Stop()
+		if !snapshotClock.Sleep(cctx, delay) {
 			return nil
-		case <-t.C:
 		}
 		if delay *= 2; delay > snapshotPollDelays[1] {
 			delay = snapshotPollDelays[1]
@@ -457,12 +488,8 @@ func (v *mountVolume) settle(ctx context.Context) (ec2types.Volume, error) {
 		if last = vol; v.settled(vol) {
 			return vol, nil
 		}
-		t := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			t.Stop()
+		if !snapshotClock.Sleep(ctx, delay) {
 			return vol, fmt.Errorf("volume %s is still %s: %w", v.id, v.stateOf(vol), ctx.Err())
-		case <-t.C:
 		}
 		if delay *= 2; delay > snapshotPollDelays[1] {
 			delay = snapshotPollDelays[1]
@@ -639,12 +666,8 @@ func (v *mountVolume) deleteMayYetSucceed(err error) bool {
 // pause waits *delay, then doubles it up to snapshotPollDelays[1]; false if
 // ctx is done first.
 func pause(ctx context.Context, delay *time.Duration) bool {
-	t := time.NewTimer(*delay)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
+	if !snapshotClock.Sleep(ctx, *delay) {
 		return false
-	case <-t.C:
 	}
 	if *delay *= 2; *delay > snapshotPollDelays[1] {
 		*delay = snapshotPollDelays[1]
