@@ -100,7 +100,15 @@
 // reusing an old, idle pair changes neither's age and has no instance up
 // yet. While the profile's stamp is within the grace the pair is refused as
 // left for now, the role's step and the profile's alike
-// (instancerole.Decision.Wait).
+// (instancerole.Decision.Wait). The stamp is read again right before the
+// pair is deleted, at the profile's step and at the role's (spawn#1749):
+// after the instances, the role and then the profile are read again, as the
+// orphan path reads them, and the per-task rule is applied to what they say
+// then (pairAtDelete). A launch that stamped the profile since the re-check
+// keeps the pair, refused as left for now; one whose role has gone since is
+// decided by the orphan rule. What remains is a launch that stamps the
+// profile after that read and before the delete calls: it fails, or comes up
+// without credentials, loudly.
 //
 // # A policy and the roles that hold it
 //
@@ -346,8 +354,6 @@ func sleep(ctx context.Context, d time.Duration) error {
 type seen struct {
 	inUse string
 	mr    spawnaws.ManagedResource
-	// profileExists: a per-task role's same-name profile (Inspect).
-	profileExists bool
 	// orphan: a per-task profile whose role is gone, which the orphan rule
 	// allows deleting (orphanInUse).
 	orphan   bool
@@ -998,7 +1004,10 @@ func (d *deleter) orphanInUse(ctx context.Context, name string, inUse map[string
 
 // deleteProfile deletes an instance profile once no live instance holds it,
 // by the workers read again right before the delete (rereadWorkers): one
-// may have launched with it since its re-check read them.
+// may have launched with it since its re-check read them. A per-task
+// profile's pair is then decided again (pairAtDelete, spawn#1749); one whose
+// role has gone since its re-check is orphaned, and goes only by the orphan
+// rule (deleteOrphanWith).
 func (d *deleter) deleteProfile(ctx context.Context, r footprint.Resource, s seen) error {
 	if s.orphan {
 		return d.deleteOrphan(ctx, r)
@@ -1009,6 +1018,14 @@ func (d *deleter) deleteProfile(ctx context.Context, r footprint.Resource, s see
 		return workersUnread(err, "use this profile")
 	case u.Profiles[r.Name]:
 		return InUse("attached to a live instance")
+	}
+	if instancerole.IsCandidate(r.Name) {
+		switch _, err := d.pairAtDelete(ctx, r.Name, u.Profiles); {
+		case errors.Is(err, instancerole.ErrRoleGone):
+			return d.deleteOrphanWith(ctx, r, u.Profiles)
+		case err != nil:
+			return err
+		}
 	}
 	err = d.deleteProfileAndRoles(ctx, d.iam(), r.Name)
 	if err == nil || errors.Is(err, footprint.ErrNotFound) {
@@ -1075,7 +1092,15 @@ func (d *deleter) deleteOrphan(ctx context.Context, r footprint.Resource) error 
 	case u.Profiles[r.Name]:
 		return InUse("attached to a live instance")
 	}
-	why, err := d.orphanInUse(ctx, r.Name, u.Profiles)
+	return d.deleteOrphanWith(ctx, r, u.Profiles)
+}
+
+// deleteOrphanWith is deleteOrphan once the instances have been read again:
+// inUse are the profiles they hold. The orphan rule is applied to the role
+// and the profile as they are read now, and IAM's DeleteConflict refuses the
+// delete of a profile a launch has put its role back in.
+func (d *deleter) deleteOrphanWith(ctx context.Context, r footprint.Resource, inUse map[string]bool) error {
+	why, err := d.orphanInUse(ctx, r.Name, inUse)
 	switch {
 	case err != nil:
 		return err
@@ -1127,7 +1152,7 @@ func (d *deleter) describeRole(ctx context.Context, r footprint.Resource) (footp
 		}
 	}
 	if instancerole.IsCandidate(r.Name) {
-		if s.inUse, s.profileExists, err = d.perTaskInUse(ctx, r.Name, u.Profiles); err != nil {
+		if s.inUse, _, err = d.perTaskInUse(ctx, r.Name, u.Profiles); err != nil {
 			return r, seen{}, err
 		}
 	}
@@ -1347,12 +1372,42 @@ func (d *deleter) deleteSharedRole(ctx context.Context, ic *iam.Client, name str
 	return err
 }
 
+// pairAtDelete applies the per-task rule (perTaskInUse) to role and profile
+// name again, right before the pair is deleted (spawn#1749), against inUse,
+// the profiles live instances hold as read again for the delete. A launch
+// reusing an old pair changes neither's age, and its instance is not up
+// yet: only its spawn:last-launch stamp on the profile shows it, and it may
+// have written that since the re-check. instancerole.Inspect reads the role
+// and then the profile, as the orphan path reads them right before its
+// delete (instancerole.InspectOrphan), so the profile, whose stamp is all a
+// launch reusing the pair writes before its instance runs, is read after
+// the role.
+//
+// It returns whether the profile exists now (for instancerole.Delete), and
+// nil when the pair may go. A stamp now within the grace, or no longer a
+// time, is refused as left for now (footprint.Refuse); anything else the
+// rule keeps the pair for is refused in use (InUse). A read it could not
+// make is its error, which wraps instancerole.ErrRoleGone when the role is
+// gone.
+func (d *deleter) pairAtDelete(ctx context.Context, name string, inUse map[string]bool) (bool, error) {
+	why, profileExists, err := d.perTaskInUse(ctx, name, inUse)
+	switch {
+	case err != nil:
+		return profileExists, err
+	case why != "":
+		return profileExists, InUse(why)
+	}
+	return profileExists, nil
+}
+
 // deleteRole deletes a role once no live instance holds it, by the workers
 // read again right before the delete (rereadWorkers) and the instance
 // profiles IAM lists it in then: one may have launched with it since its
 // re-check read them. A per-task role is held by its same-name profile too
-// (instancerole.Inspect's rule), in or out of it.
-func (d *deleter) deleteRole(ctx context.Context, r footprint.Resource, s seen) error {
+// (instancerole.Inspect's rule), in or out of it, and its pair is decided
+// again (pairAtDelete, spawn#1749): instancerole.Delete deletes the profile
+// with it when the profile exists then.
+func (d *deleter) deleteRole(ctx context.Context, r footprint.Resource, _ seen) error {
 	ic := d.iam()
 	u, err := d.rereadWorkers(ctx)
 	if err != nil {
@@ -1370,7 +1425,14 @@ func (d *deleter) deleteRole(ctx context.Context, r footprint.Resource, s seen) 
 	}
 	switch {
 	case instancerole.IsCandidate(r.Name):
-		return instancerole.Delete(ctx, ic, r.Name, s.profileExists)
+		profileExists, err := d.pairAtDelete(ctx, r.Name, u.Profiles)
+		switch {
+		case errors.Is(err, instancerole.ErrRoleGone):
+			return notFound("role " + r.Name)
+		case err != nil:
+			return err
+		}
+		return instancerole.Delete(ctx, ic, r.Name, profileExists)
 	case r.Name == instancerole.SharedRoleName:
 		return d.deleteSharedRole(ctx, ic, r.Name, profiles)
 	}

@@ -545,7 +545,11 @@ func SweepWith(ctx context.Context, api API, inUse map[string]bool, refs Referen
 // CollectReferences did not produce are refused (ErrReferencesNotCollected)
 // before anything is read. For a caller that deletes one role at a time
 // (pkg/teardown, spawn#1653) and must re-decide it at the moment of the
-// delete.
+// delete: pkg/teardown calls it at a pair's re-check and again right before
+// the pair is deleted (spawn#1749). It reads the role first and the
+// same-name profile after it, as InspectOrphan does, so that the profile's
+// LastLaunchTagKey stamp, all a launch reusing an existing pair writes
+// before its instance runs, is read after the role.
 func Inspect(ctx context.Context, api API, name string, inUse map[string]bool, refs References, now time.Time, opts Options) (Decision, bool, error) {
 	d := Decision{Name: name}
 	if !refs.collected {

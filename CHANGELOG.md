@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A teardown checks a role and instance profile pair's launch stamp
+  again right before it deletes them** (#1749, leave-no-trace
+  spore-host/spore-host#752). A teardown keeps a `spawn-instance-*` role and
+  its profile while a launch stamped the profile (`spawn:last-launch`)
+  within the 24 h grace. It read that stamp when it re-checked the pair,
+  but not again before the deletes, and reading every region's instances
+  in between can take a while. A launch that reused the pair and stamped
+  it in that gap came up on a profile whose role was being removed. Now,
+  right before the profile's delete and right before the role's, the
+  teardown reads the role and then the profile again, after the
+  instances, and applies the rule to what it finds. A stamp now inside
+  the grace keeps the pair ("left for now", not an error). A pair whose
+  role disappeared in that gap is judged by the orphaned-profile rule, and
+  the teardown never takes a role out of its profile.
+
 ## [0.180.0] - 2026-12-19
 
 ### Added
