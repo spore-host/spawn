@@ -115,6 +115,15 @@ func runLaunch(cmd *cobra.Command, args []string) error {
 	if err := validateNestedSpawnRoleFlags(currentLaunchMode() == modeWizard); err != nil {
 		return err
 	}
+	// And an --iam-role naming one of spawn's own roles: the shared
+	// spored-instance-role (any spored-* name), or a spawn-instance-* name
+	// spawn gives its per-policy, pool and app roles (#1763). spawn writes the
+	// launch's policies onto the --iam-role role, so either would change the
+	// grants of other launches. On every path (single, array, MPI, sweep,
+	// batch queue, dry run), before any AWS call.
+	if err := aws.CheckCallerRoleName("--iam-role", iamRole); err != nil {
+		return err
+	}
 
 	// Get the account ID for audit logging. This is best-effort and resilient:
 	// it uses the AWS client's GetAccountID, which falls back to IMDS if STS is

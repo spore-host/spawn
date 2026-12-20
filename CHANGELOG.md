@@ -9,6 +9,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`spawn launch --iam-role` can no longer name spawn's own roles** (#1763).
+  spawn writes a launch's `--iam-policy`, `--iam-policy-file` and
+  `--s3-read`/`--s3-write` grants onto the role `--iam-role` names. So
+  `--iam-role spored-instance-role` wrote one launch's grants onto the role
+  every spored instance in the account uses, and made a second instance
+  profile named `spored-instance-role`. Teardown then keeps that role, because
+  those policies are not spored's, and it had to be cleaned up by hand. Now
+  `--iam-role` is refused, before any AWS call and on every launch path
+  (single, job array, sweep, batch queue, `--dry-run`), when it names:
+  - any `spored-*` role: the shared spored identity and its policies;
+  - any `spawn-instance-*` role: the names spawn gives its own roles. These
+    are `spawn-instance-<hash>` (shared by every launch with the same
+    policies), a pool's `spawn-instance-pool-<hash>` and `spawn-instance-app`.
+    Naming one rewrote the grants of the launches, pool or apps using it.
+    And the idle-role sweep deletes roles in this family once they are
+    unused, which it never does to a role you name.
+
+  The match ignores case, as IAM does: `Spored-Instance-Role` is the same
+  role. The refusal says what to do instead: name a role of your own
+  (`--iam-role <your-job>-role`), or leave `--iam-role` out and spawn names a
+  `spawn-instance-<hash>` role after the policies. To attach an existing
+  profile unchanged, use `--instance-profile`. `spawn resume` will not
+  re-create a deleted profile from a checkpoint that recorded such an
+  `--iam-role`.
+  `aws.Client.CreateOrGetInstanceProfile` refuses a `spored-*` `RoleName`
+  itself (`aws.ErrSporedRoleReserved`), so no library caller can write to the
+  shared role either. Its nested-spawn refusal (#1375) now ignores case too.
+  New in `pkg/aws`: `CheckCallerRoleName`, for a front end that takes a role
+  name from a user, `IsSporedName`, `SporedNamePrefix`,
+  `ErrSporedRoleReserved`, `ErrSpawnInstanceRoleReserved`,
+  `SporedRoleReservedError` and `SpawnInstanceRoleReservedError`.
+  If an earlier launch already did this, `spored-instance-role` carries
+  `spawn-inline-policy`, `spawn-custom-policy` or `spawn-scoped-policy`.
+  Delete those with `aws iam delete-role-policy`. Once no instance uses the
+  extra instance profile named `spored-instance-role`, remove the role from
+  it (`aws iam remove-role-from-instance-profile`) and delete it
+  (`aws iam delete-instance-profile`).
 - **The snapshot-mount tests no longer fail on the slower Windows runner**
   (#1768). `TestSnapshotMountARefusedDeleteIsNotADeletedVolume` and
   `TestSnapshotMountSetsDeleteOnTerminationOnceTheAttachIsDone` gave a wait

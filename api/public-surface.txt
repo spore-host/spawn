@@ -58,6 +58,7 @@ const SourceTar
 const SourceVersionTagKey
 const SporedInstanceProfileName
 const SporedMemoryFloorMiB int64
+const SporedNamePrefix
 const SporedRoleName
 const SpotPriceTag
 const StagingBackstopRuleID
@@ -801,6 +802,7 @@ func AccountBase36(accountID string) string
 func AnchorLaunchTags(tags []types.Tag, launchAt time.Time) ([]types.Tag, error)
 func AttachDeviceName(i int) string
 func BuildLaunchTags(lc LaunchConfig, accountID, userARN, accountNameSlug string) ([]types.Tag, error)
+func CheckCallerRoleName(source, role string) error
 func CheckCostLimitEnforceable(cfg LaunchConfig, windows bool) error
 func CheckElasticIPHeadroom(q ElasticIPQuota, region string, need int) error
 func CheckNestedSpawnTTL(source, profile, ttl string) error
@@ -852,6 +854,7 @@ func IsOrphanedSpawnAddress(r ManagedResource) bool
 func IsSharedSporedIdentity(r ManagedResource) bool
 func IsSpawnAllocatedAddress(r ManagedResource) bool
 func IsSpawnManagedAMI(ami AMIInfo) bool
+func IsSporedName(name string) bool
 func IsSporedRoleInlinePolicyName(name string) bool
 func IsSporedRoleManagedPolicyARN(arn string) bool
 func IsZoneCapacityErrorCode(code string) bool
@@ -883,9 +886,11 @@ func RetryPlacementGroupDelete(ctx context.Context, name string, del func() erro
 func SetPGDeleteWaitForTest(budget, interval time.Duration) func()
 func SpawnInstanceBoundaryARN(account string) string
 func SpawnInstanceBoundarySchema() int
+func SpawnInstanceRoleReservedError(source, role string) error
 func SpawnUserLifecyclePolicyARN(account string) string
 func SporedBaselinePolicyDocument() string
 func SporedInstanceRolePolicyDocument() string
+func SporedRoleReservedError(source, role string) error
 func SpotPriceForInstance(ctx context.Context, api SpotPriceAPI, instanceID string) (SpotPrice, error)
 func SweepCrossAccountPolicyDocument(computeAccount string) (string, error)
 func SweepCrossAccountTrustDocument(orchestratorAccount string) (string, error)
@@ -1024,6 +1029,8 @@ var ErrPrivateNetworkIncomplete
 var ErrPrivateNetworkUnread
 var ErrS3NoSuchKey
 var ErrSSMUnreachable
+var ErrSpawnInstanceRoleReserved
+var ErrSporedRoleReserved
 var ErrSweepRoleUnknown
 var ErrVolumeLeftBehind
 var ErrWaitTimeout
