@@ -99,7 +99,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   creates (`CreatePolicy`, `PutRolePolicy`, `AttachRolePolicy`, ...) that
   share its retry.
 - `lambda/ttl-reaper` depends on calque
-  `v0.8.1-0.20261219235116-df883bff9096` (calque#251).
+  `v0.8.1-0.20261220003958-3f637c839a34` (calque#251, on calque main with
+  calque#253, whose creators mark calque's lease).
 
 ## [0.179.0] - 2026-12-18
 

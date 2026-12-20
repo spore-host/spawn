@@ -21,7 +21,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/ssm v1.79.3
 	github.com/aws/aws-sdk-go-v2/service/sts v1.51.4
 	github.com/aws/smithy-go v1.28.5
-	github.com/spore-host/calque v0.8.1-0.20261219235116-df883bff9096
+	github.com/spore-host/calque v0.8.1-0.20261220003958-3f637c839a34
 	github.com/spore-host/libs v0.60.0
 	github.com/spore-host/spawn v0.131.0
 	github.com/spore-host/spore-host/lambda/accountlifecycle v0.0.0-20260801144045-14e273caf1fb
