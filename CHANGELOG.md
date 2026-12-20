@@ -23,6 +23,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the grace keeps the pair ("left for now", not an error). A pair whose
   role disappeared in that gap is judged by the orphaned-profile rule, and
   the teardown never takes a role out of its profile.
+- **Lease marking is tracked per identity, and expired credentials no
+  longer try every region** (#1682). These are fixes for processes that
+  mark the lifecycle lease with more than one identity, or with dead
+  credentials:
+  - **One identity's refusal no longer silences another's marks.** A table
+    one identity was refused (`AccessDenied`) was skipped for every
+    identity in the process, such as the CLI's credentials and a member
+    account's. A refusal now applies only to the identity it was for, and
+    it still covers just that one table.
+  - **Credentials AWS rejects outright stop marking across their
+    partition.** That covers expired or unknown keys and bad signatures
+    (`ExpiredToken`, `UnrecognizedClient`, `InvalidClientTokenId`,
+    `InvalidSignature`, `IncompleteSignature`,
+    `MissingAuthenticationToken`). After one table rejects them, no other
+    table in the same partition is asked again with them. Tables in other
+    partitions are still tried: us-east-1 rejects GovCloud keys that work
+    in GovCloud. The diagnostic line now says to renew the credentials,
+    rather than to attach a policy.
+  - **The diagnostic log has one line per table**, for each identity.
+  - **GovCloud credentials with a default `us-east-1` region no longer
+    send the global mark to us-east-1.** When the caller's ARN shows the
+    partition, it now wins over the configured region. `cmd/sweep_role.go`
+    sets that region only so it can sign IAM calls.
+- **`spawn doctor`'s idle-teardown check gives advice that can work**
+  (#1682):
+  - If the lease table is refused by something a policy can't override,
+    doctor now names it instead of saying to attach
+    `spore-host/spawn-user-lifecycle`. That means an SCP or RCP, an
+    explicit deny, a permissions boundary, a session policy or a VPC
+    endpoint policy, or credentials AWS rejects.
+  - In spore.host's infra account, the check now says "not used" even when
+    no region is set.
+  - If you can write the us-east-1 table but haven't launched in your
+    region yet, doctor now explains that your first launch there creates
+    the table and the check passes after that.
 
 ## [0.180.0] - 2026-12-19
 

@@ -509,23 +509,36 @@ func (p *awsProber) SSMAvailable(ctx context.Context) (string, error) {
 }
 
 func (p *awsProber) IdleTeardownLease(ctx context.Context) (string, error) {
-	// Before anything that needs a region: without one, every probe below
-	// fails, and that would read as a refusal (spawn#1672).
-	if p.cfg.Region == "" {
-		return "", leaseNotChecked("no region configured (pass --region or set AWS_REGION, then run `spawn doctor` again)")
-	}
-	acct, principal, err := p.client.GetCallerIdentityInfo(ctx)
-	if err != nil {
-		return "", fmt.Errorf("could not resolve this identity to check the %s lease table: %v", lifecycle.TableName, err)
-	}
-	if acct == footprintspawn.InfraAccountID {
-		return "not used in spore.host's infra account", nil
-	}
-	return probeLease(ctx, acct, principal, p.cfg.Region, func(region string) lifecycle.API {
+	return idleTeardownLease(ctx, p.cfg.Region, p.client.GetCallerIdentityInfo, func(region string) lifecycle.API {
 		c := p.cfg.Copy()
 		c.Region = region
 		return dynamodb.NewFromConfig(c)
 	})
+}
+
+// idleTeardownLease is the idle-teardown check in region for the identity
+// that identity resolves (its account and ARN), through api's per-region
+// DynamoDB clients (probeLease).
+//
+// spore.host's infra account is answered first, with a region or without
+// one: nothing there is ever marked, so there is nothing to check
+// (spawn#1682; a missing region used to make it "not checked"). A missing
+// region comes next: without one every probe fails, and that would read as
+// a refusal (spawn#1672). STS needs a region, so without one the identity
+// resolves only from the instance's metadata, and a failure to resolve it
+// says nothing either: the check then says what to set.
+func idleTeardownLease(ctx context.Context, region string, identity func(context.Context) (string, string, error),
+	api func(region string) lifecycle.API) (string, error) {
+	acct, principal, err := identity(ctx)
+	switch {
+	case err == nil && acct == footprintspawn.InfraAccountID:
+		return "not used in spore.host's infra account", nil
+	case region == "":
+		return "", leaseNotChecked("no region configured (pass --region or set AWS_REGION, then run `spawn doctor` again)")
+	case err != nil:
+		return "", fmt.Errorf("could not resolve this identity to check the %s lease table: %v", lifecycle.TableName, err)
+	}
+	return probeLease(ctx, acct, principal, region, api)
 }
 
 // probeLease is the idle-teardown check for acct's identity principal in
@@ -551,6 +564,8 @@ func (p *awsProber) IdleTeardownLease(ctx context.Context) (string, error) {
 //     which any read-only identity does.
 //   - A probe that proved nothing (lifecyclemark.ErrInconclusive) is "not
 //     checked", never a refusal that sends an administrator to a policy.
+//   - A refusal the policy cannot lift (an SCP, an explicit deny, rejected
+//     credentials: denyCause) says so, rather than sending anyone to it.
 func probeLease(ctx context.Context, acct, principal, region string, api func(region string) lifecycle.API) (string, error) {
 	if !lifecyclemark.GlobalReachable(region) {
 		return "", fmt.Errorf("idle teardown unavailable outside the aws partition: spawn's global lease scope is in %s, "+
@@ -584,8 +599,11 @@ func probeLease(ctx context.Context, acct, principal, region string, api func(re
 	switch err := lifecyclemark.Probe(ctx, api(lifecyclemark.ControlRegion)); {
 	case err == nil:
 		if len(notes) > 0 {
-			return "", leaseNotChecked(fmt.Sprintf("%s; the mark's writes are allowed on the %s table",
-				notes[0], lifecyclemark.ControlRegion))
+			// Nothing to act on (spawn#1682): this region's table appears
+			// with its first launch, and the check can pass from then.
+			return "", leaseNotChecked(fmt.Sprintf("%s; the mark's writes are allowed on the %s table. Nothing to do "+
+				"yet: the first launch in %s creates the table there (%s grants what that takes), and this check "+
+				"passes once it exists", notes[0], lifecyclemark.ControlRegion, region, lifecyclemark.UserPolicy))
 		}
 		return fmt.Sprintf("%s is writable in %s and in %s (the global scope's)", lifecycle.TableName, region,
 			lifecyclemark.ControlRegion), nil
@@ -612,14 +630,56 @@ func leaseNotChecked(why string) error {
 // region left unmarked holds that back). What protects their instances then
 // is only the teardown's check for live instances right before each delete
 // (pkg/teardown). It points at the policy `spawn setup-account` provisions
-// for exactly this (spawn#1666).
+// for exactly this (spawn#1666), unless the refusal is one the policy
+// cannot lift (denyCause): then it says what refused it, and who can.
 func leaseUnavailable(acct, principal string, err error) error {
-	return fmt.Errorf("launches not fenced against idle teardown: the %s lease table isn't writable by %s (%v). "+
+	unfenced := fmt.Sprintf("launches not fenced against idle teardown: the %s lease table isn't writable by %s (%v). "+
 		"Launches still work, but they can't mark the lease, so nothing holds off an idle teardown of this account "+
-		"while they launch: only the teardown's check for live instances right before each delete protects what they start. "+
-		"Attach the policy %s (arn:aws:iam::%s:policy/%s, created by `spawn setup-account`) to this identity's group or role, "+
-		"or ask an administrator to; it grants %s on %s", lifecycle.TableName, principal, err, lifecyclemark.UserPolicy, acct,
+		"while they launch: only the teardown's check for live instances right before each delete protects what they start. ",
+		lifecycle.TableName, principal, err)
+	if cause := denyCause(err); cause != "" {
+		return fmt.Errorf("%s%s. Attaching the policy %s cannot lift that", unfenced, cause, lifecyclemark.UserPolicy)
+	}
+	return fmt.Errorf("%sAttach the policy %s (arn:aws:iam::%s:policy/%s, created by `spawn setup-account`) to this identity's "+
+		"group or role, or ask an administrator to; it grants %s on %s", unfenced, lifecyclemark.UserPolicy, acct,
 		lifecyclemark.UserPolicy, strings.Join(lifecyclemark.UserActions(), ", "), lifecyclemark.TableARNPattern)
+}
+
+// denyCause is what refused the lease table when it is something attaching
+// lifecyclemark.UserPolicy cannot lift, as AWS's error says it, or "" when it
+// is not (no policy allows the action: what the policy is for) or the error
+// does not say (spawn#1682). AWS names the policy type in its AccessDenied
+// message: "with an explicit deny in a service control policy", "because no
+// permissions boundary allows the dynamodb:UpdateItem action". An explicit
+// deny wins over any allow, and an AWS Organizations policy, a permissions
+// boundary, a session policy or a VPC endpoint policy caps every policy in
+// the account, so attaching one lifts none of them.
+func denyCause(err error) string {
+	if lifecyclemark.CredentialsRejected(err) {
+		return "AWS rejected these credentials themselves (expired, invalid, or not known in this partition), which no policy " +
+			"fixes: renew them (`aws login`, or your usual sign-in), then run `spawn doctor` again"
+	}
+	actions := strings.Join(lifecyclemark.UserActions(), ", ") + " on " + lifecyclemark.TableARNPattern
+	s := err.Error()
+	switch {
+	case strings.Contains(s, "service control policy"), strings.Contains(s, "resource control policy"):
+		return "it is refused by an AWS Organizations policy (a service or resource control policy), which no policy in " +
+			"this account can override: an administrator of the organization must allow " + actions + " for this account " +
+			"and region"
+	case strings.Contains(s, "explicit deny"):
+		return "it is refused by an explicit deny (in an identity-based or resource-based policy, a permissions boundary " +
+			"or a session policy), which no allow overrides: whoever manages that deny must lift it for " + actions
+	case strings.Contains(s, "no permissions boundary allows"):
+		return "this identity's permissions boundary does not allow it, and a boundary caps every policy attached: whoever " +
+			"manages the boundary must allow " + actions
+	case strings.Contains(s, "no session policy allows"):
+		return "the session policy these credentials were issued with does not allow it: sign in with a session that allows " +
+			actions + ", or without a session policy"
+	case strings.Contains(s, "VPC endpoint policy"):
+		return "the policy of the DynamoDB VPC endpoint this host reaches AWS through does not allow it: whoever manages the " +
+			"endpoint must allow " + actions
+	}
+	return ""
 }
 
 func (p *awsProber) ReaperConfigured(ctx context.Context) (string, error) {

@@ -192,7 +192,7 @@ func TestARefusalLastsTheWholeProcess(t *testing.T) {
 // refusal that names none does.
 func TestAnUnreachableFailureWithoutATableNeverStopsEveryTable(t *testing.T) {
 	_, calls, _ := noRoute(t, true)
-	std.fail("", &unreachableError{err: context.DeadlineExceeded})
+	std.fail("AKIA1", "", &unreachableError{err: context.DeadlineExceeded})
 	std.mu.Lock()
 	all := std.refusedAll
 	std.mu.Unlock()

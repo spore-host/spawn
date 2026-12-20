@@ -98,10 +98,11 @@ var opActions = map[string][]string{
 	// ConditionCheck by dynamodb:ConditionCheckItem). So a write transaction
 	// needs nothing of its own, and each item action comes from an implied
 	// rule on the item's field (transactionItemRules): exactly the kinds of
-	// item the call site builds, and all four where it cannot see them. spawn
-	// doctor's probe (pkg/lifecyclemark.Probe) builds a ConditionCheck and an
-	// Update; libs/lifecycle's MarkActive (spawn#1654) takes its
-	// ConditionCheck from a helper, so it counts all four.
+	// item the call site builds (or its callers build, where the items are a
+	// parameter), and all four where it cannot see them. spawn doctor's probe
+	// (pkg/lifecyclemark.Probe) builds a ConditionCheck and an Update;
+	// libs/lifecycle's MarkActive (spawn#1654) takes its ConditionCheck from
+	// a helper, so it counts all four.
 	"dynamodb:TransactWriteItems": {},
 	"dynamodb:TransactGetItems":   {"dynamodb:GetItem"},
 
