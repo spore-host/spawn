@@ -38,7 +38,7 @@ import (
 // It only reports, and never gets in the way of the command:
 //
 //   - It changes nothing. libs/lastmile runs in report mode (SPORE_LASTMILE=reap
-//     still reports until libs#79), and on top of that the lifecycle client it
+//     still reports: lastMileReapEnabled is off), and on top of that the lifecycle client it
 //     is given refuses every DynamoDB write and its Deleter refuses Delete
 //     (pkg/lastmilespawn).
 //   - It writes nothing to stdout, and nothing at all unless --verbose, when
@@ -91,8 +91,20 @@ var lastMileSkip = map[string]string{
 // adds its middleware to every config built for the caller's account.
 var callerAccounts = &lastmilespawn.AccountObserver{}
 
+// lastMileReapEnabled is the switch that would let spawn's last mile reap
+// (spore-host/libs#79). It is off. Since libs#79, libs/lastmile reaps under
+// SPORE_LASTMILE=reap, a variable every spore.host tool reads, and spawn's
+// last mile is not ready for that: its lifecycle client refuses every write
+// and its Deleter deletes nothing (pkg/lastmilespawn), so a reap could do
+// nothing it set out to, and the guards would be all that kept it from it.
+// So while it is off, SPORE_LASTMILE=reap runs as report, and the debug log
+// says so.
+const lastMileReapEnabled = false
+
 // Seams. Tests replace them; production uses the values here.
 var (
+	// lastMileReap is lastMileReapEnabled, for the tests of either setting.
+	lastMileReap      = lastMileReapEnabled
 	lastMileRun       = lastmile.Run
 	lastMileBudget    = lastmile.DefaultBudget
 	lastMileAccount   = callerAccounts.Account
@@ -179,7 +191,7 @@ func runLastMile(cmd *cobra.Command) {
 	if lastMileSkipped(cmd) {
 		return
 	}
-	mode := lastmile.ModeFromEnv()
+	mode, asked := lastMileMode()
 	if mode == lastmile.ModeOff {
 		return
 	}
@@ -200,6 +212,9 @@ func runLastMile(cmd *cobra.Command) {
 				log.printf("lastmile: internal error (recovered): %v", p)
 			}
 		}()
+		if asked != mode {
+			log.printf("lastmile: %s=%s runs as %s: spawn's last mile does not reap (lastMileReapEnabled is off, spore-host/libs#79)", lastmile.EnvVar, asked, mode)
+		}
 		lastMile(ctx, mode, log.printf)
 	}()
 	timer := time.NewTimer(budget + lastMileSlack)
@@ -209,6 +224,17 @@ func runLastMile(cmd *cobra.Command) {
 	case <-timer.C:
 		log.printf("lastmile: not finished within its %s budget; not waiting for it", budget)
 	}
+}
+
+// lastMileMode is the mode the last mile runs in, and the one SPORE_LASTMILE
+// asked for: reap runs as report while lastMileReap is off. An unknown value
+// is report (lastmile.ModeFromEnv): a typo never reaps.
+func lastMileMode() (mode, asked lastmile.Mode) {
+	asked = lastmile.ModeFromEnv()
+	if asked == lastmile.ModeReap && !lastMileReap {
+		return lastmile.ModeReport, asked
+	}
+	return asked, asked
 }
 
 // lastMile is the work: build the options and run lastmile.Run.

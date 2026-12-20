@@ -114,7 +114,9 @@ func newLMWorld(t *testing.T) *lmWorld {
 	restore(&lastMileDeleter)
 	restore(&lastMileActivity)
 	restore(&lastMileInfraReadable)
+	restore(&lastMileReap)
 	t.Setenv(lastmile.EnvVar, "")
+	lastMileReap = lastMileReapEnabled
 
 	lastMileAccount = func() string { return lmAccount }
 	lastMileStatePath = func() (string, error) { return filepath.Join(w.dir, ".spore-host", "lifecycle.json"), nil }
@@ -517,7 +519,7 @@ func TestLastMileModesAllReport(t *testing.T) {
 	for _, tc := range []struct {
 		env  string
 		want lastmile.Mode
-	}{{"", lastmile.ModeReport}, {"report", lastmile.ModeReport}, {"reap", lastmile.ModeReap}, {"bogus", lastmile.ModeReport}} {
+	}{{"", lastmile.ModeReport}, {"report", lastmile.ModeReport}, {"reap", lastmile.ModeReport}, {"bogus", lastmile.ModeReport}} {
 		t.Run("mode="+tc.env, func(t *testing.T) {
 			w := newLMWorld(t)
 			w.staleLease(lmWest)
@@ -528,6 +530,8 @@ func TestLastMileModesAllReport(t *testing.T) {
 			if err != nil || stdout != "out\n" || stderr != "" {
 				t.Fatalf("the command became %q / %q, %v", stdout, stderr, err)
 			}
+			// With lastMileReapEnabled off, SPORE_LASTMILE=reap is passed on
+			// as report: since libs#79, lastmile would reap.
 			if w.opts.Mode != tc.want || w.result.Mode != lastmile.ModeReport {
 				t.Errorf("passed %q, ran as %q; want %q passed, run as report", w.opts.Mode, w.result.Mode, tc.want)
 			}
@@ -540,6 +544,53 @@ func TestLastMileModesAllReport(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestLastMileReapDowngradeIsLogged: with the switch off, a run asked to
+// reap says under --verbose that it ran as report, and says nothing when not
+// asked to reap.
+func TestLastMileReapDowngradeIsLogged(t *testing.T) {
+	const line = "debug: lastmile: " + lastmile.EnvVar + "=reap runs as report: spawn's last mile does not reap (lastMileReapEnabled is off, spore-host/libs#79)"
+	for _, tc := range []struct {
+		env  string
+		want bool
+	}{{"reap", true}, {"report", false}, {"", false}} {
+		t.Run("mode="+tc.env, func(t *testing.T) {
+			newLMWorld(t)
+			t.Setenv(lastmile.EnvVar, tc.env)
+			lmProbe(t, "lm-probe", "", nil)
+			_, stderr, err := lmExec(t, "lm-probe", "-v")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(stderr, line); got != tc.want {
+				t.Errorf("%s=%q: downgrade line logged %v, want %v:\n%s", lastmile.EnvVar, tc.env, got, tc.want, stderr)
+			}
+		})
+	}
+}
+
+// TestLastMileReapSwitch: lastMileReapEnabled is off, and only the switch
+// stands between SPORE_LASTMILE=reap and a reaping run: with it on, reap is
+// passed on as reap, with no downgrade line.
+func TestLastMileReapSwitch(t *testing.T) {
+	if lastMileReapEnabled {
+		t.Fatal("lastMileReapEnabled is on: spawn's last mile would reap (spore-host/libs#79)")
+	}
+	w := newLMWorld(t)
+	lastMileReap = true
+	t.Setenv(lastmile.EnvVar, "reap")
+	lmProbe(t, "lm-probe", "out\n", nil)
+	stdout, stderr, err := lmExec(t, "lm-probe", "-v")
+	if err != nil || stdout != "out\n" {
+		t.Fatalf("the command became %q, %v", stdout, err)
+	}
+	if w.runCount() != 1 || w.opts.Mode != lastmile.ModeReap {
+		t.Errorf("ran %d time(s), passed %q; want once, reap", w.runCount(), w.opts.Mode)
+	}
+	if strings.Contains(stderr, "runs as report") {
+		t.Errorf("a downgrade line with the switch on:\n%s", stderr)
 	}
 }
 
