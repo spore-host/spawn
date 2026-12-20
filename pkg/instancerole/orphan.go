@@ -33,8 +33,9 @@ import (
 //     has put its role back cannot lose the profile.
 //   - Right before the delete, InspectOrphan reads the role (a reusing
 //     launch creates it first), then the profile (its stamp, and whether a
-//     role is back in it), the reverse of the order a launch writes them
-//     in. The caller reads the instances again before that.
+//     role is back in it), the same order a launch writes them in, so each
+//     read sees what a launch had written by then. The caller reads the
+//     instances again before that.
 //   - The grace: a profile a launch stamped within Grace is left.
 //
 // One race is left, and nothing fences it today. A launch that found the
@@ -165,9 +166,12 @@ func DecideOrphan(f OrphanFacts, now time.Time) OrphanDecision {
 // decides the profile with DecideOrphan: for a caller that is to delete a
 // profile it found orphaned (pkg/teardown, spawn#1739), at its re-check and
 // again right before the delete. The role is read first, then the profile,
-// the reverse of the order a reusing launch writes them in (the role, the
-// stamp, the role back in the profile), so that a launch under way by the
-// second read shows in one of them. A role that exists again is kept
+// the same order a reusing launch writes them in (the role, the stamp, the
+// role back in the profile): a launch whose role is there by the first read
+// shows in it, and one whose stamp or role is back by the second shows in
+// that. One that writes its role after the first read and its stamp after
+// the second shows in neither; that is the race the package note leaves.
+// A role that exists again is kept
 // (KeepOrphanRoleBack). A profile that does not exist wraps ErrProfileGone.
 // References that CollectReferences did not produce are refused
 // (ErrReferencesNotCollected) before anything is read.

@@ -297,21 +297,39 @@ func decide(f Facts, now time.Time, opts Options) verdict {
 	// A role and profile old and idle by every measure above may still be
 	// what a launch is reusing right now: it changes neither's age, and its
 	// instance is not up yet. Its stamp on the profile shows it (spawn#1739).
-	// A profile with no stamp, which an older spawn last launched with, is
-	// decided as before the stamp existed.
-	if v, ok := f.ProfileTags[LastLaunchTagKey]; f.ProfileExists && ok {
-		last, err := time.Parse(time.RFC3339, v)
-		switch {
-		case err != nil:
-			return verdict{Unproven: true, Reason: KeepProfileStampUnreadable}
-		case now.Sub(last) < Grace:
-			// A stamp in the future (a launch's clock ahead of this one) is
-			// inside the grace too.
-			return verdict{Wait: true, Reason: fmt.Sprintf("%s%s=%s); left until %s",
-				KeepProfileLaunchedPrefix, LastLaunchTagKey, FormatLastLaunch(last), FormatLastLaunch(last.Add(Grace)))}
+	if f.ProfileExists {
+		if why, unproven := ProfileStampKeeps(f.ProfileTags, now); why != "" {
+			return verdict{Wait: !unproven, Unproven: unproven, Reason: why}
 		}
 	}
 	return verdict{Delete: true}
+}
+
+// ProfileStampKeeps is the per-task rule's last test, a launch's
+// LastLaunchTagKey stamp on the same-name instance profile, applied to the
+// profile's tags alone: why the stamp keeps the pair, or "" when it does
+// not. A stamp within Grace keeps it for now (KeepProfileLaunchedPrefix); one
+// that is not a time keeps it unproven (KeepProfileStampUnreadable). A
+// profile with no stamp, which an older spawn last launched with, is decided
+// as before the stamp existed: not kept by it. For a caller that reads the
+// profile once more right before it changes it (pkg/teardown, spawn#1749),
+// after Inspect has applied the whole rule.
+func ProfileStampKeeps(profileTags map[string]string, now time.Time) (reason string, unproven bool) {
+	v, ok := profileTags[LastLaunchTagKey]
+	if !ok {
+		return "", false
+	}
+	last, err := time.Parse(time.RFC3339, v)
+	switch {
+	case err != nil:
+		return KeepProfileStampUnreadable, true
+	case now.Sub(last) < Grace:
+		// A stamp in the future (a launch's clock ahead of this one) is
+		// inside the grace too.
+		return fmt.Sprintf("%s%s=%s); left until %s",
+			KeepProfileLaunchedPrefix, LastLaunchTagKey, FormatLastLaunch(last), FormatLastLaunch(last.Add(Grace))), false
+	}
+	return "", false
 }
 
 // EC2Describer is the one EC2 call ProfilesInUse makes.
@@ -545,7 +563,11 @@ func SweepWith(ctx context.Context, api API, inUse map[string]bool, refs Referen
 // CollectReferences did not produce are refused (ErrReferencesNotCollected)
 // before anything is read. For a caller that deletes one role at a time
 // (pkg/teardown, spawn#1653) and must re-decide it at the moment of the
-// delete.
+// delete: pkg/teardown calls it at a pair's re-check and again right before
+// the pair is deleted (spawn#1749). It reads the role first and the
+// same-name profile after it, as InspectOrphan does, so that the profile's
+// LastLaunchTagKey stamp, all a launch reusing an existing pair writes
+// before its instance runs, is read after the role.
 func Inspect(ctx context.Context, api API, name string, inUse map[string]bool, refs References, now time.Time, opts Options) (Decision, bool, error) {
 	d := Decision{Name: name}
 	if !refs.collected {

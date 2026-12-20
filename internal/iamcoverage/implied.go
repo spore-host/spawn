@@ -167,8 +167,12 @@ var passRoleRules = []impliedRule{
 // is authorized as the action it performs, so TransactWriteItems needs each
 // item action only when one of its TransactItems sets that kind of item. A
 // list built at the call site, as spawn doctor's probe builds it, needs only
-// its own kinds; an item built out of sight (a helper's result, a parameter)
-// counts as every kind, the over-approximation the rest of the package makes.
+// its own kinds. A list or an item that is a parameter is followed to the
+// argument at each of its function's callers (parameterMaybeSet), and needs
+// the kinds those arguments set; one built out of sight (a helper's result,
+// a load from a field or a map, or a parameter whose callers the call graph
+// does not know or whose argument it cannot match) counts as every kind, the
+// over-approximation the rest of the package makes (fieldMaybeSet).
 var transactionItemRules = func() []impliedRule {
 	docs := []string{sarDynamoDB + "TransactWriteItems",
 		"https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html"}
