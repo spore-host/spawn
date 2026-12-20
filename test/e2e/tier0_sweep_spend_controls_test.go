@@ -4,13 +4,16 @@ package e2e
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 )
 
 // Tier 0 regression coverage for #525: the CLI spend controls must actually
@@ -57,12 +60,15 @@ func (e *spawnEnv) tagsByInstanceType() map[string]map[string]string {
 		e.t.Fatalf("DescribeInstances: %v", err)
 	}
 	byType := map[string]map[string]string{}
+	seen := map[string]ec2types.Instance{}
 	for _, r := range out.Reservations {
 		for _, inst := range r.Instances {
 			itype := string(inst.InstanceType)
-			if _, dup := byType[itype]; dup {
-				e.t.Fatalf("two instances of type %s — cannot attribute tags to a row", itype)
+			if prev, dup := seen[itype]; dup {
+				e.t.Fatalf("two instances of type %s — cannot attribute tags to a row:\n\t%s\n\t%s",
+					itype, instanceSummary(prev), instanceSummary(inst))
 			}
+			seen[itype] = inst
 			tags := map[string]string{}
 			for _, tg := range inst.Tags {
 				tags[aws.ToString(tg.Key)] = aws.ToString(tg.Value)
@@ -71,6 +77,27 @@ func (e *spawnEnv) tagsByInstanceType() map[string]map[string]string {
 		}
 	}
 	return byType
+}
+
+// instanceSummary is what a failure message needs to say which instances
+// collided: their IDs, when each was launched, and which sweep row each says
+// it is. spawn#1667's failures said only "two instances of type c5.xlarge".
+func instanceSummary(inst ec2types.Instance) string {
+	tag := func(key string) string {
+		for _, t := range inst.Tags {
+			if aws.ToString(t.Key) == key {
+				return aws.ToString(t.Value)
+			}
+		}
+		return "(none)"
+	}
+	state := ""
+	if inst.State != nil {
+		state = string(inst.State.Name)
+	}
+	return fmt.Sprintf("%s %s, launched %s, spawn:sweep-id=%s spawn:sweep-index=%s spawn:launch-time=%s",
+		aws.ToString(inst.InstanceId), state, aws.ToTime(inst.LaunchTime).Format(time.RFC3339),
+		tag("spawn:sweep-id"), tag("spawn:sweep-index"), tag("spawn:launch-time"))
 }
 
 // launchForegroundSweep runs a real (foreground) sweep and requires exit 0.
