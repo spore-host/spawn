@@ -62,6 +62,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   timing the mount. A new gate fails if the mount's code waits on the wall
   clock anywhere but in the real clock. Test-only: a mount waits exactly as
   long as before.
+- **Tier 0's sweep tests no longer fail with "two instances of type
+  c5.xlarge"** (#1667). The extra instance was not a leftover in a shared
+  account, and spawn did not launch a row twice. The AWS SDK did what it
+  should: a RunInstances response was cut off mid-read, and the SDK retried
+  the request with the same `ClientToken`. EC2 answers that retry with the
+  instance it already launched. Substrate ignores the token and launched a
+  second instance with the same tags. The cut-off response is a race in the
+  client: smithy-go closes a request body once the response headers arrive,
+  and net/http's last check of that body then reads `io.EOF` from it, takes
+  that for a write error, and closes the connection. Only a body larger than
+  the 4 KB write buffer can be answered that early, which is why it was
+  RunInstances, with its user data, and only on a loaded CI runner. Tier 0
+  now reaches Substrate through a handler that gives RunInstances EC2's
+  token rules: a repeated token returns its launch, a token reused with
+  other parameters gets `IdempotentParameterMismatch`, and a new token is a
+  new launch, so a real double launch still fails the tests. A new test
+  drops the first launch's response and checks that the retry repeats the
+  token and that the sweep ends with one instance per row. A failure of
+  this kind now lists both instances. Test-only: a launch against EC2 sends
+  the same requests as before.
 
 ## [0.181.0] - 2026-12-20
 

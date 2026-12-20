@@ -9,6 +9,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 )
 
@@ -43,12 +44,15 @@ func (e *spawnEnv) tagsAndProfileByInstanceType() (tags map[string]map[string]st
 	}
 	tags = map[string]map[string]string{}
 	profileARN = map[string]string{}
+	seen := map[string]ec2types.Instance{}
 	for _, r := range out.Reservations {
 		for _, inst := range r.Instances {
 			itype := string(inst.InstanceType)
-			if _, dup := tags[itype]; dup {
-				e.t.Fatalf("two instances of type %s — cannot attribute state to a row", itype)
+			if prev, dup := seen[itype]; dup {
+				e.t.Fatalf("two instances of type %s — cannot attribute state to a row:\n\t%s\n\t%s",
+					itype, instanceSummary(prev), instanceSummary(inst))
 			}
+			seen[itype] = inst
 			tg := map[string]string{}
 			for _, t := range inst.Tags {
 				tg[*t.Key] = *t.Value

@@ -26,6 +26,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,9 +54,27 @@ type spawnEnv struct {
 // launch path's setupSSHKey finds a key instead of shelling out to ssh-keygen
 // (which may be absent on CI runners). Returns an env whose run() drives the
 // binary against the emulator.
+//
+// The emulator is reached through ec2ClientTokens, which gives RunInstances
+// the ClientToken idempotency EC2 has and Substrate lacks. Without it an SDK
+// retry of a launch that had already succeeded left a second instance that EC2
+// would not have created (spawn#1667).
 func startSpawnSubstrate(t *testing.T) *spawnEnv {
 	t.Helper()
-	env := testutil.SubstrateServer(t)
+	return startSpawnSubstrateBehind(t, nil)
+}
+
+// startSpawnSubstrateBehind is startSpawnSubstrate with front, when it is not
+// nil, between every client and the emulator, ec2ClientTokens included.
+func startSpawnSubstrateBehind(t *testing.T, front func(http.Handler) http.Handler) *spawnEnv {
+	t.Helper()
+	env := testutil.SubstrateServerBehind(t, func(substrate http.Handler) http.Handler {
+		var h http.Handler = newEC2ClientTokens(substrate)
+		if front != nil {
+			h = front(h)
+		}
+		return h
+	})
 	home := seedFakeHome(t)
 	return &spawnEnv{TestEnv: env, bin: tier0SpawnBin(t), home: home, t: t}
 }

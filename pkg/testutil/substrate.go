@@ -2,6 +2,8 @@ package testutil
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -41,11 +43,36 @@ type TestEnv struct {
 func SubstrateServer(t *testing.T) *TestEnv {
 	t.Helper()
 	ts := substrate.StartTestServer(t)
+	return testEnvAt(t, ts.URL)
+}
 
+// SubstrateServerBehind is [SubstrateServer] with Substrate served through
+// wrap(handler), on a listener of its own: the TestEnv's URL and AWSConfig both
+// reach the wrapper, never Substrate directly. It is for putting AWS behaviour
+// Substrate does not model in front of it; test/e2e's ec2ClientTokens, which
+// gives RunInstances EC2's ClientToken idempotency (spawn#1667), is the reason
+// it exists.
+//
+// The listener keeps Substrate's own connection policy, no keep-alives
+// (substrate#798): servers here are shut down with their tests and ports are
+// recycled, so a pooled connection could outlive the server it was opened to.
+func SubstrateServerBehind(t *testing.T, wrap func(http.Handler) http.Handler) *TestEnv {
+	t.Helper()
+	ts := substrate.StartTestServer(t)
+	front := httptest.NewUnstartedServer(wrap(ts.ControlPlaneHandler()))
+	front.Config.SetKeepAlivesEnabled(false)
+	front.Start()
+	t.Cleanup(front.Close)
+	return testEnvAt(t, front.URL)
+}
+
+// testEnvAt is the TestEnv for a Substrate endpoint at url.
+func testEnvAt(t *testing.T, url string) *TestEnv {
+	t.Helper()
 	cfg, err := awsconfig.LoadDefaultConfig(
 		context.Background(),
 		awsconfig.WithRegion("us-east-1"),
-		awsconfig.WithBaseEndpoint(ts.URL),
+		awsconfig.WithBaseEndpoint(url),
 		awsconfig.WithCredentialsProvider(
 			credentials.NewStaticCredentialsProvider("test", "test", "test"),
 		),
@@ -53,8 +80,7 @@ func SubstrateServer(t *testing.T) *TestEnv {
 	if err != nil {
 		t.Fatalf("SubstrateServer: build AWS config: %v", err)
 	}
-
-	return &TestEnv{URL: ts.URL, AWSConfig: cfg}
+	return &TestEnv{URL: url, AWSConfig: cfg}
 }
 
 // EC2Client returns an EC2 client pointed at the Substrate server.
