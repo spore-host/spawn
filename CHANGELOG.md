@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`--efa` installs EFA installer 1.52.1 instead of 1.51.0** (#1505). Its tarball's signature verified against AWS's EFA installer key (`4E9091BCBB97A96B26B15E59A05480B1DD2D3CCC`) before its sha256 was pinned: `06c2a2d29bdbb565d82b324018ffc726539f363d742d2efbbaee3f4068f79c72`. This changes only the MPI user data, not the published bootstrap body. Check AWS's EFA release notes (https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/efa-changelog.html) for distributions it drops. Opened by the weekly EFA installer pin workflow.
+
 ### Fixed
 
 - **`spawn launch --iam-role` can no longer name spawn's own roles** (#1763).
