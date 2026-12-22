@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.182.0] - 2026-12-22
+
 ### Fixed
 
 - **spawn no longer replaces the permissions boundary of a role it finds, or
@@ -16050,7 +16052,8 @@ Initial tagged release from the standalone `spore-host/spawn` repository.
 Older releases are summarized in the
 [GitHub Releases](https://github.com/spore-host/spawn/releases) for this repo.
 
-[Unreleased]: https://github.com/spore-host/spawn/compare/v0.181.0...HEAD
+[Unreleased]: https://github.com/spore-host/spawn/compare/v0.182.0...HEAD
+[0.182.0]: https://github.com/spore-host/spawn/compare/v0.181.0...v0.182.0
 [0.181.0]: https://github.com/spore-host/spawn/compare/v0.180.0...v0.181.0
 [0.180.0]: https://github.com/spore-host/spawn/compare/v0.179.0...v0.180.0
 [0.179.0]: https://github.com/spore-host/spawn/compare/v0.178.0...v0.179.0
