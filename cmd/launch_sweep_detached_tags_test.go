@@ -360,6 +360,34 @@ func TestDetachedPassableProfilesMatchTheGrant(t *testing.T) {
 	}
 }
 
+// spawn#1772: a detached member's profile in another case. IAM takes it for
+// the same name, so a nested role in any spelling is refused. The allowances
+// match exactly: spawn writes the names it passes in lower case, and a
+// mixed-case spelling of one is refused, not passed on in the hope that IAM
+// resolves it to spawn's own.
+func TestDetachedPassableProfileCase(t *testing.T) {
+	nested := aws.NestedSpawnRoleName()
+	for _, p := range []string{strings.ToUpper(nested), "Spawn-Instance-Nested-0123abcd", "spawn-instance-NESTED-0123abcd"} {
+		if orchestratorPassableProfile(p) {
+			t.Errorf("%s is passable, but IAM takes it for a nested-spawn role (#1372)", p)
+		}
+		if err := unpassableProfileError("iam_role:", p); !strings.Contains(err.Error(), "nested spawn isn't available for detached sweeps") {
+			t.Errorf("%s: the refusal does not name nested spawn: %v", p, err)
+		}
+	}
+	for _, p := range []string{"Spawn-Instance-0123abcd", "SPORED-INSTANCE-PROFILE", "Spawnd-Role"} {
+		if orchestratorPassableProfile(p) {
+			t.Errorf("%s is passable; the allowances match only the lower-case names spawn writes", p)
+		}
+	}
+	// The control: the names spawn writes still pass.
+	for _, p := range []string{"", "spawn-instance-0123abcd", aws.SporedInstanceProfileName, "spawnd-role"} {
+		if !orchestratorPassableProfile(p) {
+			t.Errorf("%q is not passable", p)
+		}
+	}
+}
+
 // passRoleResources returns the role names (after role/) in the cross-account
 // role's iam:PassRole statements with the given Effect.
 func passRoleResources(t *testing.T, effect string) []string {
@@ -429,6 +457,11 @@ func TestUnpassableDetachedProfileIsRefusedUpFront(t *testing.T) {
 		{"nested defaults iam_role", func() {}, pf(nested, ""), true},
 		{"nested row iam_role", func() {}, pf("", nested), true},
 		{"nested-prefix row iam_role", func() {}, pf("", aws.NestedSpawnRolePrefix+"0123abcd"), true},
+		// spawn#1772: IAM takes either spelling for the nested role. The first
+		// is inside the spawn-instance-* allowance, which passed it.
+		{"nested row iam_role, mixed case", func() {}, pf("", "spawn-instance-NESTED-0123abcd"), true},
+		{"nested --instance-profile, mixed case", func() { instanceProfile = "Spawn-Instance-Nested-0123abcd" }, pf("", ""), true},
+		{"nested defaults iam_role, mixed case", func() {}, pf(strings.ToUpper(nested), ""), true},
 	} {
 		reset()
 		tc.set()

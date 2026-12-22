@@ -773,8 +773,17 @@ func ignoreNotFound(err error, notFoundCode string) error {
 // Matching by name rather than by tag because that is what identifies them —
 // pkg/aws/iam.go creates exactly these two fixed names, and a per-run role is
 // spawn-instance-<hash>.
+//
+// Ignoring case (spawn#1772): this keeps a resource, so ignoring case keeps
+// more, never deletes more. IAM does not distinguish names by case, so a role
+// stored as "Spored-Instance-Role" is the role GetRole returns for
+// spored-instance-role, and SetupSporedIAMRole adopts it as the shared one. A
+// spawn before #1763 could create one under that spelling, tagged
+// spawn:managed=true (`--iam-role Spored-Instance-Role` in an account with no
+// spored role yet). cleanup selects by that tag, not by name, so an exact
+// match here would let `spawn cleanup --yes` delete the shared identity.
 func isSharedSporedIdentity(id string) bool {
-	return id == SporedRoleName || id == SporedInstanceProfileName
+	return strings.EqualFold(id, SporedRoleName) || strings.EqualFold(id, SporedInstanceProfileName)
 }
 
 // IsKeptByTag reports whether a resource is tagged to be kept:

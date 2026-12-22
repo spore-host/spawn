@@ -33,6 +33,9 @@ func TestNestedSpawnStageProfileIsNeverLaunched(t *testing.T) {
 	}{
 		{spawnaws.NestedSpawnRoleName(), true},
 		{spawnaws.NestedSpawnRolePrefix + "0123abcd", true},
+		// spawn#1772: IAM takes either spelling for the nested role.
+		{strings.ToUpper(spawnaws.NestedSpawnRoleName()), true},
+		{"spawn-instance-NESTED-0123abcd", true},
 		{"spawn-instance-abc12345", false},
 	} {
 		var events []string

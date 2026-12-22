@@ -47,6 +47,13 @@ var orchestratorPassableProfiles = []string{aws.SporedInstanceProfileName, "spaw
 
 // orchestratorPassableProfile reports whether the orchestrator may launch a
 // member with profile. "" is the default, spored-instance-profile.
+//
+// Case (spawn#1772): the nested-spawn refusal ignores case
+// (aws.IsNestedSpawnRole), as IAM does. spawn-instance-NESTED-x names a nested
+// role, and the spawn-instance-* allowance below would otherwise pass it. The
+// allowances match exactly: spawn writes every name it passes in lower case,
+// so a mixed-case spelling is refused before upload rather than passed on in
+// the hope that IAM resolves it to one of spawn's own roles.
 func orchestratorPassableProfile(profile string) bool {
 	if aws.IsNestedSpawnRole(profile) {
 		return false

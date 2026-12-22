@@ -248,7 +248,16 @@ func recreateResumeProfiles(ctx context.Context, e resumeProfileEnsurer, recreat
 
 // canRecreate returns nil when the gone profile t can be rebuilt faithfully, and
 // otherwise the refusal.
+//
+// A nested-spawn profile is re-created only when its name carries the prefix
+// as spawn writes it, in lower case (aws.NestedSpawnRolePrefix), not for every
+// name aws.IsNestedSpawnRole matches ignoring case (spawn#1772). Re-creating it
+// writes IAM (SetupNestedSpawnProfile, which makes aws.NestedSpawnRoleName),
+// and recreateResumeProfiles then refuses a profile whose name differs from
+// t.name. So a mixed-case spelling would be refused only after that write; it
+// is refused here, before it.
 func canRecreate(t resumeProfileTarget) error {
+	nested := strings.HasPrefix(t.name, aws.NestedSpawnRolePrefix)
 	switch {
 	case t.rec != nil && t.rec.Config != nil:
 		// A checkpoint written before #1763 may record an --iam-role that
@@ -269,10 +278,10 @@ func canRecreate(t resumeProfileTarget) error {
 				"Nothing was launched. Restore the file, or launch a new sweep with %s", t.name, pfPath, t.rec.Flags)
 		}
 		return nil
-	case t.rec != nil && t.rec.Verbatim && !aws.IsNestedSpawnRole(t.name):
+	case t.rec != nil && t.rec.Verbatim && !nested:
 		return fmt.Errorf("instance profile %s no longer exists. It was passed with --instance-profile, so spawn "+
 			"has no policy to re-create it from. Nothing was launched. Re-create the profile, or launch a new sweep", t.name)
-	case aws.IsNestedSpawnRole(t.name):
+	case nested:
 		// A nested-spawn role's grants are fixed, so SetupNestedSpawnProfile
 		// re-creates it exactly, under the same name for the same grants.
 		return nil
