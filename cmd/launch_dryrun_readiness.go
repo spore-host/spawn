@@ -138,10 +138,11 @@ func checkAccountReadiness(ctx context.Context, c *aws.Client, cfg *aws.LaunchCo
 	}
 	s, err := dryRunBoundaryFor(ctx, c)
 	if s.Partition != "" && s.Partition != "aws" {
-		// The boundary read is the launch's own ARN, in the aws partition
-		// only (#1701).
-		r.unverify("permissions boundary", fmt.Sprintf("these credentials are in the %s partition, and spawn builds its launches' IAM ARNs in "+
-			"the aws partition only, so launches here are not supported yet (%s)", s.Partition, aws.ForeignPartitionIssue),
+		// The boundary read is the launch's own ARN, in the caller's
+		// partition (#1780); most of the launch's other IAM ARNs are in the
+		// aws partition only (#1701).
+		r.unverify("permissions boundary", fmt.Sprintf("these credentials are in the %s partition, and spawn still builds most of its "+
+			"launches' IAM ARNs in the aws partition only, so launches here are not supported yet (%s)", s.Partition, aws.ForeignPartitionIssue),
 			"launches outside the aws partition are not supported yet ("+aws.ForeignPartitionIssue+")")
 	}
 	switch {

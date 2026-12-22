@@ -9,6 +9,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **spawn no longer replaces the permissions boundary of a role it finds, or
+  tags that role as spore.host's** (#1780). This is what happens when
+  `--iam-role`, or a library caller's `IAMRoleConfig.RoleName`, names a role
+  that already exists:
+  - **Boundary.** A role with no permissions boundary is still moved onto
+    spawn's `spore-host/spawn-instance-boundary`, and a role already on it is
+    left as it is. A role with any other boundary used to have it replaced
+    with spawn's. Now the launch is refused before anything is written, and
+    the refusal names the role, its boundary and spawn's
+    (`aws.ForeignBoundaryError`). That boundary is the ceiling someone chose
+    for the role, and spawn can't tell whether it is tighter than its own. To
+    use the role as it is, launch with `--instance-profile`. The shared
+    `spored-instance-role` and `SpawnSweepCrossAccountRole` follow the same
+    rule.
+  - **Tags.** spawn added every missing `spore-host:*` tag to a role it found
+    and to its instance profile (#1652). So an administrator's role read
+    `spore-host:managed-by=spawn`, or `=lagotto` when lagotto passed its tags.
+    Now spawn adds them only to a role or profile that already carries
+    spore.host's ownership: `spore-host:managed-by` naming any tool, or the
+    legacy `spawn:managed=true`. A role spawn creates is tagged when it is
+    created, as before. spawn's own fixed-name roles (`spored-instance-role`,
+    `SpawnSweepCrossAccountRole`, the ISO-import role and the reaper's) still
+    get the tags they lack, because no caller names them.
+  - **Partition.** The boundary's ARN, and the `iam:PassRole` resources in its
+    document, were built in the `aws` partition only. So in `aws-us-gov` or
+    `aws-cn` a launch looked up and set a policy that can't exist there. A
+    launch now builds them, and the `AmazonSSMManagedInstanceCore` ARN it
+    attaches, in the partition of the caller's credentials. `spawn doctor` and
+    `spawn launch --dry-run` read the boundary there too. In the `aws`
+    partition the document is unchanged, so a deployed boundary isn't
+    rewritten. `spawn setup-account` and `spawn sweep setup` still work in the
+    `aws` partition only, and launches elsewhere still aren't supported
+    (#1701).
+
+  New in `pkg/aws`: `IAMRoleConfig.AdministratorRole`. With it,
+  `CreateOrGetInstanceProfile` writes only the spored baseline and SSM onto an
+  administrator's existing role, and creates or completes its instance
+  profile. It sets no boundary and adds no tags, and it refuses a role that
+  doesn't exist, one of spawn's own role names, and any other policy source.
+  Only an administrator-run setup sets it, such as lagotto setup's
+  `--instance-role`. No spawn command does, a gate holds that, and no JSON or
+  YAML can set it. Also new: `aws.ForeignBoundaryError` and
+  `BoundaryMissingError.Partition`.
 - **`spawn launch --iam-role` can no longer name spawn's own roles** (#1763).
   spawn writes a launch's `--iam-policy`, `--iam-policy-file` and
   `--s3-read`/`--s3-write` grants onto the role `--iam-role` names. So

@@ -138,7 +138,7 @@ func TestEnsureUserLifecyclePolicyUpdatesADriftedOne(t *testing.T) {
 func setupAccount(t *testing.T) *testutil.IAMAccount {
 	t.Helper()
 	f := testutil.NewIAMAccount(testAccount)
-	f.AddPolicy(spawnInstanceBoundaryARN(testAccount), 3, boundaryTags())
+	f.AddPolicy(spawnInstanceBoundaryARN("aws", testAccount), 3, boundaryTags())
 	up := f.AddPolicy(SpawnUserLifecyclePolicyARN(testAccount), 2, userLifecycleTags())
 	up.Groups = []string{"spawn-users"}
 	up.Roles = []string{"Developer"}
@@ -160,7 +160,7 @@ func deletes(f *testutil.IAMAccount) []string {
 // and not the user policy either — and the plan names the role.
 func TestRemoveRefusesWhileTheBoundaryIsInUse(t *testing.T) {
 	f := setupAccount(t)
-	f.Policies[spawnInstanceBoundaryARN(testAccount)].BoundaryOf = []string{"spawn-instance-abc"}
+	f.Policies[spawnInstanceBoundaryARN("aws", testAccount)].BoundaryOf = []string{"spawn-instance-abc"}
 	ctx := context.Background()
 
 	plan, err := PlanAccountRemoval(ctx, f, testAccount, false)
@@ -191,7 +191,7 @@ func TestRemoveRechecksTheBoundaryBeforeDeletingIt(t *testing.T) {
 	if err != nil || len(plan.Refusals) > 0 {
 		t.Fatalf("plan: %v %v", err, plan.Refusals)
 	}
-	b := spawnInstanceBoundaryARN(testAccount)
+	b := spawnInstanceBoundaryARN("aws", testAccount)
 	f.Policies[b].BoundaryOf = []string{"spored-instance-role"} // a launch since the plan
 	err = ExecuteAccountRemoval(ctx, f, plan, nop)
 	if err == nil || !strings.Contains(err.Error(), "role/spored-instance-role") {
@@ -245,7 +245,7 @@ func TestRemoveDeletesVersionsThenThePolicyBoundaryLast(t *testing.T) {
 	if len(f.Policies) != 0 {
 		t.Fatalf("left behind: %v", f.Policies)
 	}
-	u, b := SpawnUserLifecyclePolicyARN(testAccount), spawnInstanceBoundaryARN(testAccount)
+	u, b := SpawnUserLifecyclePolicyARN(testAccount), spawnInstanceBoundaryARN("aws", testAccount)
 	want := []string{
 		"DetachGroupPolicy " + u + " spawn-users",
 		"DetachRolePolicy " + u + " Developer",
@@ -280,11 +280,11 @@ func TestRemoveOnAnEmptyAccount(t *testing.T) {
 func TestRemoveRefusesTheInfraAccount(t *testing.T) {
 	for _, acct := range []string{footprintspawn.InfraAccountID, ""} {
 		f := testutil.NewIAMAccount(acct)
-		f.AddPolicy(spawnInstanceBoundaryARN(acct), 1, nil)
+		f.AddPolicy(spawnInstanceBoundaryARN("aws", acct), 1, nil)
 		if _, err := PlanAccountRemoval(context.Background(), f, acct, true); err == nil {
 			t.Errorf("%q: planned", acct)
 		}
-		forged := &AccountRemovalPlan{Account: acct, Boundary: PolicyRemoval{ARN: spawnInstanceBoundaryARN(acct), Exists: true}}
+		forged := &AccountRemovalPlan{Account: acct, Boundary: PolicyRemoval{ARN: spawnInstanceBoundaryARN("aws", acct), Exists: true}}
 		if err := ExecuteAccountRemoval(context.Background(), f, forged, nop); err == nil {
 			t.Errorf("%q: executed a forged plan", acct)
 		}

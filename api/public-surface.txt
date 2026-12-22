@@ -139,6 +139,7 @@ field BlockPublicAccess.Region string
 field BlockPublicAccess.State string
 field BoundaryMissingError.Account string
 field BoundaryMissingError.Cause error
+field BoundaryMissingError.Partition string
 field BoundaryOutcome.ARN string
 field BoundaryOutcome.Created bool
 field BoundaryOutcome.DeployedSchema int
@@ -269,6 +270,10 @@ field FootprintInput.Notes []string
 field FootprintInput.Now time.Time
 field FootprintInput.Regions []string
 field FootprintInput.Tagged []ManagedResource
+field ForeignBoundaryError.Boundary string
+field ForeignBoundaryError.Role string
+field ForeignBoundaryError.SpawnBoundary string
+field IAMRoleConfig.AdministratorRole bool
 field IAMRoleConfig.InlinePolicyJSON string
 field IAMRoleConfig.ManagedPolicies []string
 field IAMRoleConfig.Policies []string
@@ -760,6 +765,7 @@ func (*Client) WaitForRunning(ctx context.Context, region, instanceID string, ti
 func (*Client) WaitForSSMOnline(ctx context.Context, region, instanceID string, timeout time.Duration) error
 func (*Client) WaitForSSMOnlineProgress(ctx context.Context, region, instanceID string, timeout time.Duration, onProgress func(elapsed time.Duration)) error
 func (*Client) WaitForStopped(ctx context.Context, region, instanceID string, timeout time.Duration) error
+func (*ForeignBoundaryError) Error() string
 func (*LaunchError) Error() string
 func (*LaunchError) Unwrap() error
 func (*LaunchTagger) TagValues(ctx context.Context, lc LaunchConfig) (map[string]string, error)
@@ -968,6 +974,7 @@ type FSxConfig struct
 type FSxInfo struct
 type FootprintGap struct
 type FootprintInput struct
+type ForeignBoundaryError struct
 type IAMRoleConfig struct
 type ImageProvenance struct
 type ImageStatus struct

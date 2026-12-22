@@ -481,25 +481,40 @@ func EnsureSweepCrossAccountRole(ctx context.Context, api SweepRoleIAM, computeA
 	role := sweep.CrossAccountRoleName
 	principal := SweepOrchestratorRoleARN(orchestratorAccount)
 
-	// The sweep role is capped by the spawn-instance permissions boundary like
-	// every role spawn creates (iam_boundary.go). It must exist in the compute
-	// account before CreateRole references it and before the policy write below.
-	if err := ensureBoundaryForLaunch(ctx, api, computeAccount, warn); err != nil {
-		return out, err
-	}
+	// The sweep role's documents are in the aws partition (the trust, the
+	// policy and the orchestrator's ARN), and so is its boundary, until `spawn
+	// sweep setup` moves to the caller's partition (spore-host/spawn#1701).
+	const partition = "aws"
+	boundary := spawnInstanceBoundaryARN(partition, computeAccount)
 
 	current, err := getRole(ctx, api, role)
 	switch {
 	case err == nil:
 		out.Found = true
-	case isNoSuchEntity(err):
+		// A role with a boundary spawn did not set is refused before anything
+		// is written, the account's boundary included (#1780).
+		if _, berr := checkFoundRoleBoundary(role, roleBoundaryARN(current), boundary); berr != nil {
+			return out, berr
+		}
+	case !isNoSuchEntity(err):
+		return out, fmt.Errorf("%w: %v", ErrSweepRoleUnknown, err)
+	}
+
+	// The sweep role is capped by the spawn-instance permissions boundary like
+	// every role spawn creates (iam_boundary.go). It must exist in the compute
+	// account before CreateRole references it and before the policy write below.
+	if err := ensureBoundaryForLaunch(ctx, api, partition, computeAccount, warn); err != nil {
+		return out, err
+	}
+
+	if !out.Found {
 		cerr := retryIAMWrite(func() error {
 			_, e := api.CreateRole(ctx, &iam.CreateRoleInput{
 				RoleName:                 aws.String(role),
 				AssumeRolePolicyDocument: aws.String(trust),
 				Description: aws.String("spawn: the sweep orchestrator launches, tags and cancels detached sweep " +
 					"members here through this role. Created by spawn; `spawn sweep teardown` removes it."),
-				PermissionsBoundary: aws.String(spawnInstanceBoundaryARN(computeAccount)),
+				PermissionsBoundary: aws.String(boundary),
 				Tags:                iamtags.FromMap(sweepRoleTags()),
 			})
 			return e
@@ -513,15 +528,20 @@ func EnsureSweepCrossAccountRole(ctx context.Context, api SweepRoleIAM, computeA
 				return out, fmt.Errorf("%w: %v", ErrSweepRoleUnknown, err)
 			}
 			out.Found = true
+			if _, berr := checkFoundRoleBoundary(role, roleBoundaryARN(current), boundary); berr != nil {
+				return out, berr
+			}
 		default:
 			return out, fmt.Errorf("create IAM role %s: %w", role, cerr)
 		}
-	default:
-		return out, fmt.Errorf("%w: %v", ErrSweepRoleUnknown, err)
 	}
 
 	if out.Found {
 		// Adopted, perhaps from a spawn older than the spore.host tags (#1652).
+		// Converged whatever it carries: SpawnSweepCrossAccountRole is spawn's
+		// own fixed name, made only by spawn or its setup script, and adopting
+		// it replaces its trust and policy with spawn's below, so it is spawn's
+		// whether or not an older spawn tagged it (#1780).
 		convergeRoleTags(ctx, api, role, current.Tags, sporeKeys(sweepRoleTags()))
 		doc, derr := url.QueryUnescape(aws.ToString(current.AssumeRolePolicyDocument))
 		if derr != nil {
@@ -547,7 +567,7 @@ func EnsureSweepCrossAccountRole(ctx context.Context, api SweepRoleIAM, computeA
 	// by the setup script or an older spawn, before the boundary existed) is
 	// never left uncapped while its policy is updated. A freshly created role
 	// already carries it, so this is a no-op there.
-	if err := ensureRoleBoundary(ctx, api, role, computeAccount); err != nil {
+	if err := ensureRoleBoundary(ctx, api, role, partition, computeAccount); err != nil {
 		return out, err
 	}
 

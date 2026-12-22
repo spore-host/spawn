@@ -62,8 +62,10 @@ func SpawnUserLifecyclePolicyARN(account string) string {
 }
 
 // SpawnInstanceBoundaryARN is the ARN of the spawn-instance permissions
-// boundary in account.
-func SpawnInstanceBoundaryARN(account string) string { return spawnInstanceBoundaryARN(account) }
+// boundary in account, in the aws partition, where `spawn setup-account`
+// provisions it (spore-host/spawn#1701). A launch builds it in the caller's
+// partition.
+func SpawnInstanceBoundaryARN(account string) string { return spawnInstanceBoundaryARN("aws", account) }
 
 // userLifecycleTableARN is the resource the user lifecycle policy grants on:
 // the lease table in every region of account. The account is written in, not
@@ -308,7 +310,8 @@ func PlanAccountRemoval(ctx context.Context, api AccountSetupAPI, account string
 	if p.UserPolicy, err = readPolicyRemoval(ctx, api, SpawnUserLifecyclePolicyARN(account)); err != nil {
 		return nil, err
 	}
-	if p.Boundary, err = readPolicyRemoval(ctx, api, spawnInstanceBoundaryARN(account)); err != nil {
+	// In the aws partition, where setup-account provisions it (#1701).
+	if p.Boundary, err = readPolicyRemoval(ctx, api, spawnInstanceBoundaryARN("aws", account)); err != nil {
 		return nil, err
 	}
 	if n := len(p.Boundary.BoundaryOf); n > 0 {

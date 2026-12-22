@@ -332,10 +332,11 @@ func boundaryVerdict(s aws.BoundaryStatus, err error, creatable *bool, why strin
 		// dry run (#1699 targeted check).
 		return detail, verdict
 	}
-	// The ARN read is the launch's, which is in the aws partition only
+	// The ARN read is the launch's, in the caller's partition (#1780), but
+	// most of the launch's other IAM ARNs are in the aws partition only
 	// (#1701): whatever else it says, a launch here is not supported yet.
-	note := fmt.Errorf("these credentials are in the %s partition, and spawn builds its launches' IAM ARNs in the aws partition "+
-		"only, so launches here are not supported yet (%s)", s.Partition, aws.ForeignPartitionIssue)
+	note := fmt.Errorf("these credentials are in the %s partition, and spawn still builds most of its launches' IAM ARNs in "+
+		"the aws partition only, so launches here are not supported yet (%s)", s.Partition, aws.ForeignPartitionIssue)
 	if verdict != nil {
 		note = fmt.Errorf("%w. Also, %v", verdict, note)
 	}
