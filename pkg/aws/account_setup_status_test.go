@@ -33,6 +33,8 @@ type fakeSetupIAM struct {
 	// simActions records the actions each simulation asked about.
 	simulateFor map[string]string
 	simActions  [][]string
+	// simResources records the resources each simulation asked about.
+	simResources [][]string
 	// roles answers GetRole with that ARN, by role name; absent is
 	// AccessDenied. getRoleCalls counts the calls.
 	roles        map[string]string
@@ -59,6 +61,7 @@ func (f *fakeSetupIAM) GetPolicyVersion(_ context.Context, in *iam.GetPolicyVers
 func (f *fakeSetupIAM) SimulatePrincipalPolicy(_ context.Context, in *iam.SimulatePrincipalPolicyInput, _ ...func(*iam.Options)) (*iam.SimulatePrincipalPolicyOutput, error) {
 	f.simSource = aws.ToString(in.PolicySourceArn)
 	f.simActions = append(f.simActions, in.ActionNames)
+	f.simResources = append(f.simResources, in.ResourceArns)
 	if f.simErr != nil {
 		return nil, f.simErr
 	}
@@ -116,25 +119,25 @@ func (f *fakeSetupIAM) ListAttachedGroupPolicies(_ context.Context, in *iam.List
 // its default version's document, the comparison EnsureSpawnInstanceBoundary
 // makes: a Description cannot say, since IAM fixes it at create.
 func TestBoundaryStatus(t *testing.T) {
-	arn := spawnInstanceBoundaryARN("111122223333")
-	missing, err := boundaryStatus(context.Background(), &fakeSetupIAM{}, "111122223333")
+	arn := spawnInstanceBoundaryARN("aws", "111122223333")
+	missing, err := boundaryStatus(context.Background(), &fakeSetupIAM{}, "aws", "111122223333")
 	if err != nil || missing.Exists || missing.Current() || missing.ARN != arn {
 		t.Errorf("missing: %+v, %v", missing, err)
 	}
 	present := map[string]*iamtypes.Policy{arn: {DefaultVersionId: aws.String("v3"), Description: aws.String("spawn: (schema v0) stale words")}}
-	current, err := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present, documents: map[string]string{arn: spawnInstanceBoundaryDocument}}, "111122223333")
+	current, err := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present, documents: map[string]string{arn: spawnInstanceBoundaryDocument}}, "aws", "111122223333")
 	if err != nil || !current.Current() {
 		t.Errorf("this spawn's document behind an old Description: %+v, %v; want current", current, err)
 	}
-	other, _ := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present, documents: map[string]string{arn: `{"Version":"2012-10-17","Statement":[]}`}}, "111122223333")
+	other, _ := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present, documents: map[string]string{arn: `{"Version":"2012-10-17","Statement":[]}`}}, "aws", "111122223333")
 	if !other.Exists || other.Current() || other.Matches == nil || *other.Matches {
 		t.Errorf("another document: %+v, want existing, not current", other)
 	}
-	unread, _ := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present}, "111122223333")
+	unread, _ := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present}, "aws", "111122223333")
 	if !unread.Exists || unread.Matches != nil || unread.Unread == "" {
 		t.Errorf("a document that cannot be read: %+v, want unknown with a reason", unread)
 	}
-	if _, err := boundaryStatus(context.Background(), &fakeSetupIAM{getErr: errors.New("AccessDenied")}, "111122223333"); err == nil {
+	if _, err := boundaryStatus(context.Background(), &fakeSetupIAM{getErr: errors.New("AccessDenied")}, "aws", "111122223333"); err == nil {
 		t.Error("a refused read was not an error")
 	}
 }
@@ -232,8 +235,9 @@ func TestCallerPrincipal(t *testing.T) {
 // #1699 final review, finding 1: the reads use the exact ARNs the launch and
 // setup-account use, through the same functions, so readiness and the
 // launch read the same policies; the caller's partition is reported for the
-// warning (#1701 tracks the launch's arn:aws). Simulations run against the
-// caller's own principal, in its partition.
+// warning. The boundary's ARN is the launch's in the caller's partition
+// (#1780); the lifecycle policy's is setup-account's, in aws only (#1701).
+// Simulations run against the caller's own principal, in its partition.
 func TestAccountSetupReadsUseTheLaunchsARNs(t *testing.T) {
 	const acct = "111122223333"
 	gov := "arn:aws-us-gov:sts::" + acct + ":assumed-role/Dev/me"
@@ -248,9 +252,9 @@ func TestAccountSetupReadsUseTheLaunchsARNs(t *testing.T) {
 	if s.ARN != SpawnUserLifecyclePolicyARN(acct) {
 		t.Errorf("lifecycle policy ARN %q, want setup-account's %q", s.ARN, SpawnUserLifecyclePolicyARN(acct))
 	}
-	b, _ := boundaryStatus(context.Background(), &fakeSetupIAM{}, acct)
-	if b.ARN != spawnInstanceBoundaryARN(acct) {
-		t.Errorf("boundary ARN %q, want the launch's %q", b.ARN, spawnInstanceBoundaryARN(acct))
+	b, _ := boundaryStatus(context.Background(), &fakeSetupIAM{}, callerPartition(gov), acct)
+	if b.ARN != spawnInstanceBoundaryARN("aws-us-gov", acct) || b.Partition != "aws-us-gov" {
+		t.Errorf("boundary ARN %q in %q, want the launch's %q", b.ARN, b.Partition, spawnInstanceBoundaryARN("aws-us-gov", acct))
 	}
 	for in, want := range map[string]string{gov: "aws-us-gov", "arn:aws:iam::1:user/x": "aws", "": "aws", "not-an-arn": "aws"} {
 		if got := callerPartition(in); got != want {
@@ -302,9 +306,9 @@ func TestSimulationVerdict(t *testing.T) {
 // #1699 third review, finding 17: a GetPolicyVersion answer with no version
 // is said in its own words, not as "<nil>".
 func TestBoundaryStatusWithNoVersion(t *testing.T) {
-	arn := spawnInstanceBoundaryARN("111122223333")
+	arn := spawnInstanceBoundaryARN("aws", "111122223333")
 	api := &noVersionIAM{fakeSetupIAM{policies: map[string]*iamtypes.Policy{arn: {DefaultVersionId: aws.String("v2")}}}}
-	s, err := boundaryStatus(context.Background(), api, "111122223333")
+	s, err := boundaryStatus(context.Background(), api, "aws", "111122223333")
 	if err != nil || s.Matches != nil || !strings.Contains(s.Unread, "returned no version v2") || strings.Contains(s.Unread, "<nil>") {
 		t.Errorf("%+v, %v", s, err)
 	}

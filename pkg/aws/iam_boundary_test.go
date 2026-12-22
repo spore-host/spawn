@@ -43,7 +43,7 @@ func TestCreateOrGetInstanceProfile_ProvisionsAndRetrofitsTheBoundary(t *testing
 		t.Fatal(err)
 	}
 	ic := iam.NewFromConfig(env.AWSConfig)
-	if _, err := ic.GetPolicy(ctx, &iam.GetPolicyInput{PolicyArn: aws.String(spawnInstanceBoundaryARN(acct))}); err != nil {
+	if _, err := ic.GetPolicy(ctx, &iam.GetPolicyInput{PolicyArn: aws.String(spawnInstanceBoundaryARN("aws", acct))}); err != nil {
 		t.Fatalf("the launch did not provision the boundary: %v", err)
 	}
 
@@ -57,7 +57,7 @@ func TestCreateOrGetInstanceProfile_ProvisionsAndRetrofitsTheBoundary(t *testing
 		t.Fatal(err)
 	}
 	if r.Role.PermissionsBoundary == nil ||
-		aws.ToString(r.Role.PermissionsBoundary.PermissionsBoundaryArn) != spawnInstanceBoundaryARN(acct) {
+		aws.ToString(r.Role.PermissionsBoundary.PermissionsBoundaryArn) != spawnInstanceBoundaryARN("aws", acct) {
 		t.Errorf("the role was not retrofitted onto the boundary: %+v", r.Role.PermissionsBoundary)
 	}
 }
@@ -208,7 +208,7 @@ func noWarnB(t *testing.T) func(string) {
 // A new account: the launch path creates the boundary (admin's first launch).
 func TestEnsureBoundaryForLaunch_NewAccountCreates(t *testing.T) {
 	f := newBoundaryFake()
-	if err := ensureBoundaryForLaunch(context.Background(), f, testAccount, noWarnB(t)); err != nil {
+	if err := ensureBoundaryForLaunch(context.Background(), f, "aws", testAccount, noWarnB(t)); err != nil {
 		t.Fatal(err)
 	}
 	if !f.policyExists {
@@ -223,7 +223,7 @@ func TestEnsureBoundaryForLaunch_NewAccountCreates(t *testing.T) {
 func TestEnsureBoundaryForLaunch_ExistingIsUsed(t *testing.T) {
 	f := newBoundaryFake()
 	f.policyExists = true
-	if err := ensureBoundaryForLaunch(context.Background(), f, testAccount, noWarnB(t)); err != nil {
+	if err := ensureBoundaryForLaunch(context.Background(), f, "aws", testAccount, noWarnB(t)); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range f.calls {
@@ -238,7 +238,7 @@ func TestEnsureBoundaryForLaunch_ExistingIsUsed(t *testing.T) {
 func TestEnsureBoundaryForLaunch_NonAdminIsTold(t *testing.T) {
 	f := newBoundaryFake()
 	f.createPolicyErr = accessDenied("iam:CreatePolicy")
-	err := ensureBoundaryForLaunch(context.Background(), f, testAccount, noWarnB(t))
+	err := ensureBoundaryForLaunch(context.Background(), f, "aws", testAccount, noWarnB(t))
 	var missing *BoundaryMissingError
 	if err == nil || !asBoundaryMissing(err, &missing) {
 		t.Fatalf("err = %v, want a BoundaryMissingError", err)
@@ -271,10 +271,10 @@ func asBoundaryMissing(err error, target **BoundaryMissingError) bool {
 // policy write; a role that already has it is left alone.
 func TestEnsureRoleBoundary_Retrofit(t *testing.T) {
 	f := newBoundaryFake()
-	if err := ensureRoleBoundary(context.Background(), f, "spored-instance-role", testAccount); err != nil {
+	if err := ensureRoleBoundary(context.Background(), f, "spored-instance-role", "aws", testAccount); err != nil {
 		t.Fatal(err)
 	}
-	if f.roleBoundary != spawnInstanceBoundaryARN(testAccount) {
+	if f.roleBoundary != spawnInstanceBoundaryARN("aws", testAccount) {
 		t.Errorf("the boundary was not set on the role (got %q)", f.roleBoundary)
 	}
 	puts := 0
@@ -289,7 +289,7 @@ func TestEnsureRoleBoundary_Retrofit(t *testing.T) {
 
 	// Already set: no second write.
 	f.calls = nil
-	if err := ensureRoleBoundary(context.Background(), f, "spored-instance-role", testAccount); err != nil {
+	if err := ensureRoleBoundary(context.Background(), f, "spored-instance-role", "aws", testAccount); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range f.calls {
@@ -1283,9 +1283,9 @@ func TestOlderBoundaryIsStaleAndUpgraded(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			arn := spawnInstanceBoundaryARN(testAccount)
+			arn := spawnInstanceBoundaryARN("aws", testAccount)
 			present := map[string]*types.Policy{arn: {DefaultVersionId: aws.String("v1")}}
-			s, err := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present, documents: map[string]string{arn: string(old)}}, testAccount)
+			s, err := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present, documents: map[string]string{arn: string(old)}}, "aws", testAccount)
 			if err != nil || !s.Exists || s.Matches == nil || *s.Matches || s.Current() || s.Newer() || s.Schema != c.schema {
 				t.Fatalf("a %s boundary reads as %+v, %v; want existing, not current, not newer, schema %d", c.fixture, s, err, c.schema)
 			}
@@ -1531,14 +1531,14 @@ func TestSpawnInstanceBoundaryRefusesToReplaceANewerSchema(t *testing.T) {
 		t.Errorf("warnings %q; want one saying a newer spawn wrote it", warned)
 	}
 
-	arn := spawnInstanceBoundaryARN(testAccount)
+	arn := spawnInstanceBoundaryARN("aws", testAccount)
 	present := map[string]*types.Policy{arn: {DefaultVersionId: aws.String("v5")}}
-	s, err := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present, documents: map[string]string{arn: url.QueryEscape(newer)}}, testAccount)
+	s, err := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present, documents: map[string]string{arn: url.QueryEscape(newer)}}, "aws", testAccount)
 	if err != nil || !s.Newer() || s.Current() || s.Schema != spawnInstanceBoundarySchema+1 {
 		t.Errorf("a newer boundary reads as %+v (newer %v), %v; want newer, not current", s, s.Newer(), err)
 	}
 	// And the boundary this spawn writes is neither, nor is schema 1.
-	mine, _ := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present, documents: map[string]string{arn: spawnInstanceBoundaryDocument}}, testAccount)
+	mine, _ := boundaryStatus(context.Background(), &fakeSetupIAM{policies: present, documents: map[string]string{arn: spawnInstanceBoundaryDocument}}, "aws", testAccount)
 	if mine.Newer() || !mine.Current() || mine.Schema != spawnInstanceBoundarySchema {
 		t.Errorf("this spawn's boundary reads as %+v (newer %v); want current at schema %d", mine, mine.Newer(), spawnInstanceBoundarySchema)
 	}

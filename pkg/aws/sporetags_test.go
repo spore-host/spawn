@@ -191,7 +191,7 @@ func TestSporeTags_InstanceRoleSetup(t *testing.T) {
 			t.Errorf("spored policy %s tags = %v", arn, p.tags)
 		}
 	}
-	if b := m.policies[spawnInstanceBoundaryARN(m.account)]; len(b.tags) != 0 {
+	if b := m.policies[spawnInstanceBoundaryARN("aws", m.account)]; len(b.tags) != 0 {
 		t.Errorf("a launch tagged the boundary: %v", b.tags)
 	}
 }
@@ -317,7 +317,7 @@ func TestSporeTags_BoundaryTaggedPermanent(t *testing.T) {
 		t.Fatalf("EnsureSpawnInstanceBoundary = %+v, %v", out, err)
 	}
 	mustHaveCreate(t, d, "IAM", "CreatePolicy")
-	b := m.policies[spawnInstanceBoundaryARN(m.account)]
+	b := m.policies[spawnInstanceBoundaryARN("aws", m.account)]
 	if b.tags[libtags.ManagedBy] != "spawn" || b.tags[sporetags.PermanentKey] != "true" || b.tags[libtags.Role] != "" {
 		t.Errorf("boundary tags = %v, want managed-by=spawn, %s=true and no spore-host:role", b.tags, sporetags.PermanentKey)
 	}
@@ -330,7 +330,7 @@ func TestSporeTags_BoundaryTaggedPermanent(t *testing.T) {
 	if err != nil || !out.Tagged || out.Created {
 		t.Fatalf("EnsureSpawnInstanceBoundary on an untagged boundary = %+v, %v; want Tagged", out, err)
 	}
-	if b := m2.policies[spawnInstanceBoundaryARN(m2.account)]; b.tags[sporetags.PermanentKey] != "true" || b.tags[libtags.ManagedBy] != "spawn" {
+	if b := m2.policies[spawnInstanceBoundaryARN("aws", m2.account)]; b.tags[sporetags.PermanentKey] != "true" || b.tags[libtags.ManagedBy] != "spawn" {
 		t.Errorf("converged boundary tags = %v", b.tags)
 	}
 	// And a third run has nothing to add.

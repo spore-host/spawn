@@ -380,7 +380,8 @@ func TestUnverifiedVerdict(t *testing.T) {
 }
 
 // #1699 final review, finding 1: the boundary read is the launch's own ARN,
-// in the aws partition only; outside it doctor warns, naming #1701.
+// in the caller's partition (#1780); outside the aws partition doctor warns,
+// naming #1701, which the launch's other IAM ARNs wait on.
 func TestBoundaryVerdictOutsideTheAWSPartition(t *testing.T) {
 	yes := true
 	_, err := boundaryVerdict(aws.BoundaryStatus{ARN: "arn:aws:iam::1:policy/b", Exists: true, Matches: &yes, Partition: "aws-us-gov"}, nil, nil, "")

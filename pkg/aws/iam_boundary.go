@@ -188,6 +188,20 @@ import (
 // not last: `spawn setup-account` treats any document other than spawn's as
 // drift and writes spawn's over it.
 //
+// A role spawn finds rather than creates (one a caller names with --iam-role,
+// or spawn's own from an older spawn) is moved onto the boundary only when it
+// has none. A role with another boundary is refused, before anything is
+// written to it (ForeignBoundaryError, #1780): that boundary is someone's
+// ceiling for the role, which spawn cannot judge, and the user baseline's one
+// boundary write (to this ARN) must not become a way to lift it. An
+// administrator's own role that an administrator-run setup hands spawn with
+// IAMRoleConfig.AdministratorRole is never given the boundary at all.
+//
+// The boundary's ARN, and the PassRole resources in its document, are in the
+// caller's partition on the launch path (spawnInstanceBoundaryARN,
+// spawnInstanceBoundaryDocumentIn). `spawn setup-account` and `spawn sweep
+// setup` still work in the aws partition only (spore-host/spawn#1701).
+//
 // No policy variable appears in a Resource (PutRolePolicy/CreatePolicy reject
 // them, #1069); the one variable, ${aws:PrincipalAccount}, is a Condition
 // value, where it is accepted. Every Condition key belongs to its action's
@@ -303,12 +317,39 @@ func spawnInstanceBoundaryDescription() string {
 		spawnInstanceBoundarySchema)
 }
 
-// spawnInstanceBoundaryARN is the boundary policy's ARN in account.
-func spawnInstanceBoundaryARN(account string) string {
-	return "arn:aws:iam::" + account + ":policy" + sporedPolicyPath + spawnInstanceBoundaryName
+// spawnInstanceBoundaryARN is the boundary policy's ARN in account, in
+// partition ("aws" when empty): the caller's, from its STS ARN
+// (callerPartition), so that in aws-us-gov or aws-cn a launch reads, creates
+// and sets the boundary that exists there (#1780).
+func spawnInstanceBoundaryARN(partition, account string) string {
+	return "arn:" + orAWSPartition(partition) + ":iam::" + account + ":policy" + sporedPolicyPath + spawnInstanceBoundaryName
 }
 
-// spawnInstanceBoundaryDocument is the boundary's policy document. It takes no
+// orAWSPartition is partition, or "aws" when it is empty.
+func orAWSPartition(partition string) string {
+	if partition == "" {
+		return "aws"
+	}
+	return partition
+}
+
+// spawnInstanceBoundaryDocumentIn is the boundary's document in partition
+// ("aws" when empty). In aws it is spawnInstanceBoundaryDocument, byte for
+// byte. Elsewhere only the partition of the PassRole resources differs: an
+// arn:aws: resource never matches a role in another partition, so a document
+// naming arn:aws: there would let no capped role pass spawn's instance roles.
+// The schema is the same in every partition: a partition is a binding, as an
+// account is for the spored policies (bindPolicyAccount), not a change.
+func spawnInstanceBoundaryDocumentIn(partition string) string {
+	p := orAWSPartition(partition)
+	if p == "aws" {
+		return spawnInstanceBoundaryDocument
+	}
+	return strings.ReplaceAll(spawnInstanceBoundaryDocument, `"arn:aws:iam::`, `"arn:`+p+`:iam::`)
+}
+
+// spawnInstanceBoundaryDocument is the boundary's policy document in the aws
+// partition (spawnInstanceBoundaryDocumentIn binds it to another). It takes no
 // account: the Deny on cross-account assume compares aws:ResourceAccount to
 // ${aws:PrincipalAccount} at evaluation time, and the roles PassRole reaches
 // are named in any account, so the same document caps a role in any account.
@@ -457,7 +498,9 @@ const spawnInstanceBoundaryDocument = `{
 // names the exact command an admin runs.
 type BoundaryMissingError struct {
 	Account string
-	Cause   error
+	// Partition is the account's partition ("aws" when empty).
+	Partition string
+	Cause     error
 }
 
 func (e *BoundaryMissingError) Error() string {
@@ -466,7 +509,56 @@ func (e *BoundaryMissingError) Error() string {
 		"create or update an instance role. An administrator provisions it once per account with:\n\n"+
 		"    spawn setup-account\n\n"+
 		"run with credentials allowed to create IAM policies. Until then, launches that must create or update a role "+
-		"are refused.", spawnInstanceBoundaryARN(e.Account), e.Account, e.Cause)
+		"are refused.", spawnInstanceBoundaryARN(e.Partition, e.Account), e.Account, e.Cause)
+}
+
+// ForeignBoundaryError refuses a role spawn found that already has a
+// permissions boundary other than spawn's (#1780). spawn sets its boundary on
+// a found role only when the role has none. It never replaces one: the
+// boundary is whoever set it's ceiling for the role, spawn cannot tell
+// whether it is tighter than its own, and setting spawn's boundary is the one
+// boundary write the documented user baseline allows, so replacing another
+// would let a user's launch lift an administrator's ceiling. The refusal comes
+// before spawn writes anything to the role.
+type ForeignBoundaryError struct {
+	// Role is the role's name.
+	Role string
+	// Boundary is the ARN of the permissions boundary the role has.
+	Boundary string
+	// SpawnBoundary is the ARN of spawn's boundary in the role's account.
+	SpawnBoundary string
+}
+
+func (e *ForeignBoundaryError) Error() string {
+	return fmt.Sprintf("IAM role %s has the permissions boundary %s, not spawn's %s. spawn sets its boundary only on a "+
+		"role that has none, and will not replace a permissions boundary it did not set: that boundary is the ceiling "+
+		"someone chose for this role, and spawn cannot tell whether it is tighter than spawn's. Nothing was written to "+
+		"the role. To launch with the role as it is, attach its instance profile with --instance-profile, which spawn "+
+		"does not change. If spawn's ceiling is the one this role should have, an administrator can remove the role's "+
+		"boundary (aws iam delete-role-permissions-boundary --role-name %s) or put spawn's in its place, and spawn will "+
+		"then use the role", e.Role, e.Boundary, e.SpawnBoundary, e.Role)
+}
+
+// checkFoundRoleBoundary is what spawn may do about the permissions boundary
+// current (its ARN, "" for none) of the role it found: put spawnBoundary on it
+// when it has none (the documented retrofit), nothing when it has spawn's, and
+// refuse with a ForeignBoundaryError when it has any other. Pure.
+func checkFoundRoleBoundary(role, current, spawnBoundary string) (put bool, err error) {
+	switch current {
+	case "":
+		return true, nil
+	case spawnBoundary:
+		return false, nil
+	}
+	return false, &ForeignBoundaryError{Role: role, Boundary: current, SpawnBoundary: spawnBoundary}
+}
+
+// roleBoundaryARN is the ARN of r's permissions boundary, "" when it has none.
+func roleBoundaryARN(r *types.Role) string {
+	if r == nil || r.PermissionsBoundary == nil {
+		return ""
+	}
+	return aws.ToString(r.PermissionsBoundary.PermissionsBoundaryArn)
 }
 
 func (e *BoundaryMissingError) Unwrap() error { return e.Cause }
@@ -482,15 +574,16 @@ type boundaryLaunchAPI interface {
 }
 
 // ensureBoundaryForLaunch makes sure the spawn-instance boundary exists in
-// account before a launch creates or updates any role. Released spawn cannot
-// change the boundary's document, so this only creates it when it is missing:
-// an admin's first launch provisions it (iam:CreatePolicy allowed), and a
-// non-admin whose create is refused gets a BoundaryMissingError naming the
-// admin command. An existing boundary is used as-is, stale or not: only
-// `spawn setup-account` may upgrade it, and `spawn doctor` and `spawn launch
-// --dry-run` report one whose document is not this spawn's (boundaryStatus).
-func ensureBoundaryForLaunch(ctx context.Context, api boundaryLaunchAPI, account string, warn func(string)) error {
-	arn := spawnInstanceBoundaryARN(account)
+// account, in partition, before a launch creates or updates any role. Released
+// spawn cannot change the boundary's document, so this only creates it when it
+// is missing: an admin's first launch provisions it (iam:CreatePolicy
+// allowed), and a non-admin whose create is refused gets a
+// BoundaryMissingError naming the admin command. An existing boundary is used
+// as-is, stale or not: only `spawn setup-account` may upgrade it, and `spawn
+// doctor` and `spawn launch --dry-run` report one whose document is not this
+// spawn's (boundaryStatus).
+func ensureBoundaryForLaunch(ctx context.Context, api boundaryLaunchAPI, partition, account string, warn func(string)) error {
+	arn := spawnInstanceBoundaryARN(partition, account)
 	_, err := api.GetPolicy(ctx, &iam.GetPolicyInput{PolicyArn: aws.String(arn)})
 	switch {
 	case err == nil:
@@ -501,7 +594,7 @@ func ensureBoundaryForLaunch(ctx context.Context, api boundaryLaunchAPI, account
 	// Missing: create the first version if these credentials may. An existing
 	// boundary's tags are not converged here, only by `spawn setup-account`
 	// (EnsureSpawnInstanceBoundary): the user baseline may not write to it.
-	cerr := createBoundaryPolicy(ctx, api)
+	cerr := createBoundaryPolicy(ctx, api, partition)
 	switch {
 	case cerr == nil:
 		return nil
@@ -509,26 +602,31 @@ func ensureBoundaryForLaunch(ctx context.Context, api boundaryLaunchAPI, account
 		// A concurrent launch or setup created it: use it.
 		return nil
 	case IsAccessDenied(cerr):
-		return &BoundaryMissingError{Account: account, Cause: cerr}
+		return &BoundaryMissingError{Account: account, Partition: partition, Cause: cerr}
 	default:
 		return fmt.Errorf("create the spawn permissions boundary %s: %w", arn, cerr)
 	}
 }
 
 // ensureRoleBoundary retrofits the spawn-instance boundary onto an existing
-// role, before any policy is written to it, so the role is never left with
-// weaker containment while a launch updates it. It is a no-op when the role
-// already carries the boundary. Setting the boundary is the one boundary write
-// the documented user baseline allows (to this ARN only).
-func ensureRoleBoundary(ctx context.Context, api boundaryLaunchAPI, role, account string) error {
-	arn := spawnInstanceBoundaryARN(account)
+// role that has none, before any policy is written to it, so the role is never
+// left with weaker containment while a launch updates it. It is a no-op when
+// the role already carries the boundary, and refuses, with a
+// ForeignBoundaryError and no write, a role that carries another
+// (checkFoundRoleBoundary, #1780). Setting the boundary is the one boundary
+// write the documented user baseline allows (to this ARN only).
+func ensureRoleBoundary(ctx context.Context, api boundaryLaunchAPI, role, partition, account string) error {
+	arn := spawnInstanceBoundaryARN(partition, account)
 	out, err := api.GetRole(ctx, &iam.GetRoleInput{RoleName: aws.String(role)})
 	if err != nil {
 		return fmt.Errorf("read IAM role %s before setting its permissions boundary: %w", role, err)
 	}
-	if out != nil && out.Role != nil && out.Role.PermissionsBoundary != nil &&
-		aws.ToString(out.Role.PermissionsBoundary.PermissionsBoundaryArn) == arn {
-		return nil
+	var current string
+	if out != nil {
+		current = roleBoundaryARN(out.Role)
+	}
+	if put, err := checkFoundRoleBoundary(role, current, arn); err != nil || !put {
+		return err
 	}
 	err = retryIAMWrite(func() error {
 		_, e := api.PutRolePermissionsBoundary(ctx, &iam.PutRolePermissionsBoundaryInput{
@@ -589,9 +687,9 @@ type boundaryCreateAPI interface {
 }
 
 // createBoundaryPolicy creates the first version of the spawn-instance
-// boundary, tagged (boundaryTags), or untagged when the tags alone are denied
-// (createPolicyTagged).
-func createBoundaryPolicy(ctx context.Context, api boundaryCreateAPI) error {
+// boundary, with its document in partition, tagged (boundaryTags), or untagged
+// when the tags alone are denied (createPolicyTagged).
+func createBoundaryPolicy(ctx context.Context, api boundaryCreateAPI, partition string) error {
 	return createPolicyTagged(ctx, func(in *iam.CreatePolicyInput) error {
 		return retryIAMWrite(func() error {
 			_, e := api.CreatePolicy(ctx, in)
@@ -600,7 +698,7 @@ func createBoundaryPolicy(ctx context.Context, api boundaryCreateAPI) error {
 	}, &iam.CreatePolicyInput{
 		PolicyName:     aws.String(spawnInstanceBoundaryName),
 		Path:           aws.String(sporedPolicyPath),
-		PolicyDocument: aws.String(spawnInstanceBoundaryDocument),
+		PolicyDocument: aws.String(spawnInstanceBoundaryDocumentIn(partition)),
 		Description:    aws.String(spawnInstanceBoundaryDescription()),
 		Tags:           iamtags.FromMap(boundaryTags()),
 	})
@@ -636,15 +734,27 @@ func convergeBoundaryTags(ctx context.Context, api any, arn string, existing []t
 // one the oldest non-default version is deleted (SetAsDefault keeps the new one
 // as the default). SetAsDefault is set on CreatePolicyVersion, so no separate
 // SetDefaultPolicyVersion call is made.
+//
+// It works in the aws partition, as everything else `spawn setup-account`
+// provisions does (the user lifecycle policy's ARN, the lease's region):
+// moving setup-account to the caller's partition is spore-host/spawn#1701.
+// ensureSpawnInstanceBoundary is the same in any partition.
 func EnsureSpawnInstanceBoundary(ctx context.Context, api BoundaryAdminAPI, account string, warn func(string)) (BoundaryOutcome, error) {
-	arn := spawnInstanceBoundaryARN(account)
+	return ensureSpawnInstanceBoundary(ctx, api, "aws", account, warn)
+}
+
+// ensureSpawnInstanceBoundary is EnsureSpawnInstanceBoundary in partition: the
+// ARN, and the document it creates and compares with, are partition's.
+func ensureSpawnInstanceBoundary(ctx context.Context, api BoundaryAdminAPI, partition, account string, warn func(string)) (BoundaryOutcome, error) {
+	arn := spawnInstanceBoundaryARN(partition, account)
+	doc := spawnInstanceBoundaryDocumentIn(partition)
 	out := BoundaryOutcome{ARN: arn}
 
 	cur, err := api.GetPolicy(ctx, &iam.GetPolicyInput{PolicyArn: aws.String(arn)})
 	switch {
 	case err == nil:
 	case isNoSuchEntity(err):
-		cerr := createBoundaryPolicy(ctx, api)
+		cerr := createBoundaryPolicy(ctx, api, partition)
 		if cerr != nil && !isEntityAlreadyExists(cerr) {
 			return out, fmt.Errorf("create the spawn permissions boundary %s: %w", arn, cerr)
 		}
@@ -682,7 +792,7 @@ func EnsureSpawnInstanceBoundary(ctx context.Context, api BoundaryAdminAPI, acco
 		deployed = aws.ToString(gv.PolicyVersion.Document)
 	}
 	out.DeployedSchema, _ = boundaryDocumentSchema(deployed)
-	if samePolicyDocument(deployed, spawnInstanceBoundaryDocument) {
+	if samePolicyDocument(deployed, doc) {
 		out.Unchanged = true
 		return out, nil
 	}
@@ -704,7 +814,7 @@ func EnsureSpawnInstanceBoundary(ctx context.Context, api BoundaryAdminAPI, acco
 	err = retryIAMWrite(func() error {
 		_, e := api.CreatePolicyVersion(ctx, &iam.CreatePolicyVersionInput{
 			PolicyArn:      aws.String(arn),
-			PolicyDocument: aws.String(spawnInstanceBoundaryDocument),
+			PolicyDocument: aws.String(doc),
 			SetAsDefault:   true,
 		})
 		return e

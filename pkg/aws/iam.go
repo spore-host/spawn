@@ -150,6 +150,34 @@ type IAMRoleConfig struct {
 	InlinePolicyJSON string            // Custom policy JSON supplied as a string (like PolicyFile, no file); e.g. a scoped S3 policy
 	TrustServices    []string          // Services that can assume role
 	Tags             map[string]string // Tags for role
+
+	// AdministratorRole says RoleName is an administrator's own role, which
+	// must exist, and which spawn is to equip as an instance role and leave
+	// otherwise as it is (#1780). CreateOrGetInstanceProfile then writes only
+	// the spored baseline and AmazonSSMManagedInstanceCore onto the role, and
+	// creates its same-named instance profile (tagged with Tags) when there is
+	// none or adds the role to an empty one. It sets no permissions boundary,
+	// keeping whichever the role has or none, makes no other policy write,
+	// and adds no tags to the role or to a profile it finds. It refuses a
+	// RoleName that is missing, does not exist, or is in a family spawn names
+	// its own roles in (CheckCallerRoleName), and any other policy source or
+	// TrustServices: an administrator's role keeps the permissions its
+	// administrator gave it.
+	//
+	// Without it a role spawn finds is moved onto spawn's permissions
+	// boundary when it has none, refused when it has another
+	// (ForeignBoundaryError), and given the spore-host:* tags it lacks only
+	// when it already carries spore.host's ownership (spore-host:managed-by,
+	// or spawn:managed=true).
+	//
+	// Only an administrator-run setup path sets it: lagotto setup
+	// --instance-role, whose role an administrator authorized. It leaves a
+	// role uncapped by spawn's boundary, so a front end must never set it from
+	// a name a user typed: spawn's own CLI never does, and a user's --iam-role
+	// is capped as before (TestNoSpawnCodeSetsAdministratorRole). Nor can a
+	// document set it: no JSON or YAML decoded into an IAMRoleConfig (a
+	// request, a config file, a checkpoint) reaches it.
+	AdministratorRole bool `json:"-" yaml:"-"`
 }
 
 // GenerateScopedS3Policy creates an S3 policy scoped to spawn resources.
@@ -483,6 +511,13 @@ var PolicyTemplates = map[string]string{
 // entirely by naming the profile to attach outright; the launch/list/status
 // commands now also print whichever profile actually got resolved, so the
 // divergence is visible without reading ec2:DescribeInstances by hand.
+//
+// A role that already exists is not spawn's to take over (#1780). It is moved
+// onto spawn's permissions boundary only when it has none, and refused, before
+// anything is written, when it has another (ForeignBoundaryError). It and its
+// profile get the spore-host:* tags they lack only when they already carry
+// spore.host's ownership. IAMRoleConfig.AdministratorRole leaves an
+// administrator's role without spawn's boundary or tags altogether.
 func (c *Client) CreateOrGetInstanceProfile(ctx context.Context, config IAMRoleConfig) (string, error) {
 	// A nested-spawn role is created only by SetupNestedSpawnProfile, with its
 	// own baseline. Through here a caller-named one would be created with
@@ -511,6 +546,12 @@ func (c *Client) createOrGetInstanceProfile(ctx context.Context, config IAMRoleC
 	if IsSporedName(config.RoleName) {
 		return "", SporedRoleReservedError("IAM role", config.RoleName)
 	}
+	admin := config.AdministratorRole
+	if admin {
+		if err := checkAdministratorRoleConfig(config); err != nil {
+			return "", err
+		}
+	}
 	// IAM is account-wide: the global scope of the lifecycle lease (spawn#1654).
 	if err := lifecyclemark.Mark(ctx, c.cfg, lifecyclemark.ScopeGlobal); err != nil {
 		return "", err
@@ -523,41 +564,75 @@ func (c *Client) createOrGetInstanceProfile(ctx context.Context, config IAMRoleC
 		roleName = c.generateRoleName(config)
 	}
 
-	// The spawn-instance permissions boundary caps every role spawn creates
-	// (iam_boundary.go). It must exist before CreateRole can reference it and
-	// before any policy is written to an existing role, so ensure it first. A
-	// non-admin whose account has no boundary gets a BoundaryMissingError
-	// naming `spawn setup-account`.
-	accountID, err := c.GetAccountID(ctx)
+	// The account and its partition: the spawn-instance boundary's ARN is in
+	// the caller's partition, so that outside aws a launch reads, creates and
+	// sets the boundary that exists there (#1780).
+	accountID, callerARN, err := c.GetCallerIdentityInfo(ctx)
 	if err != nil {
 		return "", fmt.Errorf("resolve the account for the permissions boundary: %w", err)
 	}
-	if err := ensureBoundaryForLaunch(ctx, iamClient, accountID, warnSporedPolicy); err != nil {
-		return "", err
-	}
+	partition := callerPartition(callerARN)
+	boundary := spawnInstanceBoundaryARN(partition, accountID)
 
-	// Check if role exists
-	roleExists, err := c.roleExists(ctx, iamClient, roleName)
+	// Read the role first, if it exists: what spawn may do to a role it finds
+	// depends on its boundary and its tags, and a refusal must come before
+	// anything is written.
+	found, err := lookupRole(ctx, iamClient, roleName)
 	if err != nil {
 		return "", err
 	}
-
-	if !roleExists {
-		// Create new role (createIAMRole sets the boundary at CreateRole).
-		if err := c.createIAMRole(ctx, iamClient, roleName, config); err != nil {
-			return "", fmt.Errorf("failed to create IAM role: %w", err)
+	if admin {
+		// An administrator's role is theirs to create: spawn equips it, never
+		// makes it (a role spawn created would be spawn's, capped and tagged).
+		if found == nil {
+			return "", fmt.Errorf("IAM role %s does not exist: IAMRoleConfig.AdministratorRole names an administrator's "+
+				"existing role, which spawn does not create. Create it with the permissions the workload needs, "+
+				"trusting ec2.amazonaws.com, and retry", roleName)
 		}
 	} else {
-		// Role exists: retrofit the boundary BEFORE any policy write, so the
-		// role is never left with weaker containment while this launch updates
-		// it. A role created before the boundary existed is moved onto it here.
-		if err := ensureRoleBoundary(ctx, iamClient, roleName, accountID); err != nil {
+		// A found role with a boundary spawn did not set is refused here,
+		// before the account's boundary is created and before any write to
+		// the role (ForeignBoundaryError).
+		if found != nil {
+			if _, err := checkFoundRoleBoundary(roleName, roleBoundaryARN(found), boundary); err != nil {
+				return "", err
+			}
+		}
+		// The spawn-instance permissions boundary caps every role spawn
+		// creates (iam_boundary.go). It must exist before CreateRole can
+		// reference it and before any policy is written to an existing role,
+		// so ensure it first. A non-admin whose account has no boundary gets a
+		// BoundaryMissingError naming `spawn setup-account`. An administrator's
+		// role is never given it, so it is not needed for one.
+		if err := ensureBoundaryForLaunch(ctx, iamClient, partition, accountID, warnSporedPolicy); err != nil {
 			return "", err
 		}
-		// An existing role, perhaps from a spawn older than the spore.host
-		// tags: add the ones it lacks, keeping any it has (#1652).
-		if got, gerr := iamClient.GetRole(ctx, &iam.GetRoleInput{RoleName: aws.String(roleName)}); gerr == nil && got.Role != nil {
-			convergeRoleTags(ctx, iamClient, roleName, got.Role.Tags, sporeKeys(c.iamTagMap(config.Tags)))
+	}
+
+	switch {
+	case found == nil:
+		// Create new role (createIAMRole sets the boundary at CreateRole).
+		if err := c.createIAMRole(ctx, iamClient, roleName, accountID, boundary, config); err != nil {
+			return "", fmt.Errorf("failed to create IAM role: %w", err)
+		}
+	case admin:
+		// An administrator's role: no boundary, no tags, none of the
+		// caller's policies (checkAdministratorRoleConfig refused them). Only
+		// SSM and the spored baseline below.
+	default:
+		// Role exists: retrofit the boundary BEFORE any policy write, so the
+		// role is never left with weaker containment while this launch updates
+		// it. A role with none (one created before the boundary existed, or a
+		// caller's own) is moved onto it here.
+		if err := ensureRoleBoundary(ctx, iamClient, roleName, partition, accountID); err != nil {
+			return "", err
+		}
+		// A role spore.host made, perhaps with a spawn older than the
+		// spore.host tags: add the ones it lacks, keeping any it has (#1652).
+		// A role that carries no spore.host ownership is someone else's, a
+		// role a caller named, and gets none: a tag would claim it (#1780).
+		if ownedBySporeHost(found.Tags) {
+			convergeRoleTags(ctx, iamClient, roleName, found.Tags, sporeKeys(c.iamTagMap(config.Tags)))
 		}
 		if len(config.Policies) > 0 || config.PolicyFile != "" || config.InlinePolicyJSON != "" {
 			// Caller specified policies — update the inline policy so that
@@ -571,7 +646,7 @@ func (c *Client) createOrGetInstanceProfile(ctx context.Context, config IAMRoleC
 
 	// Guarantee SSM on user-supplied/custom roles too (spore.host baseline —
 	// applies to new and pre-existing roles alike; idempotent).
-	if err := c.ensureSSMManagedPolicy(ctx, iamClient, roleName); err != nil {
+	if err := c.ensureSSMManagedPolicy(ctx, iamClient, partition, roleName); err != nil {
 		return "", err
 	}
 
@@ -681,7 +756,15 @@ func (c *Client) createOrGetInstanceProfile(ctx context.Context, config IAMRoleC
 		if err := ensureRoleInProfile(ctx, iamClient, profileName, roleName, profile.InstanceProfile.Roles); err != nil {
 			return "", err
 		}
-		convergeProfileTags(ctx, iamClient, profileName, profile.InstanceProfile.Tags, sporeKeys(c.iamTagMap(config.Tags)))
+		// As for the role: a profile spore.host made gets the spore-host:*
+		// tags it lacks, and one that carries no spore.host ownership gets
+		// none (#1780). An administrator's role's profile gets none either
+		// way: the setup that names it decides what of it it owns, and the
+		// caller's Tags would name the caller as the owner of a profile an
+		// earlier `spawn launch --iam-role` may have made.
+		if !admin && ownedBySporeHost(profile.InstanceProfile.Tags) {
+			convergeProfileTags(ctx, iamClient, profileName, profile.InstanceProfile.Tags, sporeKeys(c.iamTagMap(config.Tags)))
+		}
 	}
 
 	// Return the profile name, not the ARN — EC2 RunInstances iamInstanceProfile.name
@@ -765,14 +848,10 @@ func hashPolicies(config IAMRoleConfig) string {
 	return fmt.Sprintf("%x", hash)
 }
 
-// createIAMRole creates a new IAM role with policies
-func (c *Client) createIAMRole(ctx context.Context, iamClient *iam.Client, roleName string, config IAMRoleConfig) error {
-	// Get current account ID for trust policy conditions
-	accountID, err := c.GetAccountID(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to get account ID: %w", err)
-	}
-
+// createIAMRole creates a new IAM role in accountID with policies, capped at
+// creation by boundary (the spawn-instance boundary's ARN in the account's
+// partition).
+func (c *Client) createIAMRole(ctx context.Context, iamClient *iam.Client, roleName, accountID, boundary string, config IAMRoleConfig) error {
 	// Build trust policy with account condition. An instance profile is always
 	// assumed by the EC2 service, so default to "ec2" when the caller gave no
 	// trust services — otherwise the policy has an empty principal and IAM rejects
@@ -798,7 +877,7 @@ func (c *Client) createIAMRole(ctx context.Context, iamClient *iam.Client, roleN
 			// so there is no window in which it holds policies uncapped
 			// (iam_boundary.go). createOrGetInstanceProfile makes the boundary
 			// exist first.
-			PermissionsBoundary: aws.String(spawnInstanceBoundaryARN(accountID)),
+			PermissionsBoundary: aws.String(boundary),
 			Tags:                c.buildIAMTags(config.Tags),
 		})
 		return e
@@ -1589,19 +1668,62 @@ func sporeKeys(m map[string]string) map[string]string {
 	return out
 }
 
-// roleExists checks if an IAM role exists
-func (c *Client) roleExists(ctx context.Context, iamClient *iam.Client, roleName string) (bool, error) {
-	_, err := iamClient.GetRole(ctx, &iam.GetRoleInput{
+// lookupRole reads the IAM role roleName: nil, with no error, when it does
+// not exist.
+func lookupRole(ctx context.Context, iamClient *iam.Client, roleName string) (*types.Role, error) {
+	out, err := iamClient.GetRole(ctx, &iam.GetRoleInput{
 		RoleName: aws.String(roleName),
 	})
 	if err != nil {
 		// Check if it's a not found error
 		if strings.Contains(err.Error(), "NoSuchEntity") {
-			return false, nil
+			return nil, nil
 		}
-		return false, fmt.Errorf("failed to check role existence: %w", err)
+		return nil, fmt.Errorf("failed to check role existence: %w", err)
 	}
-	return true, nil
+	if out == nil || out.Role == nil {
+		return &types.Role{RoleName: aws.String(roleName)}, nil
+	}
+	return out.Role, nil
+}
+
+// checkAdministratorRoleConfig refuses an IAMRoleConfig.AdministratorRole
+// config that asks for more than the spored baseline and SSM on an existing
+// role: one with no RoleName, a RoleName in a family spawn names its own roles
+// in, or any policy source or trust service. No AWS call.
+func checkAdministratorRoleConfig(config IAMRoleConfig) error {
+	const source = "IAMRoleConfig.RoleName (AdministratorRole)"
+	if config.RoleName == "" {
+		return fmt.Errorf("%s is empty: an administrator's role is named, never generated", source)
+	}
+	// spored-* is refused before this (IsSporedName); the nested-spawn and
+	// spawn-instance-* families are spawn's own, and the idle-role sweep
+	// deletes spawn-instance-* roles, which an administrator's must never be.
+	if err := CheckCallerRoleName(source, config.RoleName); err != nil {
+		return err
+	}
+	var extra []string
+	if len(config.Policies) > 0 {
+		extra = append(extra, "Policies")
+	}
+	if len(config.ManagedPolicies) > 0 {
+		extra = append(extra, "ManagedPolicies")
+	}
+	if config.PolicyFile != "" {
+		extra = append(extra, "PolicyFile")
+	}
+	if config.InlinePolicyJSON != "" {
+		extra = append(extra, "InlinePolicyJSON")
+	}
+	if len(config.TrustServices) > 0 {
+		extra = append(extra, "TrustServices")
+	}
+	if len(extra) > 0 {
+		return fmt.Errorf("IAMRoleConfig.AdministratorRole with %s for IAM role %s: an administrator's role keeps the "+
+			"permissions and trust its administrator gave it, so spawn writes only its spored baseline and SSM onto it",
+			strings.Join(extra, ", "), config.RoleName)
+	}
+	return nil
 }
 
 // instanceProfileExists checks if an instance profile exists
@@ -1657,16 +1779,22 @@ func (c *Client) InstanceProfileReady(ctx context.Context, name string) (bool, e
 // is a hard requirement on every instance-profile path, not best-effort.
 const ssmManagedInstanceCoreARN = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
 
-// ensureSSMManagedPolicy attaches AmazonSSMManagedInstanceCore to roleName.
-// Idempotent: AttachRolePolicy is a no-op if the policy is already attached, so
-// this is safe to call on both freshly-created and pre-existing roles. Returns
-// an error on failure (unlike the previous best-effort attach) so no spawn'd
-// instance silently lacks SSM.
-func (c *Client) ensureSSMManagedPolicy(ctx context.Context, iamClient *iam.Client, roleName string) error {
+// ssmManagedInstanceCoreARNIn is ssmManagedInstanceCoreARN in partition
+// ("aws" when empty): AWS's managed policies are at arn:<partition>:iam::aws.
+func ssmManagedInstanceCoreARNIn(partition string) string {
+	return "arn:" + orAWSPartition(partition) + strings.TrimPrefix(ssmManagedInstanceCoreARN, "arn:aws")
+}
+
+// ensureSSMManagedPolicy attaches AmazonSSMManagedInstanceCore, in partition,
+// to roleName. Idempotent: AttachRolePolicy is a no-op if the policy is
+// already attached, so this is safe to call on both freshly-created and
+// pre-existing roles. Returns an error on failure (unlike the previous
+// best-effort attach) so no spawn'd instance silently lacks SSM.
+func (c *Client) ensureSSMManagedPolicy(ctx context.Context, iamClient *iam.Client, partition, roleName string) error {
 	err := retryIAM(func() error {
 		_, e := iamClient.AttachRolePolicy(ctx, &iam.AttachRolePolicyInput{
 			RoleName:  aws.String(roleName),
-			PolicyArn: aws.String(ssmManagedInstanceCoreARN),
+			PolicyArn: aws.String(ssmManagedInstanceCoreARNIn(partition)),
 		})
 		return e
 	})
@@ -1745,16 +1873,14 @@ func (c *Client) SetupSporedIAMRole(ctx context.Context) (string, error) {
 	roleCreated := false
 	profileCreated := false
 
-	// The spawn-instance permissions boundary caps this role too
-	// (iam_boundary.go). It must exist before CreateRole references it and
-	// before any policy write to an existing role.
-	accountID, err := c.GetAccountID(ctx)
+	// The account and its partition, in which the boundary's ARN is built
+	// (#1780).
+	accountID, callerARN, err := c.GetCallerIdentityInfo(ctx)
 	if err != nil {
 		return "", fmt.Errorf("resolve the account for the permissions boundary: %w", err)
 	}
-	if err := ensureBoundaryForLaunch(ctx, iamClient, accountID, warnSporedPolicy); err != nil {
-		return "", err
-	}
+	partition := callerPartition(callerARN)
+	boundary := spawnInstanceBoundaryARN(partition, accountID)
 
 	// The spored role and profile carry spawn:managed and the spore.host tags
 	// (#1652); an existing pair gets the spore.host ones it lacks.
@@ -1764,6 +1890,20 @@ func (c *Client) SetupSporedIAMRole(ctx context.Context) (string, error) {
 	existingRole, err := iamClient.GetRole(ctx, &iam.GetRoleInput{
 		RoleName: aws.String(roleName),
 	})
+	// A role with a boundary spawn did not set is refused before anything is
+	// written, the account's boundary included (#1780).
+	if err == nil && existingRole != nil {
+		if _, berr := checkFoundRoleBoundary(roleName, roleBoundaryARN(existingRole.Role), boundary); berr != nil {
+			return "", berr
+		}
+	}
+
+	// The spawn-instance permissions boundary caps this role too
+	// (iam_boundary.go). It must exist before CreateRole references it and
+	// before any policy write to an existing role.
+	if err := ensureBoundaryForLaunch(ctx, iamClient, partition, accountID, warnSporedPolicy); err != nil {
+		return "", err
+	}
 
 	if err != nil {
 		roleCreated = true
@@ -1780,7 +1920,7 @@ func (c *Client) SetupSporedIAMRole(ctx context.Context) (string, error) {
 				AssumeRolePolicyDocument: aws.String(sporedTrustPolicy),
 				Description:              aws.String("IAM role for spored daemon on EC2 instances"),
 				// Capped at creation (iam_boundary.go).
-				PermissionsBoundary: aws.String(spawnInstanceBoundaryARN(accountID)),
+				PermissionsBoundary: aws.String(boundary),
 				Tags:                iamtags.FromMap(sporedTags),
 			})
 			return e
@@ -1792,9 +1932,14 @@ func (c *Client) SetupSporedIAMRole(ctx context.Context) (string, error) {
 		// Role exists: retrofit the boundary before the policy writes below, so
 		// the shared spored role is never left uncapped while a launch updates
 		// it.
-		if err := ensureRoleBoundary(ctx, iamClient, roleName, accountID); err != nil {
+		if err := ensureRoleBoundary(ctx, iamClient, roleName, partition, accountID); err != nil {
 			return "", err
 		}
+		// Converged whatever it carries: spored-instance-role is spawn's own
+		// fixed name, which no caller may give CreateOrGetInstanceProfile or
+		// --iam-role (IsSporedName, #1763), so the role at that name is the one
+		// an older spawn made, and every spawn has written its grants onto it
+		// (#1780).
 		if existingRole != nil && existingRole.Role != nil {
 			convergeRoleTags(ctx, iamClient, roleName, existingRole.Role.Tags, sporeKeys(sporedTags))
 		}
@@ -1814,7 +1959,7 @@ func (c *Client) SetupSporedIAMRole(ctx context.Context) (string, error) {
 	// spore.host guarantees SSM on every instance: `spawn connect` uses it, and
 	// the MPI cohort assembles peers / probes readiness over SSM with no
 	// on-instance fallback — so a missing attach is now a hard error, not a warn.
-	if err := c.ensureSSMManagedPolicy(ctx, iamClient, roleName); err != nil {
+	if err := c.ensureSSMManagedPolicy(ctx, iamClient, partition, roleName); err != nil {
 		return "", err
 	}
 
@@ -1823,6 +1968,7 @@ func (c *Client) SetupSporedIAMRole(ctx context.Context) (string, error) {
 		InstanceProfileName: aws.String(instanceProfileName),
 	})
 	if err == nil && existingProfile != nil && existingProfile.InstanceProfile != nil {
+		// spored-instance-profile is spawn's fixed name too (IsSporedName).
 		convergeProfileTags(ctx, iamClient, instanceProfileName, existingProfile.InstanceProfile.Tags, sporeKeys(sporedTags))
 	}
 

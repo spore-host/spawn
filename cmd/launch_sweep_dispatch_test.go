@@ -394,9 +394,11 @@ func TestDetachedSweepWithoutTheCrossAccountRoleCreatesNothing(t *testing.T) {
 			if role.count() != 1 || role.calls[0] != sweepCrossAccountRoleName {
 				t.Errorf("GetRole calls %v, want one for %s", role.calls, sweepCrossAccountRoleName)
 			}
-			// The boundary is provisioned (GetPolicy, CreatePolicy) before the
-			// role is looked up and the create refused.
-			if ops := role.allOps(); strings.Join(ops, ",") != "GetPolicy,CreatePolicy,GetRole,CreateRole" {
+			// The role is looked up first (a found role with a permissions
+			// boundary spawn did not set is refused before anything is
+			// written, #1780), then the boundary is provisioned (GetPolicy,
+			// CreatePolicy) and the create refused.
+			if ops := role.allOps(); strings.Join(ops, ",") != "GetRole,GetPolicy,CreatePolicy,CreateRole" {
 				t.Errorf("IAM calls %v, want the boundary provisioning, the GetRole and the refused CreateRole", ops)
 			}
 			if calls := f.beyondIdentity(); len(calls) != 0 {

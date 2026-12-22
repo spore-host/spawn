@@ -16,6 +16,7 @@ import (
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	libtags "github.com/spore-host/libs/tags"
 	"github.com/spore-host/libs/tags/iamtags"
 	"github.com/spore-host/libs/tags/s3tags"
 
@@ -106,6 +107,20 @@ type (
 		TagPolicy(context.Context, *iam.TagPolicyInput, ...func(*iam.Options)) (*iam.TagPolicyOutput, error)
 	}
 )
+
+// ownedBySporeHost reports whether an IAM role or instance profile spawn found
+// carries spore.host's ownership: spore-host:managed-by naming any tool, or
+// spawn's legacy spawn:managed=true, which every spawn has stamped on what its
+// IAM code creates. Converging the spore-host:* tags onto a found resource
+// that carries neither would claim for spore.host something it did not
+// create, a role a caller named (#1780), so CreateOrGetInstanceProfile adds
+// them only where this holds. spawn's fixed-name roles converge regardless
+// (SetupSporedIAMRole, EnsureSweepCrossAccountRole,
+// EnsureImportInfrastructure): no caller names them.
+func ownedBySporeHost(tags []iamtypes.Tag) bool {
+	m := iamtags.ToMap(tags)
+	return m[libtags.ManagedBy] != "" || m["spawn:managed"] == "true"
+}
 
 // convergeRoleTags adds to the existing role the desired keys it lacks
 // (sporetags.Converge: nothing it carries is changed). Best-effort.

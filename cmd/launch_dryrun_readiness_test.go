@@ -410,8 +410,9 @@ func TestDryRunUnreadBoundaryIsReadyButUnverified(t *testing.T) {
 }
 
 // #1699 final review, finding 1: the boundary read is the launch's own ARN,
-// in the aws partition only (#1701); credentials in another partition get a
-// warning naming the issue, and the verdict is unverified.
+// in the caller's partition (#1780), but most of the launch's other IAM ARNs
+// are in the aws partition only (#1701); credentials in another partition get
+// a warning naming the issue, and the verdict is unverified.
 func TestDryRunWarnsOutsideTheAWSPartition(t *testing.T) {
 	gov := setUp
 	gov.Partition = "aws-us-gov"

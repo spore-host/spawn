@@ -36,9 +36,10 @@ type BoundaryStatus struct {
 	// document no spawn wrote) or could not be read.
 	Schema int
 	// Partition is the caller's partition. The ARN is the launch's own
-	// (spawnInstanceBoundaryARN), which is built in the aws partition only
-	// (spore-host/spawn#1701), so the two never diverge; outside it,
-	// launches are not supported yet, and readiness warns.
+	// (spawnInstanceBoundaryARN), built in this partition as the launch builds
+	// it (#1780), so the two never diverge. Outside the aws partition the
+	// launch's other IAM ARNs are not yet (spore-host/spawn#1701), so
+	// launches there are not supported yet, and readiness warns.
 	Partition string
 }
 
@@ -80,9 +81,7 @@ func (c *Client) PermissionsBoundaryStatus(ctx context.Context) (BoundaryStatus,
 	if err != nil {
 		return BoundaryStatus{}, fmt.Errorf("resolve the account: %w", err)
 	}
-	s, err := boundaryStatus(ctx, iam.NewFromConfig(c.cfg), acct)
-	s.Partition = callerPartition(principal)
-	return s, err
+	return boundaryStatus(ctx, iam.NewFromConfig(c.cfg), callerPartition(principal), acct)
 }
 
 // callerPartition is the partition an STS caller ARN is in ("aws-us-gov" in
@@ -96,10 +95,13 @@ func callerPartition(callerARN string) string {
 }
 
 // boundaryStatus reads the boundary at the ARN the launch reads and creates
-// (ensureBoundaryForLaunch), through the same function, so readiness and the
-// launch cannot read two different policies (#1699 final review).
-func boundaryStatus(ctx context.Context, api accountSetupIAM, account string) (BoundaryStatus, error) {
-	s := BoundaryStatus{ARN: spawnInstanceBoundaryARN(account), Partition: "aws"}
+// (ensureBoundaryForLaunch), through the same function and in the same
+// partition, so readiness and the launch cannot read two different policies
+// (#1699 final review), and compares it with the document the launch would
+// create there.
+func boundaryStatus(ctx context.Context, api accountSetupIAM, partition, account string) (BoundaryStatus, error) {
+	partition = orAWSPartition(partition)
+	s := BoundaryStatus{ARN: spawnInstanceBoundaryARN(partition, account), Partition: partition}
 	out, err := api.GetPolicy(ctx, &iam.GetPolicyInput{PolicyArn: aws.String(s.ARN)})
 	switch {
 	case isNoSuchEntity(err):
@@ -121,7 +123,7 @@ func boundaryStatus(ctx context.Context, api accountSetupIAM, account string) (B
 		s.Unread = fmt.Sprintf("iam:GetPolicyVersion returned no version %s of it", version)
 		return s, nil
 	}
-	matches := samePolicyDocument(aws.ToString(gv.PolicyVersion.Document), spawnInstanceBoundaryDocument)
+	matches := samePolicyDocument(aws.ToString(gv.PolicyVersion.Document), spawnInstanceBoundaryDocumentIn(partition))
 	s.Matches = &matches
 	s.Schema, _ = boundaryDocumentSchema(aws.ToString(gv.PolicyVersion.Document))
 	return s, nil
@@ -149,9 +151,11 @@ func boundaryCreatable(ctx context.Context, api accountSetupIAM, account, princi
 		allowed := true
 		return &allowed, ""
 	}
-	// The ARN the launch creates it at (createBoundaryPolicy).
-	return simulateAllowed(ctx, api, callerPartition(principalARN), account, principalARN, []string{"iam:CreatePolicy"},
-		spawnInstanceBoundaryARN(account))
+	// The ARN the launch creates it at (createBoundaryPolicy), in the
+	// caller's partition.
+	partition := callerPartition(principalARN)
+	return simulateAllowed(ctx, api, partition, account, principalARN, []string{"iam:CreatePolicy"},
+		spawnInstanceBoundaryARN(partition, account))
 }
 
 // isRootCaller reports whether an STS caller ARN is the account's root user

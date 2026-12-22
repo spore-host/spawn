@@ -21,11 +21,16 @@ import (
 // their tags, for the role-setup paths to run through real SDK clients, so
 // the tagtest Detector sees every call they make.
 type iamModel struct {
-	mu       sync.Mutex
-	account  string
-	roles    map[string]*modelRole
-	profiles map[string]*modelProfile
-	policies map[string]*modelPolicy // by ARN
+	mu      sync.Mutex
+	account string
+	// partition is the account's partition ("aws" from newIAMModel): STS
+	// answers a caller ARN in it, and IAM builds every ARN in it. As IAM
+	// does, a role's permissions boundary must be a policy that exists, and a
+	// policy attached must be in this partition (#1780).
+	partition string
+	roles     map[string]*modelRole
+	profiles  map[string]*modelProfile
+	policies  map[string]*modelPolicy // by ARN
 	// denyTaggedCreatePolicy refuses a CreatePolicy that carries tags, as
 	// IAM does for a principal without iam:TagPolicy.
 	denyTaggedCreatePolicy bool
@@ -52,15 +57,15 @@ type modelPolicy struct {
 }
 
 func newIAMModel() *iamModel {
-	return &iamModel{account: "123456789012", roles: map[string]*modelRole{},
+	return &iamModel{account: "123456789012", partition: "aws", roles: map[string]*modelRole{},
 		profiles: map[string]*modelProfile{}, policies: map[string]*modelPolicy{}}
 }
 
 // seedBoundary makes the spawn-instance boundary exist, untagged, as an
 // older spawn created it.
 func (m *iamModel) seedBoundary() {
-	m.policies[spawnInstanceBoundaryARN(m.account)] = &modelPolicy{name: spawnInstanceBoundaryName,
-		doc: spawnInstanceBoundaryDocument, tags: map[string]string{}}
+	m.policies[spawnInstanceBoundaryARN(m.partition, m.account)] = &modelPolicy{name: spawnInstanceBoundaryName,
+		doc: spawnInstanceBoundaryDocumentIn(m.partition), tags: map[string]string{}}
 }
 
 func (m *iamModel) called(op string) int {
@@ -89,7 +94,7 @@ func (m *iamModel) answer(service, op string, in any) (any, error) {
 	m.calls = append(m.calls, op)
 	if service == "STS" {
 		return &sts.GetCallerIdentityOutput{Account: aws.String(m.account),
-			Arn: aws.String("arn:aws:iam::" + m.account + ":user/u"), UserId: aws.String("AIDAEXAMPLEUSER")}, nil
+			Arn: aws.String("arn:" + m.partition + ":iam::" + m.account + ":user/u"), UserId: aws.String("AIDAEXAMPLEUSER")}, nil
 	}
 	if service != "IAM" {
 		return nil, sdkanswer.Err("NotInModel")
@@ -100,7 +105,7 @@ func (m *iamModel) answer(service, op string, in any) (any, error) {
 		if !ok {
 			return nil, sdkanswer.Err("NoSuchEntity")
 		}
-		role := &iamtypes.Role{RoleName: v.RoleName, Arn: aws.String("arn:aws:iam::" + m.account + ":role/" + aws.ToString(v.RoleName)),
+		role := &iamtypes.Role{RoleName: v.RoleName, Arn: aws.String("arn:" + m.partition + ":iam::" + m.account + ":role/" + aws.ToString(v.RoleName)),
 			Tags: copyTags(r.tags), AssumeRolePolicyDocument: aws.String(url.QueryEscape(`{"Version":"2012-10-17","Statement":[]}`))}
 		if r.boundary != "" {
 			role.PermissionsBoundary = &iamtypes.AttachedPermissionsBoundary{PermissionsBoundaryArn: aws.String(r.boundary)}
@@ -111,11 +116,17 @@ func (m *iamModel) answer(service, op string, in any) (any, error) {
 		if _, ok := m.roles[name]; ok {
 			return nil, sdkanswer.Err("EntityAlreadyExists")
 		}
+		if b := aws.ToString(v.PermissionsBoundary); b != "" && m.policies[b] == nil {
+			return nil, sdkanswer.Err("NoSuchEntity")
+		}
 		r := &modelRole{tags: map[string]string{}, boundary: aws.ToString(v.PermissionsBoundary), inline: map[string]string{}, attached: map[string]string{}}
 		addTags(r.tags, v.Tags)
 		m.roles[name] = r
-		return &iam.CreateRoleOutput{Role: &iamtypes.Role{RoleName: v.RoleName, Arn: aws.String("arn:aws:iam::" + m.account + ":role/" + name)}}, nil
+		return &iam.CreateRoleOutput{Role: &iamtypes.Role{RoleName: v.RoleName, Arn: aws.String("arn:" + m.partition + ":iam::" + m.account + ":role/" + name)}}, nil
 	case *iam.PutRolePermissionsBoundaryInput:
+		if m.policies[aws.ToString(v.PermissionsBoundary)] == nil {
+			return nil, sdkanswer.Err("NoSuchEntity")
+		}
 		if r, ok := m.roles[aws.ToString(v.RoleName)]; ok {
 			r.boundary = aws.ToString(v.PermissionsBoundary)
 		}
@@ -162,6 +173,9 @@ func (m *iamModel) answer(service, op string, in any) (any, error) {
 			return nil, sdkanswer.Err("NoSuchEntity")
 		}
 		arn := aws.ToString(v.PolicyArn)
+		if !strings.HasPrefix(arn, "arn:"+m.partition+":") {
+			return nil, sdkanswer.Err("NoSuchEntity")
+		}
 		r.attached[arn] = arn[strings.LastIndex(arn, "/")+1:]
 	case *iam.DetachRolePolicyInput:
 		if r, ok := m.roles[aws.ToString(v.RoleName)]; ok {
@@ -178,7 +192,7 @@ func (m *iamModel) answer(service, op string, in any) (any, error) {
 		if m.denyTaggedCreatePolicy && len(v.Tags) > 0 {
 			return nil, sdkanswer.Err("AccessDenied")
 		}
-		arn := "arn:aws:iam::" + m.account + ":policy" + aws.ToString(v.Path) + aws.ToString(v.PolicyName)
+		arn := "arn:" + m.partition + ":iam::" + m.account + ":policy" + aws.ToString(v.Path) + aws.ToString(v.PolicyName)
 		if _, ok := m.policies[arn]; ok {
 			return nil, sdkanswer.Err("EntityAlreadyExists")
 		}

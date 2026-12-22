@@ -43,15 +43,19 @@ replaces any document that isn't spawn's. For a tighter ceiling on one
 workload, or for one that must pass its own role to another service (such as
 SageMaker or Lambda) or assume a role, launch it with `--instance-profile`,
 naming a profile an administrator manages: spawn doesn't touch that
-profile's role. Without
+profile's role. A role you name with `--iam-role` that already exists is
+moved onto the boundary when it has none. When it has a boundary of its own,
+the launch is refused before anything is written to it, because spawn won't
+replace a boundary it didn't set: launch with `--instance-profile` instead,
+or have an administrator remove that boundary. Without
 the boundary, a launch that creates or updates an instance role is refused, unless your
 credentials may create IAM policies, in which case the launch creates it.
 Doctor treats a missing boundary as a blocker only when IAM's policy
 simulator denies your user, or your role with its path (`iam:GetRole`), the
 right to create it, with no condition (MFA, a source IP, a tag) left
 unevaluated. When a condition is, or the simulator can't answer, it warns. Doctor reads the boundary at the same ARN the launch does,
-which is in the aws partition only for now (#1701); with credentials in
-another partition it warns. A boundary your credentials may not read is a blocker too, because a
+in your credentials' partition. Launches outside the aws partition aren't
+supported yet (#1701), so with credentials in another partition it warns. A boundary your credentials may not read is a blocker too, because a
 launch reads it first. The **user lifecycle policy**
 (`spore-host/spawn-user-lifecycle`) lets launches mark the account's lifecycle
 lease, which holds off an idle teardown while they launch. Launches work
