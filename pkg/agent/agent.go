@@ -2158,7 +2158,7 @@ func (a *Agent) sendSpotInterruptionNotification(action, interruptTime string) {
 	log.Printf("📢 NOTIFICATION: Spot interruption detected - action=%s time=%s", action, interruptTime)
 
 	// Write to a file that can be picked up by external systems (OS temp dir).
-	notificationFile := filepath.Join(os.TempDir(), "spawn-spot-interruption.json")
+	notificationFile := filepath.Join(tempDir(), "spawn-spot-interruption.json")
 	notification := fmt.Sprintf(`{
   "event": "spot-interruption",
   "instance_id": "%s",
@@ -2175,12 +2175,18 @@ func (a *Agent) sendSpotInterruptionNotification(action, interruptTime string) {
 	// For now, the notification file can be picked up by external monitoring
 }
 
+// tempDir is where spored leaves SPAWN_WARNING and
+// spawn-spot-interruption.json for external pickup: os.TempDir(), read at each
+// write. This package's TestMain points it at a directory of its own, so the
+// tests that warn do not write the developer's $TMPDIR (#1771).
+var tempDir = os.TempDir
+
 func (a *Agent) warnUsers(ctx context.Context, message string) {
 	// Broadcast to logged-in sessions (OS-specific: wall on Linux, msg on Windows).
 	sysWarnUsers(ctx, message)
 
 	// Also write a warning file in the OS temp dir for external pickup.
-	_ = os.WriteFile(filepath.Join(os.TempDir(), "SPAWN_WARNING"), []byte(message+"\n"), 0600) // nosemgrep: go.lang.security.bad_tmp.bad-tmp-file-creation
+	_ = os.WriteFile(filepath.Join(tempDir(), "SPAWN_WARNING"), []byte(message+"\n"), 0600) // nosemgrep: go.lang.security.bad_tmp.bad-tmp-file-creation
 
 	log.Printf("Warning sent to users: %s", message)
 }

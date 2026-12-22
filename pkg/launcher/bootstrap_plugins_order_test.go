@@ -29,7 +29,7 @@ import (
 //     command_not_found_handle, which logs it and succeeds. mkdir, cat and
 //     chmod are passed through to the real binaries so the file is actually
 //     written; uname answers x86_64 so the architecture check passes.
-//   - /etc/spawn is rewritten into a temp dir.
+//   - /etc/spawn is rewritten into a temp dir, and --completion-file is in it.
 //   - The verified spored download is replaced with a function that succeeds:
 //     it is a network fetch, and the bootstrap rightly aborts when it fails.
 //   - errexit is turned off, because writes to other root-owned paths (/etc/motd,
@@ -48,15 +48,19 @@ func TestPluginsJSONExistsWhenSporedStarts(t *testing.T) {
 	if major, convErr := strconv.Atoi(strings.TrimSpace(string(v))); err != nil || convErr != nil || major < 4 {
 		t.Skipf("bash major version %q lacks command_not_found_handle", strings.TrimSpace(string(v)))
 	}
+	root := t.TempDir()
 	script, err := BuildLinuxBootstrap(BootstrapConfig{
 		Username: "tester",
 		Plugins:  []plugin.Declaration{{Ref: "spore-host/jupyter"}},
+		// The bootstrap records its own failure there once spored is "up",
+		// and this harness's stubs make it fail: with the default it wrote the
+		// host's /tmp/SPAWN_COMPLETE on every run (#1771).
+		CompletionFile: filepath.Join(root, "SPAWN_COMPLETE"),
 	})
 	if err != nil {
 		t.Fatalf("BuildLinuxBootstrap: %v", err)
 	}
 
-	root := t.TempDir()
 	empty := filepath.Join(root, "empty-path")
 	if err := os.Mkdir(empty, 0o755); err != nil {
 		t.Fatal(err)

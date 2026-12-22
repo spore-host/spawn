@@ -39,7 +39,7 @@ func runSpotNotice(t *testing.T, declared int, flushTakes time.Duration, preStop
 	t.Helper()
 	t0 := time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC)
 	dir := t.TempDir()
-	t.Setenv("TMPDIR", dir) // the notice handler writes its notification files there
+	t.Setenv("TMPDIR", dir) // for what the hooks write; spored's own notice files go to TestMain's tempDir (#1771)
 	clockFile := filepath.Join(dir, "elapsed")
 	callLog := installFakeHook(t, "# spawn-flush-outputs-seconds: "+strconv.Itoa(declared)+"\n"+
 		"echo "+strconv.Itoa(int(flushTakes/time.Second))+" > "+clockFile+"\nexit 0\n")

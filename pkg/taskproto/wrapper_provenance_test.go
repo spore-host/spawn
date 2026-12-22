@@ -20,6 +20,7 @@ func runProvenanceWrapper(t *testing.T, spored string) (record map[string]any, s
 	}
 	restore := SetLocalRecordDirForTest(t.TempDir())
 	t.Cleanup(restore)
+	t.Cleanup(SetHostPathsForTest(t.TempDir())) // PROV_DIR, not /tmp/spawn-provenance (#1771)
 
 	work := t.TempDir()
 	out := filepath.Join(work, "out.txt")
@@ -63,8 +64,7 @@ func runProvenanceWrapper(t *testing.T, spored string) (record map[string]any, s
 	s, _ := os.ReadFile(filepath.Join(logs, "spored"))
 	a, _ := os.ReadFile(filepath.Join(logs, "aws"))
 	// The spec spored was given must not carry env values.
-	if b, err := os.ReadFile(filepath.Join("/tmp/spawn-provenance", testRunID, "spec.json")); err == nil {
-		t.Cleanup(func() { _ = os.RemoveAll(filepath.Join("/tmp/spawn-provenance", testRunID)) })
+	if b, err := os.ReadFile(filepath.Join(provenanceRoot, testRunID, "spec.json")); err == nil {
 		if strings.Contains(string(b), "s3cr3t") {
 			t.Errorf("the provenance spec copy carries an env VALUE: %s", b)
 		}

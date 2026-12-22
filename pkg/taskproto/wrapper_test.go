@@ -48,6 +48,7 @@ func fullSpec() *TaskSpec {
 }
 
 func TestGenerateWrapper_Structure(t *testing.T) {
+	productionHostPaths(t)
 	w := genWrapper(fullSpec(), "spawn-results-123-us-east-1", "us-east-1", false, testRunID)
 
 	mustContain := []string{
@@ -83,6 +84,7 @@ func TestGenerateWrapper_Structure(t *testing.T) {
 // must NOT write /tmp/SPAWN_COMPLETE (which would self-terminate the worker after
 // its first task, defeating pool reuse — #70).
 func TestGeneratePooledJobScript_OmitsSelfTerminate(t *testing.T) {
+	productionHostPaths(t)
 	spec := fullSpec()
 	pooled := genPooled(spec, "spawn-results-123-us-east-1", "us-east-1", false, testRunID)
 
@@ -152,6 +154,7 @@ func TestGenerateWrapper_StageOutAfterCommand(t *testing.T) {
 }
 
 func TestGenerateWrapper_NoInputsNoOutputs(t *testing.T) {
+	productionHostPaths(t)
 	spec := &TaskSpec{TaskID: "t", Command: []string{"true"}, Lifecycle: Lifecycle{TTL: "1h"}}
 	w := genWrapper(spec, "b", "us-east-1", false, testRunID)
 	// Still writes the completion record + signals spored even with no staging.
@@ -959,7 +962,7 @@ esac
 
 	completionPath := CompletionRecordPath()
 	exitcodePath := localPath(exitCodeFileName)
-	completePath := "/tmp/SPAWN_COMPLETE"
+	completePath := spawnCompletePath // this binary's, not the host's (#1771)
 	for _, p := range []string{completionPath, exitcodePath, completePath} {
 		_ = os.Remove(p)
 	}

@@ -106,6 +106,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   token and that the sweep ends with one instance per row. A failure of
   this kind now lists both instances. Test-only: a launch against EC2 sends
   the same requests as before.
+- **`go test ./...` no longer leaves files in `$TMPDIR` and `/tmp`**
+  (#1771). The stage-runner end-to-end tests built `spored` (about 85 MB)
+  into a new `spored-e2e-*` directory on every run and never removed it.
+  One machine had 506 of them, 41 GB. The task wrapper's exec tests left
+  `spawn-docker-install.<pid>.log` in `$TMPDIR` and wrote
+  `/tmp/SPAWN_COMPLETE` and `/tmp/spawn-provenance`. Every agent test that
+  warned wrote `$TMPDIR/SPAWN_WARNING`. A launcher test ran the bootstrap
+  outside its sandbox and wrote `/tmp/SPAWN_COMPLETE`. Now the `spored`
+  build goes into a directory that `TestMain` removes once every test has
+  used it, so it is still built once per run. Tests can now set the
+  wrapper's `SPAWN_COMPLETE`, provenance and Docker install log paths, and
+  the directory where spored writes `SPAWN_WARNING` and
+  `spawn-spot-interruption.json`, and they point them at their own
+  directories. New in `pkg/taskproto`: `SetHostPathsForTest`, which
+  pkg/taskpool's exec tests use too. A new guard (`internal/tmpguard`) runs
+  in each of these packages. It gives the test binary a `TMPDIR` of its own,
+  and fails the binary if one of the package's own file names appears in
+  it, or appears in `/tmp` when it was not there before. It matches only
+  spawn's names, and in `/tmp` only new ones, so other programs, and
+  another checkout's tests rewriting the same files, do not fail it.
+  Test-only: the generated wrapper, pooled job script, flush hook and
+  bootstrap are byte-for-byte what they were, so an instance writes and
+  reads the same paths as before.
 
 ## [0.181.0] - 2026-12-20
 
