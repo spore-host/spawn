@@ -46,6 +46,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   extra instance profile named `spored-instance-role`, remove the role from
   it (`aws iam remove-role-from-instance-profile`) and delete it
   (`aws iam delete-instance-profile`).
+- **A nested-spawn role written in another case is held to the same rules**
+  (#1772). IAM does not distinguish role names by case: it takes
+  `Spawn-Instance-Nested-<hash>` for `spawn-instance-nested-<hash>`. The checks
+  that refuse a nested-spawn role, or require `--ttl` for one (#1372, #1375),
+  compared names case-sensitively, so a mixed-case spelling skipped them. That
+  covered the `--ttl` rule for `--instance-profile`, a sweep row's `iam_role:`
+  and library callers of `aws.Client.Launch`, and the refusals in a detached
+  sweep, the sweep orchestrator and the pipeline orchestrator. A detached
+  sweep took `spawn-instance-NESTED-<hash>` as one of the `spawn-instance-*`
+  profiles its orchestrator may pass, and uploaded it. Each member then
+  failed at RunInstances, where the orchestrator's role is denied passing a
+  nested-spawn role. `aws.IsNestedSpawnRole` now ignores case, and so does
+  every check built on it, including lagotto's reserved-role check once it
+  takes this release.
+  Checks whose match lets spawn act still match exactly. spawn writes its own
+  names in lower case, so a mixed-case name is not one of them. These are the
+  names a detached sweep may pass, the nested profile `spawn resume`
+  re-creates, the idle-role sweep's `spawn-instance-*` candidates, teardown,
+  and `aws.NestedSpawnRoleFromCallerARN`, which reads the name as IAM stores
+  it.
+  `spawn cleanup` now keeps the shared spored role and profile in any case. It
+  selects IAM resources by the `spawn:managed` tag, not by name. So a
+  `Spored-Instance-Role` that an earlier `--iam-role` created, and that spawn
+  then used as its shared role, could be offered for deletion.
 - **The snapshot-mount tests no longer fail on the slower Windows runner**
   (#1768). `TestSnapshotMountARefusedDeleteIsNotADeletedVolume` and
   `TestSnapshotMountSetsDeleteOnTerminationOnceTheAttachIsDone` gave a wait

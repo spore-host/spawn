@@ -139,6 +139,12 @@ func TestNestedSpawnRoleFlagValidation(t *testing.T) {
 		{"iam-role, even with ttl", func() { iamRole, ttl = nested, "2h" }, aws.ErrNestedSpawnRoleReserved},
 		{"another profile", func() { instanceProfile = "my-profile" }, nil},
 		{"a spawn-instance role", func() { instanceProfile = "spawn-instance-0123abcd" }, nil},
+		// spawn#1772: IAM takes either spelling for the nested role.
+		{"mixed-case profile without ttl", func() { instanceProfile = strings.ToUpper(nested) }, aws.ErrNestedSpawnNeedsTTL},
+		{"mixed-case profile on a batch queue", func() {
+			instanceProfile, ttl, batchQueueFile = "spawn-instance-NESTED-0123abcd", "2h", "q.json"
+		}, aws.ErrNestedSpawnRoleReserved},
+		{"mixed-case iam-role", func() { iamRole, ttl = "Spawn-Instance-Nested-0123abcd", "2h" }, aws.ErrNestedSpawnRoleReserved},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -183,6 +189,9 @@ func TestNestedSweepRowResolution(t *testing.T) {
 		{"cli profile beats defaults profile", row("iam_role", "plain"), []map[string]interface{}{row()}, nested, "param set 0"},
 		{"row profile beats cli profile", row(), []map[string]interface{}{row("iam_role", "plain")}, nested, ""},
 		{"no nested profile anywhere", row(), []map[string]interface{}{row()}, "", ""},
+		// spawn#1772: IAM takes either spelling for the nested role.
+		{"mixed-case row profile, no ttl", row(), []map[string]interface{}{row("iam_role", "spawn-instance-NESTED-0123abcd")}, "", "param set 0"},
+		{"mixed-case defaults profile, no ttl", row("iam_role", strings.ToUpper(nested)), []map[string]interface{}{row()}, "", "param set 0"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

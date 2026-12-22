@@ -309,6 +309,32 @@ func TestResume_RecreatesNestedSpawnRole(t *testing.T) {
 	}
 }
 
+// spawn#1772: a mixed-case spelling of the nested role is not re-created.
+// SetupNestedSpawnProfile makes the lower-case name, which recreateResumeProfiles
+// would refuse as a different profile, after the IAM write. So the resume is
+// refused first, with nothing written, from a row's iam_role: or from a record
+// of --instance-profile alike.
+func TestResume_DoesNotRecreateAMixedCaseNestedSpelling(t *testing.T) {
+	name := "spawn-instance-NESTED-" + strings.TrimPrefix(aws.NestedSpawnRoleName(), aws.NestedSpawnRolePrefix)
+	for _, tc := range []struct {
+		source string
+		rec    *SweepIAMRole
+		want   string
+	}{
+		{"iam_role:", nil, "does not record the IAM configuration"},
+		{"--instance-profile", &SweepIAMRole{Profile: name, Verbatim: true, Flags: "--instance-profile " + name}, "passed with --instance-profile"},
+	} {
+		iam := &fakeProfileIAM{exists: map[string]bool{}}
+		err := ensureResumeProfiles(context.Background(), iam, tc.rec, "p", []*aws.LaunchConfig{{IamInstanceProfile: name}})
+		if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "Nothing was launched") {
+			t.Errorf("%s %s: err = %v, want the refusal saying %q and that nothing was launched", tc.source, name, err, tc.want)
+		}
+		if iam.nested != 0 || len(iam.created) != 0 {
+			t.Errorf("%s %s: nested=%d created=%v, want no IAM write", tc.source, name, iam.nested, iam.created)
+		}
+	}
+}
+
 // Detached resume: the record launchSweepDetached writes is what
 // ensureDetachedResumeProfile re-creates from.
 func TestDetachedResume_RecreatesRecordedRole(t *testing.T) {

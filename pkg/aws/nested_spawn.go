@@ -360,22 +360,32 @@ func NestedSpawnRoleName() string {
 	return fmt.Sprintf("%s%x", NestedSpawnRolePrefix, sum[:4])
 }
 
-// IsNestedSpawnRole reports whether roleName is a --nested-spawn role.
+// IsNestedSpawnRole reports whether roleName is a --nested-spawn role, ignoring
+// case (spawn#1772). IAM does not distinguish names by case, so
+// "Spawn-Instance-Nested-x" names a role in the same family, and every check
+// that refuses the family, or holds it to the --ttl rule, must catch it.
 func IsNestedSpawnRole(roleName string) bool {
-	return strings.HasPrefix(roleName, NestedSpawnRolePrefix)
+	return hasNamePrefix(roleName, NestedSpawnRolePrefix)
 }
 
 // NestedSpawnRoleFromCallerARN returns the --nested-spawn role a caller is
 // running as, from its sts:GetCallerIdentity ARN
 // (arn:aws:sts::<acct>:assumed-role/<role>/<session>), and whether it is one.
 // This is how the CLI on a nested spore knows it must not write IAM.
+//
+// The prefix is matched exactly, unlike IsNestedSpawnRole (spawn#1772). STS
+// reports the role's name as IAM stores it, and spawn creates its nested roles
+// in lower case (NestedSpawnRoleName). A yes does more than refuse IAM writes:
+// a child launched with --nested-spawn gets the caller's own role, and a key
+// pair the caller imports is a session key, which the key-pair sweep deletes.
+// So a role that spawn did not create is not counted as nested.
 func NestedSpawnRoleFromCallerARN(arn string) (string, bool) {
 	_, rest, ok := strings.Cut(arn, ":assumed-role/")
 	if !ok {
 		return "", false
 	}
 	role, _, _ := strings.Cut(rest, "/")
-	if !IsNestedSpawnRole(role) {
+	if !strings.HasPrefix(role, NestedSpawnRolePrefix) {
 		return "", false
 	}
 	return role, true

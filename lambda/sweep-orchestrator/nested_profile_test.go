@@ -101,6 +101,9 @@ func TestNestedSpawnProfileMemberIsNeverLaunched(t *testing.T) {
 			}{
 				{nested, true},
 				{spawnaws.NestedSpawnRolePrefix + "0123abcd", true},
+				// spawn#1772: IAM takes either spelling for the nested role.
+				{strings.ToUpper(nested), true},
+				{"spawn-instance-NESTED-0123abcd", true},
 				{"spawn-instance-abc12345", false},
 			} {
 				counter := &runInstancesCounter{}
@@ -147,6 +150,16 @@ func TestNestedSpawnProfileIsRefusedByARN(t *testing.T) {
 	if err := refuseNestedSpawnProfile(in, 0); err == nil {
 		t.Error("a nested-spawn profile named by ARN was not refused")
 	}
+	// spawn#1772: in another case too, by ARN or by name.
+	in.IamInstanceProfile.Arn = awssdk.String("arn:aws:iam::123456789012:instance-profile/Spawn-Instance-Nested-0123abcd")
+	if err := refuseNestedSpawnProfile(in, 0); err == nil {
+		t.Error("a mixed-case nested-spawn profile named by ARN was not refused")
+	}
+	in.IamInstanceProfile = &ec2types.IamInstanceProfileSpecification{Name: awssdk.String("spawn-instance-NESTED-0123abcd")}
+	if err := refuseNestedSpawnProfile(in, 0); err == nil {
+		t.Error("a mixed-case nested-spawn profile named by name was not refused")
+	}
+	in.IamInstanceProfile = &ec2types.IamInstanceProfileSpecification{}
 	in.IamInstanceProfile.Arn = awssdk.String("arn:aws:iam::123456789012:instance-profile/spawn-instance-abc12345")
 	if err := refuseNestedSpawnProfile(in, 0); err != nil {
 		t.Errorf("an ordinary spawn-instance-* profile by ARN was refused: %v", err)
