@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/spore-host/spawn/internal/tmpguard"
 	"github.com/spore-host/spawn/pkg/taskproto"
 )
 
@@ -20,12 +21,23 @@ import (
 // for tasks/nf-*/completion.json and .exitcode. The uploads are best-effort — the
 // script does not `set -e` — so a stand-in that fails, as the real one does
 // without credentials in CI, leaves every assertion's meaning unchanged.
+//
+// The job script's other host paths, its provenance directories and Docker
+// install log, go to the same directory, and the guard fails the binary if a
+// test writes one of these names in /tmp or $TMPDIR (#1771).
 func TestMain(m *testing.M) {
+	guard, err := tmpguard.Start("spawn-completion.json", "spawn-completion-terminal.json", "spawn.exitcode",
+		"spawn-task-started-at", "spawn-task-instance",
+		"SPAWN_COMPLETE", "spawn-provenance", "spawn-provenance/*", "spawn-docker-install.*.log")
+	if err != nil {
+		panic(err.Error())
+	}
 	dir, err := os.MkdirTemp("", "taskpool-records-")
 	if err != nil {
 		panic("create temp record dir: " + err.Error())
 	}
 	restore := taskproto.SetLocalRecordDirForTest(dir)
+	restoreHost := taskproto.SetHostPathsForTest(dir)
 	// Never ask the real IMDS from a test (spawn#1260): loopback is refused
 	// at once and is outside the hermetic recorder's proxy (#968).
 	restoreIMDS := taskproto.SetIMDSBaseForTest("http://127.0.0.1:9/latest")
@@ -42,8 +54,12 @@ func TestMain(m *testing.M) {
 
 	code := m.Run()
 	restoreIMDS()
+	restoreHost()
 	restore()
 	_ = os.RemoveAll(dir)
 	_ = os.RemoveAll(binDir)
+	if guard.Stop(os.Stderr) && code == 0 {
+		code = 1
+	}
 	os.Exit(code)
 }

@@ -3,6 +3,8 @@ package taskproto
 import (
 	"os"
 	"testing"
+
+	"github.com/spore-host/spawn/internal/tmpguard"
 )
 
 // TestMain redirects the generated scripts' LOCAL artifact paths into a
@@ -17,20 +19,50 @@ import (
 // pkg/taskpool's `nf-fail` record. It reproduced 3/3 and passed 3/3 on the same
 // commit depending only on test-cache state, which is the worst kind of red:
 // it reads as "your change broke the wrapper" on whatever PR happens to lose.
+//
+// The wrapper's other host paths go there too (#1771): the SPAWN_COMPLETE
+// signal, the provenance directories and the Docker install log, which the
+// exec tests otherwise left in /tmp and $TMPDIR on every run. The guard
+// (internal/tmpguard) fails the binary if a test writes one of them in the
+// temp directory or /tmp again.
 func TestMain(m *testing.M) {
+	guard, err := tmpguard.Start(hostGuardPatterns...)
+	if err != nil {
+		panic(err.Error())
+	}
 	dir, err := os.MkdirTemp("", "taskproto-records-")
 	if err != nil {
 		panic("create temp record dir: " + err.Error())
 	}
 	restore := SetLocalRecordDirForTest(dir)
+	restoreHost := SetHostPathsForTest(dir)
 	// Never ask the real IMDS from a test (spawn#1260): loopback is refused
 	// at once and is outside the hermetic recorder's proxy (#968).
 	restoreIMDS := SetIMDSBaseForTest("http://127.0.0.1:9/latest")
 	code := m.Run()
 	restoreIMDS()
+	restoreHost()
 	restore()
 	_ = os.RemoveAll(dir)
+	if guard.Stop(os.Stderr) && code == 0 {
+		code = 1
+	}
 	os.Exit(code)
+}
+
+// hostGuardPatterns are the names this package's generated scripts write in
+// /tmp or $TMPDIR with the production paths (#1771): the record files under
+// localRecordDir and the three host paths in hostpaths.go.
+var hostGuardPatterns = []string{
+	completionFileName, terminalFileName, exitCodeFileName, startedAtName, instanceName,
+	"SPAWN_COMPLETE", "spawn-provenance", "spawn-provenance/*", "spawn-docker-install.*.log",
+}
+
+// productionHostPaths gives one test the production host paths, for a test
+// that reads the generated text and never runs it.
+func productionHostPaths(t *testing.T) {
+	t.Helper()
+	t.Cleanup(setHostPaths(defaultSpawnCompletePath, defaultProvenanceRoot, defaultDockerInstallLogDir))
 }
 
 // legacyPrefix is the results prefix the generators used to DERIVE from a bucket

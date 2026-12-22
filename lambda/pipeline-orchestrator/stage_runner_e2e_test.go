@@ -18,6 +18,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/spore-host/spawn/internal/tmpguard"
 	"github.com/spore-host/spawn/pkg/pipeline"
 	"github.com/spore-host/spawn/pkg/testutil"
 )
@@ -30,12 +31,33 @@ import (
 
 var (
 	sporedOnce sync.Once
+	sporedDir  string // removed by TestMain
 	sporedBin  string
 	sporedErr  error
 	sporedOut  []byte
 )
 
-// buildSpored builds cmd/spored for the host, once per test binary.
+// TestMain removes the spored build after every test has used it (#1771).
+// The build is about 85 MB; made in a sync.Once and never removed, one machine
+// had 506 of them in $TMPDIR, 41 GB. The guard fails the binary if a
+// spored-e2e-* directory is still in its temp directory after the cleanup.
+func TestMain(m *testing.M) {
+	guard, err := tmpguard.Start("spored-e2e-*")
+	if err != nil {
+		panic(err.Error())
+	}
+	code := m.Run()
+	if sporedDir != "" {
+		_ = os.RemoveAll(sporedDir)
+	}
+	if guard.Stop(os.Stderr) && code == 0 {
+		code = 1
+	}
+	os.Exit(code)
+}
+
+// buildSpored builds cmd/spored for the host, once per test binary, into a
+// directory TestMain removes.
 func buildSpored(t *testing.T) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -47,6 +69,7 @@ func buildSpored(t *testing.T) string {
 			sporedErr = err
 			return
 		}
+		sporedDir = dir
 		sporedBin = filepath.Join(dir, "spored")
 		cmd := exec.Command("go", "build", "-o", sporedBin, "../../cmd/spored")
 		sporedOut, sporedErr = cmd.CombinedOutput()

@@ -411,7 +411,7 @@ func generateWrapper(spec *TaskSpec, resultsPrefix, region string, signalComplet
 	// worker and defeating reuse. The worker keeps pulling and drains on idle-timeout.
 	if signalComplete {
 		p("# ---- signal spored (drives on_complete + spawn status --check-complete) ----\n")
-		p("cat > /tmp/SPAWN_COMPLETE <<JSON\n")
+		p("cat > %s <<JSON\n", shWord(spawnCompletePath))
 		p("{\"status\": \"$STATE\", \"exit_code\": $rc, \"task_id\": %s}\n", jsonStr(taskID))
 		p("JSON\n\n")
 	}
@@ -473,7 +473,7 @@ func writeRecordFile(p func(string, ...interface{}), cp, onFail, value, local, d
 func writeDockerInstallStart(p func(string, ...interface{})) {
 	p("# ---- container runtime: install Docker in the background, overlapping stage-in (#1072) ----\n")
 	p("spawn_phase 'docker install start'\n")
-	p("DOCKER_INSTALL_LOG=\"${TMPDIR:-/tmp}/spawn-docker-install.$$.log\"\n")
+	p("DOCKER_INSTALL_LOG=\"%s/spawn-docker-install.$$.log\"\n", dockerInstallLogDir)
 	p("(\n")
 	p("  if ! command -v docker >/dev/null 2>&1; then\n")
 	p("    echo 'spawn: installing docker...'\n")
@@ -867,7 +867,7 @@ func writeProvenanceSetup(p func(string, ...interface{}), spec *TaskSpec, runID 
 	// SPAWN_SPORED_BIN exists for the wrapper's own execution tests; nothing sets
 	// it on an instance.
 	p("SPORED=\"${SPAWN_SPORED_BIN:-/usr/local/bin/spored}\"\n")
-	p("PROV_DIR=%s\n", shQuote("/tmp/spawn-provenance/"+safePathPart(dirID)))
+	p("PROV_DIR=%s\n", shQuote(provenanceRoot+"/"+safePathPart(dirID)))
 	p("PROV_OK=0\n")
 	p("if [ -x \"$SPORED\" ] && \"$SPORED\" provenance --help >/dev/null 2>&1 && mkdir -p \"$PROV_DIR\" 2>/dev/null; then\n")
 	p("  cat > \"$PROV_DIR/spec.json\" <<'SPAWN_PROVENANCE_SPEC'\n%s\nSPAWN_PROVENANCE_SPEC\n", provenanceSpecJSON(spec))
