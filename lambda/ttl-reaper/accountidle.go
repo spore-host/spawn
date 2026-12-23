@@ -73,14 +73,18 @@ import (
 //     credentials: a sweep or a pipeline that is not finished, or a schedule
 //     that will still fire. These are what the orchestrator Lambdas launch
 //     from, so they cover the launches no CLI marks;
-//   - calque's footprint (pkg/calquefootprint, every enabled region): any
-//     resource it classes active. calque launches through spawn pools, so its
-//     activity is spawn's. Counted only when spawn's own signals are all
-//     idle; read then, unless calque's own scope read it earlier in the run.
-//   - for the global scope, calque's lease item (tool#calque#global) when it
-//     cannot be read or observed, or is in use: a calque creator within the
-//     hour, a running `calque teardown`, a hold. calque creates its roles
-//     with spawn's IAM (the cross-tool hold, calque#254; accountidle_reap.go).
+//   - calque's activity: any resource its footprint (pkg/calquefootprint,
+//     every enabled region) classes active, a listing it could not make, and,
+//     when calque has a lease item (tool#calque#global), a live instance under
+//     one of its instance profiles, or the item itself in use (a calque
+//     creator within the hour, a running `calque teardown`, a hold) or
+//     unreadable. calque launches through spawn pools, so its activity is
+//     spawn's, for every scope. Counted only when spawn's own signals are all
+//     idle; read then, unless calque's own scope judged it earlier in the
+//     run, which reads no footprint for an item in use or unreadable. The
+//     re-check after spawn's global claim reads calque's item again: calque
+//     creates its roles with spawn's IAM (the cross-tool hold, calque#254;
+//     accountidle_reap.go).
 //
 // The global scope (IAM) is active when any scanned region is, or when a
 // spawn instance is live in any region enabled in the account, scanned or
@@ -165,8 +169,10 @@ import (
 // (lifecycle SetIdleIfUnchanged: its own idle Observe is that write). Only
 // reap finishes a lease (Lease.Finish) or closes a table
 // (CloseTableIfEmpty). calque's item, when it exists, is written in either
-// mode (calque#254): its Observe on every run and, once it is due, the
-// claim and, in report mode, the release; only calque's reap finishes it.
+// mode (calque#254): its Observe on a run that read calque's activity
+// whole and, in report mode, once it is due, an active Observe that
+// restarts its grace (no lease). Only calque's reap claims it, and only that
+// reap finishes it.
 //
 // # Held plans (spawn#1684)
 //
@@ -774,17 +780,15 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 	}
 	// calque's scope first, on its own item (calque#254, accountidle_reap.go):
 	// its turn, when due, ends before any of spawn's leases is claimed, and
-	// before spawn's footprint is read. An item that cannot be read, or is
-	// in use, holds spawn's global scope (the cross-tool hold).
+	// before spawn's footprint is read. What it found of calque's activity
+	// is the verdict's calque signal: an item that cannot be read, or is in
+	// use, counts as calque active, for every scope (the cross-tool hold).
 	cq := r.calqueScope(ctx, acct, grace, now, sum)
 	var calqueSeen *string
 	if cq.read {
 		calqueSeen = &cq.footprint
 	}
 	v := r.accountVerdict(ctx, acct, infra.get(ctx), now, calqueSeen)
-	if cq.hold != "" {
-		v.add(lifecycle.ScopeGlobal, "calque: "+cq.hold)
-	}
 	scopes := append(append([]string{}, r.regions...), lifecycle.ScopeGlobal)
 
 	// First every scope's observation, then the claims: the self-hosted

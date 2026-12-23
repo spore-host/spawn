@@ -977,10 +977,11 @@ type Summary struct {
 	AccountIdleFailed     int `json:"account_idle_failed"`
 	AccountIdleFinished   int `json:"account_idle_finished"`
 	// calque's scope, judged on its own lease item each run (calque#254):
-	// Active counts an item in use or a footprint active, Waiting one idle
-	// within the grace, LeaseUnavailable one that could not be read or
-	// observed (it holds spawn's global scope), and Reported the turns run
-	// in report mode, with WouldDelete their deletable rows.
+	// Active counts calque active (its item in use, or its footprint or
+	// workers active or not read whole), Waiting an item idle within the
+	// grace, LeaseUnavailable one that could not be read or observed (calque
+	// counted active, for every scope), and Reported the turns run in report
+	// mode, which take no lease, with WouldDelete their deletable rows.
 	CalqueIdleActive           int `json:"calque_idle_active"`
 	CalqueIdleWaiting          int `json:"calque_idle_waiting"`
 	CalqueIdleLeaseUnavailable int `json:"calque_idle_lease_unavailable"`
@@ -988,8 +989,8 @@ type Summary struct {
 	CalqueIdleWouldDelete      int `json:"calque_idle_would_delete"`
 	// The same as spawn's for calque's teardown (calque#229,
 	// REAPER_CALQUE_IDLE=reap), on calque's own turn or on spawn's global
-	// scope's: Claimed counts its leases claimed (in report mode too),
-	// Reaped its plans run.
+	// scope's: Claimed counts its leases claimed (reap mode only), Reaped
+	// its plans run.
 	CalqueIdleClaimed    int `json:"calque_idle_claimed"`
 	CalqueIdleReaped     int `json:"calque_idle_reaped"`
 	CalqueIdleDeleted    int `json:"calque_idle_deleted"`

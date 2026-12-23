@@ -65,8 +65,14 @@ type idleEC2 struct {
 	// managedErr fails only the spawn:managed instance query, so that one
 	// signal is tested alone.
 	managedErr error
-	regions    []string
-	calls      int
+	// calqueWorkers answers the query for instances under calque's
+	// instance profiles (calqueWorkers), and calqueWorkersErr fails it;
+	// profiles are the profile ARNs it last asked for.
+	calqueWorkers    int
+	calqueWorkersErr error
+	profiles         []string
+	regions          []string
+	calls            int
 }
 
 func (e *idleEC2) DescribeInstances(_ context.Context, in *ec2.DescribeInstancesInput, _ ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
@@ -88,6 +94,12 @@ func (e *idleEC2) DescribeInstances(_ context.Context, in *ec2.DescribeInstances
 			if len(f.Values) == 1 && f.Values[0] == egressProxyTag {
 				n = e.egress
 			}
+		case "iam-instance-profile.arn":
+			if e.calqueWorkersErr != nil {
+				return nil, e.calqueWorkersErr
+			}
+			e.profiles = append([]string(nil), f.Values...)
+			n = e.calqueWorkers
 		}
 	}
 	var insts []ec2types.Instance
@@ -259,8 +271,11 @@ type idleWorld struct {
 	// beforeClaim, when set, runs right before each lease claim's
 	// conditional write, with the item's key (tool#<tool>#<scope>).
 	beforeClaim func(key string)
-	calque      *calquefootprint.Footprint
-	calqErr     error
+	// beforeGet, when set, runs right before each read of an item, with its
+	// key.
+	beforeGet func(key string)
+	calque    *calquefootprint.Footprint
+	calqErr   error
 	// calqueDeleter is calque's deleter in reap mode (spawn#1657).
 	calqueDeleter *recordingDeleter
 	r             *reaper
@@ -334,6 +349,13 @@ type leaseTable struct {
 var errLeaseDenied = errors.New("AccessDeniedException: not authorized to perform dynamodb:GetItem")
 
 func (t leaseTable) GetItem(ctx context.Context, in *dynamodb.GetItemInput, o ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	if t.w.beforeGet != nil {
+		for _, v := range in.Key {
+			if k, ok := v.(*ddbtypes.AttributeValueMemberS); ok {
+				t.w.beforeGet(k.Value)
+			}
+		}
+	}
 	for _, v := range in.Key {
 		if k, ok := v.(*ddbtypes.AttributeValueMemberS); ok && (t.w.unreadable[k.Value[strings.LastIndex(k.Value, "#")+1:]] || t.w.unreadableKeys[k.Value]) {
 			return nil, errLeaseDenied
