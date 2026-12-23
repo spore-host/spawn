@@ -7,6 +7,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The reaper judges calque's scope on calque's own lease item, on every
+  run** (spore-host/calque#254). Before, calque's turn ran only on spawn's
+  `global` scope's turn, and calque's item, `tool#calque#global` in
+  us-east-1, was recorded idle only then. So calque's 24 h grace started on
+  that turn: an account where only calque ran (spawn's `global` scope never
+  due) was never reaped, and with spawn present calque was reaped about two
+  `global` turns after it went quiet, about 48 h (in the dev account on
+  2026-12-23, `idle for 0s of the 24h0m0s grace` three days after calque's
+  last activity). Now:
+  - Each run, before spawn's scopes, and whether spawn's `global` scope is
+    due or marked or not, the sweep reads calque's item. One that cannot
+    be read, or is in use as read (a calque creator within the hour, a
+    running `calque teardown`, a hold), counts as calque active, and
+    nothing else is read or written for it: calque's footprint is not
+    inventoried, and no observation can take a running teardown's lease.
+  - Otherwise calque's activity is read: its footprint, and its workers,
+    the live instances in every enabled region under one of calque's
+    instance profiles, asked about 200 to a query (the footprint lists
+    only instances tagged `calque:managed=true`, which a worker scaled up
+    before calque#227 is not).
+  - A reading that finds calque active, and one not made whole (the
+    footprint unread or incomplete, the workers not listed), counts as
+    calque active and restarts calque's grace. The item is recorded ACTIVE
+    with its idleSince removed, but only as the run read it before the
+    footprint (libs `lifecycle.ActivateIfUnchanged`). That write takes no
+    lease and never removes a live one, so a `calque teardown` that
+    claimed the item while the reaper read keeps its lease. So calque is
+    never reaped within a grace of a reading that saw it active, or could
+    not see all of it.
+  - A whole reading that finds calque idle is observed as spawn's scopes
+    are (an idle `ObserveDetail`, conditional on the epoch read): IDLE,
+    with idleSince set once. An observation that made the item again (a
+    `calque teardown` finished it since the read) is undone, the table
+    with it if the observation made that. Only an item exactly as that
+    observation makes it is removed: one a calque creator marked in
+    between is left, the creator's, and counts as calque active.
+  - Once the item has been idle past the grace, under
+    `REAPER_CALQUE_IDLE=reap` (confirmed, and not a dry run) calque's turn
+    claims it exactly as judged and with the grace, reads the footprint
+    and workers again, and reaps, fenced by calque's own lease. It is not
+    claimed with no way to delete calque's footprint. Under `report` no
+    lease is taken: calque's rows are logged, and the grace restarts on
+    the item as read again then (`ActivateIfUnchanged`), unless the item
+    is in use, changed or gone since; a grace whose write fails counts as
+    an error, and the next run reports again. So calque is reaped a grace after the first run that saw it
+    idle, and a report never leaves the item due.
+  - calque's turn ends before any of spawn's leases is claimed, so the
+    reaper never holds both, and spawn's footprint is read after calque's
+    deletes. spawn's `global` turn then neither runs nor reports calque
+    again in that run. Nothing of spawn's is planned on calque's behalf.
+  - calque's activity as its scope judged it, its item in use or
+    unreadable included, counts for every one of spawn's scopes, and
+    calque's item is read again at the re-check after spawn's global
+    claim: calque creates its worker roles with spawn's IAM. Before,
+    spawn's plans ran while calque's item was in use. A calque claim that
+    fails keeps spawn's `global` lease released, not finished.
+  - With no calque item (a calque older than calque#253 marks none),
+    calque's turn still comes on spawn's `global` turn, as before, and now
+    also re-reads calque's workers under its claim.
+  - A calque finish that leaves no tool's item in the us-east-1 lifecycle
+    table closes it, as spawn's do.
+  - New summary fields: `calque_idle_active`, `_waiting`,
+    `_lease_unavailable`, `_reported` and `_would_delete`. Report mode's
+    lines for an account with no calque item are unchanged byte for byte.
+  - No IAM, template or environment change: calque's item is on the lease
+    table, and its workers are read with `ec2:DescribeInstances`, both of
+    which the member role is already granted.
+  - The reaper now requires libs v0.62.0 and calque v0.10.0 (the root
+    module requires libs v0.62.0 too).
+
 ## [0.182.0] - 2026-12-22
 
 ### Fixed

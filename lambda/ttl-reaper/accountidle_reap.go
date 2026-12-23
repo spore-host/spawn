@@ -6,14 +6,19 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/spore-host/calque/pkg/calquefootprint"
 	"github.com/spore-host/libs/footprint"
 	"github.com/spore-host/libs/lifecycle"
 
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
+	"github.com/spore-host/spawn/pkg/instancerole"
 	"github.com/spore-host/spawn/pkg/leasejudge"
 	"github.com/spore-host/spawn/pkg/reaperconfig"
 	"github.com/spore-host/spawn/pkg/teardown"
@@ -97,33 +102,130 @@ import (
 // The global scope is finished only when calque's turn (below) neither left
 // nor deleted anything, and, while REAPER_CALQUE_IDLE is report, only when
 // calque has nothing deletable: a finished global scope is never judged again
-// until a spawn creator marks it, and what calque left would wait for that.
-// When calque deleted something, spawn's global plan, read before that
-// delete, may have kept what calque's resources held (a spored policy still
-// attached to a calque role); the lease is released, not finished, so the
-// next run plans it again.
+// until a spawn creator marks it, and what calque left would wait for that,
+// as would a spored policy a calque role still holds. When calque deleted
+// something in the run, spawn's global plan may have kept what calque's
+// resources held (a spored policy still attached to a calque role): on
+// spawn's global turn its footprint was read before that delete, and when
+// calque's own turn ran first, IAM may still list the role. The lease is
+// released, not finished, so the next run plans it again.
 //
-// # calque (REAPER_CALQUE_IDLE=reap, calque#229)
+// # calque (REAPER_CALQUE_IDLE, calque#229, calque#254)
 //
 // calque launches through spawn's pools, and its activity is part of the
-// global verdict (accountVerdict). Its teardown runs only on the global
-// scope's turn, while the reaper holds spawn's global lease, after the
-// re-check that found the account still idle, and only when the global plan
-// is not held. It runs before spawn's global plan: calque's roles hold
-// spawn's managed policies, which spawn's plan deletes only once nothing
-// holds them. So an account where spawn's global scope was never marked
-// (calque used there, spawn's own creators never) is skipped as unmarked,
-// and calque's footprint in it is never reaped; that is left to a follow-up.
+// global verdict (accountVerdict). Its own scope is its one lease item,
+// tool#calque#global in us-east-1: the item calque's creators mark
+// (calque#253) and `calque teardown --mode reap` claims. Each run judges that
+// item on its own (calqueScope), before any of spawn's scopes, whether or
+// not spawn's global scope is due, or marked at all:
 //
-// calque's footprint (calquefootprint.Inventory over every enabled region) is
-// read afresh. With nothing deletable in it, and no calque lease item, the
-// turn ends there: the lease table is not written for a tool that left
-// nothing. Otherwise calque's own lease (tool calque, scope global, in
-// us-east-1: the item `calque teardown --mode reap` claims) is observed idle
-// and claimed exactly as observed (ClaimIfUnchanged). A live lease on it (a
-// `calque teardown` running), a hold, a creator's mark within the last hour,
-// or an item that was there before and has not been idle for the grace,
-// refuses the turn.
+//   - No item: no calque creator has marked it (a calque older than
+//     calque#253, or none ran here). It is not judged on its own, and
+//     calque's turn comes on spawn's global turn, as before (below).
+//   - An item that cannot be read counts as calque active, and so does one
+//     in use as read, by the timed rules (pkg/leasejudge): a creator's mark
+//     or MarkActive within the hour, a hold, a live lease (a `calque
+//     teardown` running). Nothing else is read for it, calque's footprint
+//     included, and nothing is written: no observation takes a running
+//     teardown's lease.
+//   - Otherwise calque's activity is read: its footprint
+//     (calquefootprint.Inventory over every enabled region), and its
+//     workers, the live instances in every enabled region under one of the
+//     instance profiles the footprint lists, 200 profiles to a query
+//     (calqueWorkers: the footprint lists only instances tagged
+//     calque:managed=true, which a worker scaled up before calque#227 is
+//     not).
+//   - A reading that finds calque active, and one not made whole (a
+//     footprint not read whole, workers not listed: counted active, as
+//     calque's own listings fail on what a teardown deletes), restart
+//     calque's grace, as a creator's mark does: the item is recorded ACTIVE,
+//     its idleSince removed, on the item as this run read it, before its
+//     footprint (lifecycle ActivateIfUnchanged, activateCalque). That write
+//     takes no lease and never removes a live one: an item changed since
+//     the read (a `calque teardown` that claimed it while the reaper read, a
+//     creator's mark) is left as it is, and calque counts in use for the
+//     run; one whose write fails counts as calque active too.
+//   - A reading made whole that finds calque idle is recorded as spawn's
+//     scopes' are (an idle lifecycle ObserveDetail, conditional on the epoch
+//     it read, so a creator that marked in between wins, and leaving a
+//     leased or marked item alone): IDLE, with idleSince set by the first
+//     idle observation since the last activation. An observation that made
+//     the item again (a calque teardown finished it since the read) is
+//     undone, the table too if it made that (undoCalqueObservation), and
+//     nothing is claimed; but only an item exactly as that observation
+//     makes it, with no epoch, pulse, mark or hold. The observation reads
+//     the item back after its write, so a creator that marked in between is
+//     in what it returns, and that item is left, the creator's fence. An
+//     item left so, and an observation that fails, count as calque active.
+//   - The item as observed is judged by the timed rules: in use (an idle
+//     observation leaves a leased or marked item alone), idle for less than
+//     the grace, or due.
+//
+// A due item is calque's turn. Under REAPER_CALQUE_IDLE=reap (confirmed, and
+// not a dry run) it is claimed with ClaimIfUnchanged on exactly the item
+// judged, and the grace, so the stored idleSince must be past the grace too;
+// with no way to delete calque's footprint (no deleter) it is not claimed.
+// Under the claim the footprint and the workers are read once more, and
+// anything active in them, or a listing that failed, releases the claim.
+// Then the plan runs in reap mode (reapCalqueClaimed, below) and the lease
+// ends by the same rule as spawn's; a finish closes the us-east-1 table if
+// no tool's item is left in it. Otherwise (report) no lease is taken:
+// calque's rows, as this run read them, are logged, and its grace restarts
+// (restartCalqueGrace), on the item as read again then (lifecycle
+// ActivateIfUnchanged, which takes no lease): an item in use, changed or
+// gone since is left as it is. So an idle calque is reported once per
+// grace, as spawn is, and a report never leaves the item due: a reap
+// switched on after it waits a grace from the report. A grace whose write
+// fails is an error (Summary.Errors), and the next run reports again;
+// nothing is left claimed.
+//
+// So calque's grace counts from the first run that saw calque idle, in an
+// account where spawn runs as in one where only calque does, and calque is
+// reaped a grace after that. Before calque#254 its item was observed idle
+// only on spawn's global turn, so its grace started there: about 48 h
+// after calque went quiet when spawn was present, and never in an account
+// where spawn's global scope was never marked.
+//
+// What calque's turn reads of the account. Only calque's own signals: not
+// spawn's infra sweeps, pipelines and schedules, spawn's pool queues or
+// FSx, which calque does not use (it launches through spawn/pkg/aws and
+// taskcohort, mounts EFS, and keeps its own queues), and not spawn's
+// instances as such: calque's workers are what of them is calque's, read
+// by tag (the footprint) and by instance profile (calqueWorkers).
+//
+// The order. calque's scope is judged, and its turn run, before spawn's
+// scopes are: calque's lease has ended before spawn's global lease is
+// claimed, so the reaper never holds both, and spawn's footprint, read at
+// spawn's first claim, is read after calque's deletes, so a calque role it
+// deleted no longer holds spawn's managed policies there. spawn's global
+// turn then neither runs calque's turn nor reports calque again in that run;
+// it ends its lease by what calque's turn left (as below). Nothing of spawn's
+// is planned on calque's behalf: calque's plan is calque's footprint under
+// calque's patterns alone (calquefootprint.Patterns), and spawn's footprint
+// is not read for it.
+//
+// The cross-tool hold. calque creates its worker roles with spawn's IAM
+// helper, which attaches spawn's spored-baseline-policy (calque
+// internal/pool). calque's activity as its scope was judged (its item in use
+// or unreadable included) counts for every one of spawn's scopes, the global
+// one with them, and calque's item is read again in the re-check after
+// spawn's global claim, for a calque creator that marked in between.
+//
+// calque's turn on spawn's global turn (no item). With no calque item at
+// this run's read, calque's turn runs only on the global scope's turn, while
+// the reaper holds spawn's global lease, after the re-check that found the
+// account still idle, only when the global plan is not held, and before
+// spawn's global plan: calque's roles hold spawn's managed policies, which
+// spawn's plan deletes only once nothing holds them (reapCalque). calque's
+// footprint is read afresh. With nothing deletable in it, and still no
+// calque lease item, the turn ends there: the lease table is not written for
+// a tool that left nothing. Otherwise calque's item is observed idle and
+// claimed exactly as observed (ClaimIfUnchanged); one a creator made since
+// this run's first read is judged as above, and its grace refuses the turn.
+// Under report, calque's rows are logged with spawn's global plan
+// (reportCalque) and nothing is written. So an account where neither
+// calque's item nor spawn's global scope was ever marked is not reaped:
+// nothing would fence a launch there.
 //
 // The fence. From calque#253, calque's creators mark tool#calque#global
 // before every create, submit, scale-up and launch (lifecycle MarkActive:
@@ -132,23 +234,23 @@ import (
 // waits for it and then refuses. That fence holds only for users who can
 // write the lifecycle table (spawn-user-lifecycle); without it calque is as
 // unfenced as spawn is. A calque from before calque#253 marks nothing: then
-// no item exists until this run's Observe makes one, which is claimed at once
-// (grace 0, as lifecycle ClaimIfUnchanged allows a caller that has just
-// recorded it idle), and what fences such a launch is reading calque's
-// resources: active at the verdict (the global scope's grace, which every
-// calque resource's activity restarts, and calque's own rule that a resource
-// younger than calquefootprint.Grace is active), at the re-read under the
-// claim, and in calque's deleter right before each delete. Only a launch
-// that starts after that last read is not seen.
+// no item exists until the turn on spawn's global turn makes one, which is
+// claimed at once (grace 0, as lifecycle ClaimIfUnchanged allows a caller
+// that has just recorded it idle), and what fences such a launch is reading
+// calque's resources: active at the verdict (the global scope's grace, which
+// every calque resource's activity restarts, and calque's own rule that a
+// resource younger than calquefootprint.Grace is active), at the re-read
+// under the claim, and in calque's deleter right before each delete. Only a
+// launch that starts after that last read is not seen.
 //
-// Under the claim the footprint is read once more, and anything active in
-// it, or a listing that failed, releases the claim. The plan
-// (calquefootprint.Patterns) runs in ModeReap with
-// calquefootprint.NewAccountDeleter, which re-reads each queue, instance
-// profile, role and security group right before its delete, refuses one in
-// use, and has no S3 deleter: calque's S3 objects are left to `calque
-// teardown --bucket`. calque's lease ends as spawn's does, by the same rule,
-// before the global scope's; the table is closed only after the global
+// The reap. The plan (calquefootprint.Patterns) runs in ModeReap under
+// calque's claimed lease, which footprint.Execute heartbeats (Lease.Step,
+// by its token) before each delete, with calquefootprint.NewAccountDeleter,
+// which re-reads each queue, instance profile, role and security group
+// right before its delete, refuses one in use, and has no S3 deleter:
+// calque's S3 objects are left to `calque teardown --bucket`. calque's lease
+// ends as spawn's does, by the same rule. On spawn's global turn it ends
+// before the global scope's, and the table is closed only after the global
 // scope's own finish.
 //
 // What calque's teardown never deletes: its instances (refused: spawn's
@@ -517,10 +619,11 @@ func (r *reaper) endLease(ctx context.Context, acct account, tool, scope string,
 	}
 }
 
-// reapCalque is calque's turn (see calque above): its teardown, under its own
-// lease, while the sweep holds spawn's global one. It returns what it left
-// for a later teardown ("" for nothing), and how many resources it deleted:
-// either keeps spawn's global lease from being finished.
+// reapCalque is calque's turn on spawn's global turn (see calque above), for
+// an account in which calqueScope found no calque item: its teardown, under
+// its own lease, while the sweep holds spawn's global one. It returns what it
+// left for a later teardown ("" for nothing), and how many resources it
+// deleted: either keeps spawn's global lease from being finished.
 func (r *reaper) reapCalque(ctx context.Context, acct account, grace time.Duration, now time.Time, sum *Summary) (string, int) {
 	left := func(format string, a ...any) (string, int) {
 		why := fmt.Sprintf(format, a...)
@@ -537,12 +640,7 @@ func (r *reaper) reapCalque(ctx context.Context, acct account, grace time.Durati
 	if len(fp.Incomplete) > 0 {
 		return left("footprint incomplete, listings failed: %s; not reaped", strings.Join(fp.Incomplete, ", "))
 	}
-	deletable := 0
-	for _, res := range fp.Report.Resources {
-		if res.Deletable {
-			deletable++
-		}
-	}
+	deletable := calqueDeletable(fp)
 	tool := calquefootprint.Tool
 	_, exists, err := acct.lease.Get(ctx, tool, lifecycle.ScopeGlobal)
 	if err != nil {
@@ -581,7 +679,7 @@ func (r *reaper) reapCalque(ctx context.Context, acct account, grace time.Durati
 
 // reapCalqueClaimed runs calque's plan once its lease is claimed, and says
 // how the lease ends, what it left ("" for nothing) and how many resources
-// it deleted.
+// it deleted. Its callers claim only with acct.calqueReaperFor set.
 func (r *reaper) reapCalqueClaimed(ctx context.Context, acct account, lease *lifecycle.Lease, now time.Time, sum *Summary) (leaseEnd, string, int) {
 	left := func(format string, a ...any) (leaseEnd, string, int) {
 		why := fmt.Sprintf(format, a...)
@@ -595,6 +693,9 @@ func (r *reaper) reapCalqueClaimed(ctx context.Context, acct account, lease *lif
 		return left("footprint not read after the claim: %v; released", err)
 	}
 	if why := calqueActiveIn(fp); why != "" {
+		return left("active again after the claim (%s); released", why)
+	}
+	if why, _ := r.calqueWorkers(ctx, acct, fp); why != "" {
 		return left("active again after the claim (%s); released", why)
 	}
 	deleter, err := acct.calqueReaperFor(ctx, now)
@@ -639,4 +740,349 @@ func (r *reaper) reapCalqueClaimed(ctx context.Context, acct account, lease *lif
 		return end, fmt.Sprintf("calque: %d of its resources are left for now", t.leftForNow), t.deleted
 	}
 	return end, "", t.deleted
+}
+
+// calqueJudgment is calque's scope as one run judged it on its own item
+// (calqueScope; see calque above).
+type calqueJudgment struct {
+	// judged: calque's item was there, or could not be read, at this run's
+	// read. spawn's global turn then neither runs calque's turn nor reports
+	// calque in this run.
+	judged bool
+	// read: calque's activity was judged this run, and footprint is why
+	// calque is active ("" for idle): its footprint or workers, or its item
+	// in use or unreadable. The verdict counts it for every scope rather
+	// than reading calque's footprint again.
+	read      bool
+	footprint string
+	// left is what calque leaves for a later teardown ("" for nothing), and
+	// deleted how many resources its turn deleted: spawn's global lease ends
+	// by both, as by reapCalque's.
+	left    string
+	deleted int
+}
+
+// calqueScope judges calque's scope on its own lease item, and runs calque's
+// turn when it is due (see calque above). It is run once per account and
+// run, before spawn's scopes are judged.
+func (r *reaper) calqueScope(ctx context.Context, acct account, grace time.Duration, now time.Time, sum *Summary) calqueJudgment {
+	var j calqueJudgment
+	if acct.calqueFor == nil {
+		return j
+	}
+	say := func(format string, a ...any) string {
+		why := fmt.Sprintf(format, a...)
+		log.Printf("account-idle: account=%s tool=calque: %s", acct.accountID, why)
+		return why
+	}
+	// active counts calque active, for why, and logs the line spawn's
+	// global lease ends by.
+	active := func(why, format string, a ...any) calqueJudgment {
+		j.read, j.footprint = true, why
+		j.left = "calque: " + say(format, a...)
+		return j
+	}
+	tool := calquefootprint.Tool
+	it, exists, err := acct.lease.Get(ctx, tool, lifecycle.ScopeGlobal)
+	switch {
+	case err != nil:
+		sum.CalqueIdleLeaseUnavailable++
+		j.judged = true
+		return active(fmt.Sprintf("its lease could not be read (%s): %v", classifyScanError(err), err),
+			"lease unavailable (%s): %v; counted active, nothing read or claimed", classifyScanError(err), err)
+	case !exists:
+		// No calque creator has marked it: calque's turn is on spawn's
+		// global turn (reapCalque, reportCalque).
+		return j
+	}
+	j.judged = true
+	// In use as read (a creator within the hour, a hold, a live lease: a
+	// `calque teardown` running): calque is active, and nothing is read or
+	// written. Its footprint is not inventoried, and no observation is made
+	// that could take a running teardown's lease.
+	if why := leasejudge.WhyInUse(acct.lease, it); why != "" {
+		sum.CalqueIdleActive++
+		return active("its lease is in use: "+why, "in use by its lease: %s; not read or reaped", why)
+	}
+	fp, why, known := r.readCalqueActivity(ctx, acct, now)
+	if !known || why != "" {
+		// Active, or a reading not whole (a footprint not read whole, workers
+		// not listed: counted active, as calque's own listings fail on what
+		// a teardown deletes). Either restarts calque's grace, as a
+		// creator's mark does, on the item as read above: a teardown that
+		// claimed it since keeps its lease (activateCalque).
+		counted := ""
+		if !known {
+			counted = "counted active, "
+		}
+		return active(why, "active: %s; %s%s", why, counted, r.activateCalque(ctx, acct, it, sum))
+	}
+	// An idle reading, made whole: recorded as spawn's are, idleSince set by
+	// the first idle observation since the last activation. An idle
+	// observation leaves a leased or marked item alone.
+	o, err := acct.lease.ObserveDetail(ctx, tool, lifecycle.ScopeGlobal, false)
+	if o.MadeItem {
+		// The item was gone at the write: a calque teardown finished since
+		// the read above, and this observation made it again.
+		what, removed := r.undoCalqueObservation(ctx, acct, o, err)
+		if !removed {
+			// Left: the observation failed, a creator marked it since, or
+			// it could not be removed. Its state is not known idle.
+			sum.CalqueIdleActive++
+			return active("its item was made again since this run read it, and is left: "+what,
+				"its item was finished since this run read it: %s; counted active, nothing claimed", what)
+		}
+		j.read, j.footprint = true, ""
+		j.left = "calque: " + say("its item was finished since this run read it: %s; nothing claimed", what)
+		return j
+	}
+	if err != nil {
+		sum.CalqueIdleLeaseUnavailable++
+		return active(fmt.Sprintf("its lease could not be observed (%s): %v", classifyScanError(err), err),
+			"lease unavailable, observe failed (%s): %v; counted active, nothing claimed", classifyScanError(err), err)
+	}
+	j.read, j.footprint = true, ""
+	observed := o.Item
+	if inUse := leasejudge.WhyInUse(acct.lease, observed); inUse != "" {
+		// In use since the read above: the idle observation left it alone.
+		sum.CalqueIdleActive++
+		return active("its lease is in use: "+inUse, "in use by its lease: %s; not reaped", inUse)
+	}
+	if idle := leasejudge.IdleFor(acct.lease, observed, now); idle < grace {
+		sum.CalqueIdleWaiting++
+		w := say("its lease has been idle for %s of the %s grace; not reaped", idle.Round(time.Minute), grace)
+		if calqueDeletable(fp) > 0 {
+			j.left = "calque: " + w
+		}
+		return j
+	}
+	if !r.calqueReaps() {
+		// Report takes no lease: calque's rows, as this run read them, are
+		// logged, and its grace starts over.
+		would := logCalqueReport(acct, fp)
+		sum.CalqueIdleReported++
+		sum.CalqueIdleWouldDelete += would
+		j.left = calqueReportLeft(would)
+		r.restartCalqueGrace(ctx, acct, sum)
+		return j
+	}
+	if acct.calqueReaperFor == nil {
+		j.left = "calque: " + say("no way to delete calque's footprint here; not claimed")
+		return j
+	}
+	// Due: claimed exactly as judged, and with the grace, so the stored
+	// idleSince, which every activation removes, must be past it too.
+	lease, err := acct.lease.ClaimIfUnchanged(ctx, tool, lifecycle.ScopeGlobal, grace, lifecycle.ExpectOf(observed, true))
+	if err != nil {
+		j.left = "calque: " + say("not claimed: %v", err)
+		return j
+	}
+	sum.CalqueIdleClaimed++
+	// The turn reads the footprint again, and a reap changes it: the
+	// verdict reads it afresh.
+	j.read, j.footprint = false, ""
+	var end leaseEnd
+	end, j.left, j.deleted = r.reapCalqueClaimed(ctx, acct, lease, now, sum)
+	// The table may close: no lease of spawn's is held in it now, and
+	// CloseTableIfEmpty keeps it while any tool's item is left.
+	r.endLease(ctx, acct, string(tool), lifecycle.ScopeGlobal, lease, end, true, sum)
+	return j
+}
+
+// readCalqueActivity reads calque's activity now, its footprint and its
+// workers (calqueWorkers). It says why calque is active ("" for idle), and
+// whether that is known: not when the footprint could not be read whole
+// (calquefootprint classes what it could not see active) or the workers
+// could not be listed.
+func (r *reaper) readCalqueActivity(ctx context.Context, acct account, now time.Time) (*calquefootprint.Footprint, string, bool) {
+	fp, why := readCalque(ctx, acct, now)
+	if fp == nil || len(fp.Incomplete) > 0 {
+		return fp, why, false
+	}
+	if why != "" {
+		return fp, why, true
+	}
+	why, known := r.calqueWorkers(ctx, acct, fp)
+	return fp, why, known
+}
+
+// filterValuesMax is the most values calqueWorkers puts in one EC2 filter,
+// within EC2's cap on a filter's values: an account with more of calque's
+// instance profiles is asked about them 200 at a time.
+const filterValuesMax = 200
+
+// calqueWorkers is why calque's workers make it active ("" for none), and
+// whether that is known: the live instances, in every region enabled in the
+// account, running under an instance profile fp lists. calquefootprint lists
+// only the instances tagged calque:managed=true, as their workers' queues
+// are judged, and a worker scaled up before calque#227 is not tagged so; its
+// profile is calque's all the same. (calque's deleter re-reads a profile's
+// and a role's users by profile right before deleting either.)
+func (r *reaper) calqueWorkers(ctx context.Context, acct account, fp *calquefootprint.Footprint) (string, bool) {
+	var profiles []string
+	for _, res := range fp.Report.Resources {
+		if res.Type == calquefootprint.TypeInstanceProfile && res.ARN != "" {
+			profiles = append(profiles, res.ARN)
+		}
+	}
+	if len(profiles) == 0 {
+		return "", true
+	}
+	sort.Strings(profiles)
+	if acct.regionsFor == nil {
+		return "no way to list the account's enabled regions, so calque's workers are unknown", false
+	}
+	enabled, err := instancerole.EnabledRegions(ctx, acct.regionsFor(), r.regions...)
+	if err != nil {
+		return "the account's enabled regions could not be listed, so calque's workers are unknown: " + err.Error(), false
+	}
+	var why []string
+	for _, region := range enabled {
+		n := 0
+		for chunk := range slices.Chunk(profiles, filterValuesMax) {
+			c, err := countInstances(ctx, acct.ec2For(region), []ec2types.Filter{
+				{Name: aws.String("instance-state-name"), Values: liveInstanceStates},
+				{Name: aws.String("iam-instance-profile.arn"), Values: chunk},
+			})
+			if err != nil {
+				return fmt.Sprintf("the instances in %s could not be listed, so calque's workers are unknown: %v", region, err), false
+			}
+			n += c
+		}
+		if n > 0 {
+			why = append(why, fmt.Sprintf("%s: %d live instance(s) run under calque's instance profiles", region, n))
+		}
+	}
+	return strings.Join(why, "; "), true
+}
+
+// activateCalque records calque ACTIVE on its item as it was read, it
+// (lifecycle ActivateIfUnchanged), so calque's grace starts over, and says
+// what it did. It takes no lease, and never takes or removes a live one: an
+// item changed since the read (a `calque teardown` that claimed it, a
+// creator's mark, which restarts the grace itself) is left as it is, and so
+// is one whose write fails. calque counts active for this run either way: a
+// write that fails is counted as its lease unavailable, any other outcome as
+// active.
+func (r *reaper) activateCalque(ctx context.Context, acct account, it lifecycle.Item, sum *Summary) string {
+	err := acct.lease.ActivateIfUnchanged(ctx, calquefootprint.Tool, lifecycle.ScopeGlobal, lifecycle.ExpectOf(it, true))
+	switch {
+	case err == nil:
+		sum.CalqueIdleActive++
+		return "its grace starts over"
+	case errors.Is(err, lifecycle.ErrChanged):
+		sum.CalqueIdleActive++
+		return fmt.Sprintf("its item changed since this run read it (%v), so it counts in use and nothing is written", err)
+	}
+	sum.CalqueIdleLeaseUnavailable++
+	return fmt.Sprintf("its grace was not restarted (%s): %v; nothing is written", classifyScanError(err), err)
+}
+
+// restartCalqueGrace records calque ACTIVE once its report is logged, on its
+// item as read here (lifecycle ActivateIfUnchanged, which takes no lease):
+// its grace starts over, so an idle calque is reported once per grace, and a
+// reap switched on after a report waits a grace from it. An item in use
+// since its judgment, or changed since this read (a creator's mark restarts
+// the grace itself, and a teardown's lease is never taken), is left as it
+// is, and so is one gone since. One whose write fails is an error, and is
+// reported again on the next run.
+func (r *reaper) restartCalqueGrace(ctx context.Context, acct account, sum *Summary) {
+	say := func(format string, a ...any) {
+		log.Printf("account-idle: account=%s tool=calque: %s", acct.accountID, fmt.Sprintf(format, a...))
+	}
+	tool := calquefootprint.Tool
+	it, exists, err := acct.lease.Get(ctx, tool, lifecycle.ScopeGlobal)
+	switch {
+	case err != nil:
+		sum.Errors++
+		say("reported, but its grace was not restarted: its lease could not be read (%s): %v; it is reported again on the next run", classifyScanError(err), err)
+		return
+	case !exists:
+		say("reported; its item is gone since (a calque teardown finished), so no grace is restarted")
+		return
+	}
+	if why := leasejudge.WhyInUse(acct.lease, it); why != "" {
+		say("reported; in use since (%s), so its grace is not restarted here", why)
+		return
+	}
+	switch err := acct.lease.ActivateIfUnchanged(ctx, tool, lifecycle.ScopeGlobal, lifecycle.ExpectOf(it, true)); {
+	case err == nil:
+		say("reported; its grace starts over")
+	case errors.Is(err, lifecycle.ErrChanged):
+		say("reported; its item changed since (%v), so its grace is not restarted here: it is judged again on the next run", err)
+	default:
+		sum.Errors++
+		say("reported, but its grace was not restarted (%s): %v; it is reported again on the next run", classifyScanError(err), err)
+	}
+}
+
+// undoCalqueObservation removes what an idle observation of calque's item
+// made (lifecycle ObserveDetail) when the item was gone at its write: a
+// calque teardown finished between this run's read and the write. The item
+// goes, as written, and the table too when the observation made it (the
+// teardown had closed it). It says what it did, and whether the item was
+// removed.
+//
+// Only an item exactly as an idle observation makes it is removed: no epoch,
+// pulse, mark or hold. The observation reads the item again after its
+// write, so the item it returns may already carry a creator's MarkActive,
+// Mark or AddHold made in between, each of which bumps the epoch; removing
+// that, even as read, would remove the creator's fence. Such an item, like
+// one whose observation failed, is left, to be judged on the next run.
+func (r *reaper) undoCalqueObservation(ctx context.Context, acct account, o lifecycle.Observation, observeErr error) (string, bool) {
+	it := o.Item
+	switch {
+	case observeErr != nil:
+		return fmt.Sprintf("the observation that made it again failed (%v), so it is left, to be judged on the next run", observeErr), false
+	case it.Epoch != 0 || !it.PulseAt.IsZero() || len(it.Marks) > 0 || len(it.Holds) > 0:
+		return fmt.Sprintf("a calque creator marked it since (epoch %d), so it is left, the creator's", it.Epoch), false
+	}
+	if err := acct.lease.RemoveIfUnchanged(ctx, calquefootprint.Tool, lifecycle.ScopeGlobal, lifecycle.ExpectOf(it, true)); err != nil {
+		return fmt.Sprintf("the item it made again could not be removed (%v), so it is left, to be judged on the next run", err), false
+	}
+	if !o.MadeTable {
+		return "the item it made again is removed", true
+	}
+	switch closed, err := acct.lease.CloseTableIfEmpty(ctx, leaseControlRegion); {
+	case err != nil:
+		return fmt.Sprintf("the item it made again is removed; the table it made could not be closed: %v", err), true
+	case closed:
+		return "the item and the table it made again are removed", true
+	}
+	return "the item it made again is removed; the table it made stays (an item is in it)", true
+}
+
+// calqueItemHold is why calque's item holds spawn's global scope now (""
+// for none): it cannot be read, or it is in use. A missing item holds
+// nothing.
+func calqueItemHold(ctx context.Context, acct account) string {
+	if acct.calqueFor == nil {
+		return ""
+	}
+	it, exists, err := acct.lease.Get(ctx, calquefootprint.Tool, lifecycle.ScopeGlobal)
+	switch {
+	case err != nil:
+		return fmt.Sprintf("its lease could not be read (%s): %v", classifyScanError(err), err)
+	case !exists:
+		return ""
+	}
+	if why := leasejudge.WhyInUse(acct.lease, it); why != "" {
+		return "its lease is in use: " + why
+	}
+	return ""
+}
+
+// calqueDeletable is how many of fp's rows are deletable; none for a
+// footprint not read.
+func calqueDeletable(fp *calquefootprint.Footprint) int {
+	n := 0
+	if fp == nil || fp.Report == nil {
+		return n
+	}
+	for _, res := range fp.Report.Resources {
+		if res.Deletable {
+			n++
+		}
+	}
+	return n
 }

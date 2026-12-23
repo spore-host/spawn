@@ -48,8 +48,10 @@ import (
 // (REAPER_ACCOUNT_IDLE=reap, spawn#1657) it runs the same plan in ModeReap
 // with pkg/teardown.NewAccountIdle, and finishes the lease when nothing is left for now,
 // else releases it; calque's footprint is deleted only under
-// REAPER_CALQUE_IDLE=reap (calque#229). What reap deletes, in what order,
-// what it never deletes, and how each lease ends are in accountidle_reap.go.
+// REAPER_CALQUE_IDLE=reap (calque#229). calque's scope is judged on its own
+// lease item, before spawn's, on every run (calque#254). What reap deletes,
+// in what order, what it never deletes, how each lease ends, and calque's
+// turn are in accountidle_reap.go.
 // REAPER_DRY_RUN=true makes both switches report. Reap also holds a plan
 // differently (see Held plans): not claimed, or not planned, rather than
 // logged held.
@@ -71,9 +73,18 @@ import (
 //     credentials: a sweep or a pipeline that is not finished, or a schedule
 //     that will still fire. These are what the orchestrator Lambdas launch
 //     from, so they cover the launches no CLI marks;
-//   - calque's footprint (pkg/calquefootprint, every enabled region): any
-//     resource it classes active. calque launches through spawn pools, so its
-//     activity is spawn's. Read only when spawn's own signals are all idle.
+//   - calque's activity: any resource its footprint (pkg/calquefootprint,
+//     every enabled region) classes active, a listing it could not make, and,
+//     when calque has a lease item (tool#calque#global), a live instance under
+//     one of its instance profiles, or the item itself in use (a calque
+//     creator within the hour, a running `calque teardown`, a hold) or
+//     unreadable. calque launches through spawn pools, so its activity is
+//     spawn's, for every scope. Counted only when spawn's own signals are all
+//     idle; read then, unless calque's own scope judged it earlier in the
+//     run, which reads no footprint for an item in use or unreadable. The
+//     re-check after spawn's global claim reads calque's item again: calque
+//     creates its roles with spawn's IAM (the cross-tool hold, calque#254;
+//     accountidle_reap.go).
 //
 // The global scope (IAM) is active when any scanned region is, or when a
 // spawn instance is live in any region enabled in the account, scanned or
@@ -157,7 +168,12 @@ import (
 // someone else removed it). The sweep never idles an item as judged
 // (lifecycle SetIdleIfUnchanged: its own idle Observe is that write). Only
 // reap finishes a lease (Lease.Finish) or closes a table
-// (CloseTableIfEmpty), and only calque's reap writes calque's lease.
+// (CloseTableIfEmpty). calque's item, when it exists, is written in either
+// mode (calque#254): an idle Observe on a run that read calque whole and
+// idle; on one that read it active or not whole, and in report mode once it
+// is due, an ActivateIfUnchanged on the item as read, which restarts its
+// grace and takes no lease. Only calque's reap claims it, and only that reap
+// finishes it.
 //
 // # Held plans (spawn#1684)
 //
@@ -505,8 +521,11 @@ func (v verdict) anyActive() bool {
 var liveInstanceStates = []string{"pending", "running", "shutting-down", "stopping", "stopped"}
 
 // accountVerdict reads every activity signal of acct, for each scanned region
-// and the global scope.
-func (r *reaper) accountVerdict(ctx context.Context, acct account, infra infraActivity, now time.Time) verdict {
+// and the global scope. calque, when not nil, is what calque's footprint said
+// of its activity earlier in this run (calqueScope, "" for idle), used
+// instead of reading the footprint again; nil reads it afresh, as the
+// re-check after a claim does.
+func (r *reaper) accountVerdict(ctx context.Context, acct account, infra infraActivity, now time.Time, calque *string) verdict {
 	v := verdict{scopes: map[string][]string{lifecycle.ScopeGlobal: nil}}
 	for _, region := range r.regions {
 		v.scopes[region] = nil
@@ -560,7 +579,13 @@ func (r *reaper) accountVerdict(ctx context.Context, acct account, infra infraAc
 	// calque, only when spawn's own signals say idle: it cannot change an
 	// active verdict, and its inventory lists every enabled region.
 	if !v.anyActive() {
-		if why := r.calqueActivity(ctx, acct, now); why != "" {
+		var why string
+		if calque != nil {
+			why = *calque
+		} else {
+			why = r.calqueActivity(ctx, acct, now)
+		}
+		if why != "" {
 			everywhere("calque: " + why)
 		}
 	}
@@ -692,14 +717,21 @@ func (r *reaper) calqueActivity(ctx context.Context, acct account, now time.Time
 	if acct.calqueFor == nil {
 		return ""
 	}
+	_, why := readCalque(ctx, acct, now)
+	return why
+}
+
+// readCalque reads calque's footprint, and says why it makes calque active
+// ("" for idle). A footprint that could not be read is nil, and active.
+func readCalque(ctx context.Context, acct account, now time.Time) (*calquefootprint.Footprint, string) {
 	fp, err := acct.calqueFor(ctx, now)
 	if err != nil {
-		return "its footprint could not be read: " + err.Error()
+		return nil, "its footprint could not be read: " + err.Error()
 	}
 	if fp == nil || fp.Report == nil {
-		return "its footprint came back empty-handed"
+		return nil, "its footprint came back empty-handed"
 	}
-	return calqueActiveIn(fp)
+	return fp, calqueActiveIn(fp)
 }
 
 // calqueActiveIn is why fp makes calque active, or "": a resource classed
@@ -747,7 +779,17 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 	if grace <= 0 {
 		grace = defaultAccountIdleGrace
 	}
-	v := r.accountVerdict(ctx, acct, infra.get(ctx), now)
+	// calque's scope first, on its own item (calque#254, accountidle_reap.go):
+	// its turn, when due, ends before any of spawn's leases is claimed, and
+	// before spawn's footprint is read. What it found of calque's activity
+	// is the verdict's calque signal: an item that cannot be read, or is in
+	// use, counts as calque active, for every scope (the cross-tool hold).
+	cq := r.calqueScope(ctx, acct, grace, now, sum)
+	var calqueSeen *string
+	if cq.read {
+		calqueSeen = &cq.footprint
+	}
+	v := r.accountVerdict(ctx, acct, infra.get(ctx), now, calqueSeen)
 	scopes := append(append([]string{}, r.regions...), lifecycle.ScopeGlobal)
 
 	// First every scope's observation, then the claims: the self-hosted
@@ -859,7 +901,14 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 		sum.AccountIdleClaimed++
 		// Re-read every signal now that the lease stops new creators: activity
 		// that started since the verdict above releases the claim.
-		recheck := r.accountVerdict(ctx, acct, infra.fresh(ctx), now)
+		recheck := r.accountVerdict(ctx, acct, infra.fresh(ctx), now, nil)
+		if scope == lifecycle.ScopeGlobal {
+			// The cross-tool hold, read again: a calque creator that marked
+			// since calque's scope was judged.
+			if why := calqueItemHold(ctx, acct); why != "" {
+				recheck.add(scope, "calque: "+why)
+			}
+		}
 		if again := recheck.reasons(scope); len(again) > 0 {
 			sum.AccountIdleReleased++
 			log.Printf("account-idle: account=%s region=%s: active again after the claim (%s); released", acct.accountID, scope, strings.Join(again, "; "))
@@ -885,10 +934,17 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 			// otherwise leave it uncounted in report mode (spawn#1689).
 			sum.AccountIdleHeldIncomplete++
 		}
-		// calque's turn, when it reaps: before spawn's global plan, whose
-		// managed policies calque's roles may hold (accountidle_reap.go).
+		// calque's turn on spawn's global turn, when calque's scope was not
+		// judged on its own item this run (it had none) and calque reaps:
+		// before spawn's global plan, whose managed policies calque's roles
+		// may hold (accountidle_reap.go). When it was judged, its turn has
+		// run or been refused already, and is not run again: the global
+		// lease ends by what it left.
 		calqueLeft, calqueDeleted := "", 0
-		calqueReaped := scope == lifecycle.ScopeGlobal && h.none() && r.calqueReaps()
+		if scope == lifecycle.ScopeGlobal && cq.judged {
+			calqueLeft, calqueDeleted = cq.left, cq.deleted
+		}
+		calqueReaped := scope == lifecycle.ScopeGlobal && !cq.judged && h.none() && r.calqueReaps()
 		if calqueReaped {
 			calqueLeft, calqueDeleted = r.reapCalque(ctx, acct, grace, now, sum)
 		}
@@ -906,8 +962,10 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 		}
 		if scope == lifecycle.ScopeGlobal {
 			// Report mode logs calque's verdicts with the plan, held or not;
-			// reap logs nothing for a plan it holds.
-			if !calqueReaped && (h.none() || r.accountIdle != accountIdleReap) {
+			// reap logs nothing for a plan it holds. Not when calque's scope
+			// was judged on its own item: its own turn reports it, once per
+			// grace.
+			if !cq.judged && !calqueReaped && (h.none() || r.accountIdle != accountIdleReap) {
 				calqueLeft = r.reportCalque(ctx, acct, now)
 			}
 			switch {
@@ -917,13 +975,21 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 				// creator marks it: keep it while calque has anything left.
 				end = endRelease
 				log.Printf("account-idle: account=%s region=%s: spawn's plan is done, but the lease is released, not finished: %s", acct.accountID, scope, calqueLeft)
-			case calqueDeleted > 0:
+			case calqueDeleted > 0 && !cq.judged:
 				// spawn's plan was made from a footprint read before
 				// calque's turn: a spored policy that a calque role held
 				// then was kept with it, though the role is gone now. The
 				// next run plans from a fresh footprint (spawn#1657).
 				end = endRelease
 				log.Printf("account-idle: account=%s region=%s: spawn's plan is done, but the lease is released, not finished: calque deleted %d resource(s) after spawn's footprint was read; the next run plans what they held",
+					acct.accountID, scope, calqueDeleted)
+			case calqueDeleted > 0:
+				// calque's turn ran first, so spawn's footprint was read
+				// after its deletes; but IAM lists a deleted role for a
+				// while, and spawn's plan would then have kept what it held.
+				// The next run plans again.
+				end = endRelease
+				log.Printf("account-idle: account=%s region=%s: spawn's plan is done, but the lease is released, not finished: calque deleted %d resource(s) earlier in this run, which IAM may still list; the next run plans what they held",
 					acct.accountID, scope, calqueDeleted)
 			}
 			// Global is the last scope: every other one has been judged
@@ -1117,11 +1183,12 @@ func (r *reaper) reportScope(ctx context.Context, acct account, scope string, fp
 	return true
 }
 
-// reportCalque logs calque's footprint verdicts for the account, when calque
-// is not reaped (REAPER_CALQUE_IDLE=report, a dry run, or a held global plan
-// in report mode): the reaper is calque's backstop through calquefootprint.
-// It returns what calque leaves for a later teardown ("" for nothing): its
-// deletable rows, or a footprint it could not read.
+// reportCalque logs calque's footprint verdicts for the account on spawn's
+// global turn, when calque has no lease item of its own (calqueScope did not
+// judge it) and is not reaped (REAPER_CALQUE_IDLE=report, a dry run, or a
+// held global plan in report mode): the reaper is calque's backstop through
+// calquefootprint. It returns what calque leaves for a later teardown ("" for
+// nothing): its deletable rows, or a footprint it could not read.
 func (r *reaper) reportCalque(ctx context.Context, acct account, now time.Time) string {
 	if acct.calqueFor == nil {
 		return ""
@@ -1131,6 +1198,12 @@ func (r *reaper) reportCalque(ctx context.Context, acct account, now time.Time) 
 		log.Printf("account-idle: account=%s tool=calque: footprint not read: %v", acct.accountID, err)
 		return "calque: its footprint was not read"
 	}
+	return calqueReportLeft(logCalqueReport(acct, fp))
+}
+
+// logCalqueReport logs every row of calque's footprint and the summary line,
+// and returns how many rows are deletable.
+func logCalqueReport(acct account, fp *calquefootprint.Footprint) int {
 	would := 0
 	for _, res := range fp.Report.Resources {
 		if res.Deletable {
@@ -1140,6 +1213,12 @@ func (r *reaper) reportCalque(ctx context.Context, acct account, now time.Time) 
 			acct.accountID, res.Region, res.Deletable, res.Class, res.Type, res.Name, res.ARN, res.Reason)
 	}
 	log.Printf("account-idle REPORT tool=calque account=%s would_delete=%d kept=%d", acct.accountID, would, len(fp.Report.Resources)-would)
+	return would
+}
+
+// calqueReportLeft is what a calque report leaves for a later teardown, with
+// would of its rows deletable: "" for none.
+func calqueReportLeft(would int) string {
 	if would > 0 {
 		return fmt.Sprintf("calque: %d of its resources are deletable, and REAPER_CALQUE_IDLE is report", would)
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -65,8 +66,18 @@ type idleEC2 struct {
 	// managedErr fails only the spawn:managed instance query, so that one
 	// signal is tested alone.
 	managedErr error
-	regions    []string
-	calls      int
+	// calqueWorkers answers the query for instances under calque's
+	// instance profiles (calqueWorkers), and calqueWorkersErr fails it;
+	// profiles are the profile ARNs it last asked for, and profileCalls
+	// every query's. With workerProfile set, only a query that asks for it
+	// is answered with calqueWorkers.
+	calqueWorkers    int
+	calqueWorkersErr error
+	profiles         []string
+	profileCalls     [][]string
+	workerProfile    string
+	regions          []string
+	calls            int
 }
 
 func (e *idleEC2) DescribeInstances(_ context.Context, in *ec2.DescribeInstancesInput, _ ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
@@ -87,6 +98,15 @@ func (e *idleEC2) DescribeInstances(_ context.Context, in *ec2.DescribeInstances
 		case "tag-key":
 			if len(f.Values) == 1 && f.Values[0] == egressProxyTag {
 				n = e.egress
+			}
+		case "iam-instance-profile.arn":
+			if e.calqueWorkersErr != nil {
+				return nil, e.calqueWorkersErr
+			}
+			e.profiles = append([]string(nil), f.Values...)
+			e.profileCalls = append(e.profileCalls, e.profiles)
+			if e.workerProfile == "" || slices.Contains(f.Values, e.workerProfile) {
+				n = e.calqueWorkers
 			}
 		}
 	}
@@ -252,11 +272,18 @@ type idleWorld struct {
 	report  *footprint.Report
 	// gaps are the footprint's incomplete listings (spawn#1684).
 	gaps []spawnaws.FootprintGap
-	// unreadable fails every lease read of these scopes.
-	unreadable map[string]bool
+	// unreadable fails every lease read of these scopes; unreadableKeys
+	// every read of these items, by key (tool#<tool>#<scope>).
+	unreadable     map[string]bool
+	unreadableKeys map[string]bool
 	// beforeClaim, when set, runs right before each lease claim's
 	// conditional write, with the item's key (tool#<tool>#<scope>).
 	beforeClaim func(key string)
+	// beforeGet, when set, runs right before each read of an item, with its
+	// key; beforeWrite right before each transaction's write of an item (an
+	// observation's, a creator's, ActivateIfUnchanged's), with its key.
+	beforeGet   func(key string)
+	beforeWrite func(key string)
 	calque      *calquefootprint.Footprint
 	calqErr     error
 	// calqueDeleter is calque's deleter in reap mode (spawn#1657).
@@ -271,7 +298,7 @@ func newIdleWorld(t *testing.T) *idleWorld {
 	w := &idleWorld{t: t, clock: &clock{t: time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)},
 		table: lifecycletest.New(), ec2: &idleEC2{regions: []string{"us-east-1"}}, fsx: &idleFSx{}, sqs: &idleSQS{},
 		infra: &infraTables{items: map[string][]map[string]ddbtypes.AttributeValue{}, err: map[string]error{}}, deleter: &recordingDeleter{},
-		calqueDeleter: &recordingDeleter{}, unreadable: map[string]bool{}}
+		calqueDeleter: &recordingDeleter{}, unreadable: map[string]bool{}, unreadableKeys: map[string]bool{}}
 	lc, err := lifecycle.New(lifecycle.Options{
 		DynamoDB:      func(string) (lifecycle.API, error) { return leaseTable{API: w.table, w: w}, nil },
 		ControlRegion: leaseControlRegion, Owner: leaseOwner, Now: w.clock.Now,
@@ -322,7 +349,8 @@ func newIdleWorld(t *testing.T) *idleWorld {
 }
 
 // leaseTable is the fake lease table, refusing to read the item of a scope
-// in w.unreadable (its key is lifecycle.ItemKey, tool#<tool>#<scope>).
+// in w.unreadable, or of a key in w.unreadableKeys (its key is
+// lifecycle.ItemKey, tool#<tool>#<scope>).
 type leaseTable struct {
 	lifecycle.API
 	w *idleWorld
@@ -331,8 +359,15 @@ type leaseTable struct {
 var errLeaseDenied = errors.New("AccessDeniedException: not authorized to perform dynamodb:GetItem")
 
 func (t leaseTable) GetItem(ctx context.Context, in *dynamodb.GetItemInput, o ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	if t.w.beforeGet != nil {
+		for _, v := range in.Key {
+			if k, ok := v.(*ddbtypes.AttributeValueMemberS); ok {
+				t.w.beforeGet(k.Value)
+			}
+		}
+	}
 	for _, v := range in.Key {
-		if k, ok := v.(*ddbtypes.AttributeValueMemberS); ok && t.w.unreadable[k.Value[strings.LastIndex(k.Value, "#")+1:]] {
+		if k, ok := v.(*ddbtypes.AttributeValueMemberS); ok && (t.w.unreadable[k.Value[strings.LastIndex(k.Value, "#")+1:]] || t.w.unreadableKeys[k.Value]) {
 			return nil, errLeaseDenied
 		}
 	}
@@ -351,6 +386,22 @@ func (t leaseTable) UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput
 		}
 	}
 	return t.API.UpdateItem(ctx, in, o...)
+}
+
+// TransactWriteItems runs w.beforeWrite before the write, with the key of
+// each item it updates.
+func (t leaseTable) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, o ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	if t.w.beforeWrite != nil {
+		for _, ti := range in.TransactItems {
+			if ti.Update == nil {
+				continue
+			}
+			if k, ok := ti.Update.Key["pk"].(*ddbtypes.AttributeValueMemberS); ok {
+				t.w.beforeWrite(k.Value)
+			}
+		}
+	}
+	return t.API.TransactWriteItems(ctx, in, o...)
 }
 
 // markActive is a spawn creator marking scope, as pkg/lifecyclemark does.

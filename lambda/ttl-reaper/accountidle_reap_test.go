@@ -498,12 +498,20 @@ func TestAccountIdleSpawnReapsWhileCalqueReports(t *testing.T) {
 	)
 }
 
-// A `calque teardown` holding calque's lease refuses calque's turn: nothing
-// of calque's is deleted, and spawn's global lease is released, not
-// finished.
+// A `calque teardown` holding calque's lease refuses calque's turn: calque
+// is active, as its lease says (calque#254), and that is all that is read of
+// it. Its footprint is not inventoried and its item not written, so the
+// teardown keeps its lease, and nothing of calque's is deleted. calque's
+// activity is spawn's, for every scope: neither of spawn's is claimed.
 func TestAccountIdleCalqueTeardownHoldingItsLeaseRefusesTheTurn(t *testing.T) {
 	w, order := reapWorld(t, accountIdleReap)
 	w.calque = calquePlan(w)
+	calqueReads := 0
+	inner := w.acct.calqueFor
+	w.acct.calqueFor = func(ctx context.Context, now time.Time) (*calquefootprint.Footprint, error) {
+		calqueReads++
+		return inner(ctx, now)
+	}
 	w.markActive(reapScopes...)
 	w.run()
 	w.clock.add(leasejudge.MarkBound + 25*time.Hour)
@@ -514,17 +522,27 @@ func TestAccountIdleCalqueTeardownHoldingItsLeaseRefusesTheTurn(t *testing.T) {
 	if _, err := ct.Claim(context.Background(), calquefootprint.Tool, lifecycle.ScopeGlobal, 0); err != nil {
 		t.Fatal(err)
 	}
+	calqueReads = 0
 	sum := w.run()
-	if len(w.calqueDeleter.deleted) != 0 || sum.CalqueIdleClaimed != 0 {
+	if len(w.calqueDeleter.deleted) != 0 || sum.CalqueIdleClaimed != 0 || sum.CalqueIdleActive != 1 {
 		t.Errorf("calque deleted %v under another teardown's lease; %+v", w.calqueDeleter.deleted, sum)
 	}
-	if want := []string{reapSG, reapProfile, reapRole, reapPolicy}; !slices.Equal(*order, want) {
-		t.Errorf("deleted %v, want spawn's plan, %v", *order, want)
+	if calqueReads != 0 {
+		t.Errorf("calque's footprint was read %d time(s) while its item was in use", calqueReads)
+	}
+	if len(*order) != 0 || sum.AccountIdleClaimed != 0 || sum.AccountIdleActive != 2 {
+		t.Errorf("deleted %v (claimed %d, active %d), want nothing of spawn's claimed", *order, sum.AccountIdleClaimed, sum.AccountIdleActive)
 	}
 	if it := w.item(lifecycle.ScopeGlobal); it.State != lifecycle.StateActive || it.Lease != nil {
-		t.Errorf("spawn's global: %+v, want released", it)
+		t.Errorf("spawn's global: %+v, want ACTIVE and unclaimed", it)
 	}
-	wantLogs(t, w.logs.String(), "tool=calque: in use by its lease:", "the lease is released, not finished: calque: in use by its lease")
+	it, _, err := w.lease.Get(context.Background(), calquefootprint.Tool, lifecycle.ScopeGlobal)
+	if err != nil || it.State != lifecycle.StateTeardown || it.Lease == nil || it.Lease.Owner != "calque-teardown" {
+		t.Errorf("calque's global: %+v (%v), want calque teardown's lease standing", it, err)
+	}
+	wantLogs(t, w.logs.String(), "tool=calque: in use by its lease: a lease is held by calque-teardown", "; not read or reaped",
+		"region=global: active: calque: its lease is in use: a lease is held by calque-teardown",
+		"region=us-east-1: active: calque: its lease is in use: a lease is held by calque-teardown")
 }
 
 // calque found active once its lease is claimed (a launch since the
@@ -719,16 +737,23 @@ func TestAccountIdleCalqueLeaseIdleUnderTheGraceRefusesTheTurn(t *testing.T) {
 // A mark within the hour refuses calque's turn, and so does one made after
 // the reaper observed calque's lease idle, as late as right before the
 // claim's write: the mark bumps the epoch, so the claim, made exactly as
-// observed, fails. Either way
-// nothing of calque's is deleted, and spawn's global lease is released.
+// observed, fails. Either way nothing of calque's is deleted. A mark within
+// the hour is calque's activity, and so spawn's, for every scope
+// (calque#254): neither of spawn's is claimed. A
+// mark at the claim, on spawn's global turn (no calque item before it),
+// leaves spawn's global lease released, not finished.
 func TestAccountIdleACalqueCreatorsMarkFencesTheTurn(t *testing.T) {
 	calqueGlobal := "tool#" + string(calquefootprint.Tool) + "#" + lifecycle.ScopeGlobal
 	for name, tc := range map[string]struct {
-		before  bool // mark before the run, rather than between the claim's read and its write
-		wantLog string
+		before      bool // mark before the run, rather than between the claim's read and its write
+		wantLog     []string
+		wantDeleted []string
 	}{
-		"marked within the hour":      {true, "tool=calque: in use by its lease: a creator"},
-		"marked as the reaper claims": {false, "tool=calque: not claimed: lifecycle: calque/global not claimable: changed while claiming"},
+		"marked within the hour": {true, []string{"tool=calque: in use by its lease: a creator",
+			"region=global: active: calque: its lease is in use: a creator marked it active",
+			"region=us-east-1: active: calque: its lease is in use: a creator marked it active"}, nil},
+		"marked as the reaper claims": {false, []string{"tool=calque: not claimed: lifecycle: calque/global not claimable: changed while claiming",
+			"the lease is released, not finished: calque:"}, []string{reapSG, reapProfile, reapRole, reapPolicy}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w, order := reapWorld(t, accountIdleReap)
@@ -760,11 +785,11 @@ func TestAccountIdleACalqueCreatorsMarkFencesTheTurn(t *testing.T) {
 				t.Errorf("calque's turn ran past a creator's mark: deleted %v, read %v; %+v",
 					w.calqueDeleter.deleted, w.calqueDeleter.describedARNs, sum)
 			}
-			if want := []string{reapSG, reapProfile, reapRole, reapPolicy}; !slices.Equal(*order, want) {
-				t.Errorf("deleted %v, want spawn's plan, %v", *order, want)
+			if !slices.Equal(*order, tc.wantDeleted) {
+				t.Errorf("deleted %v, want %v", *order, tc.wantDeleted)
 			}
 			if it := w.item(lifecycle.ScopeGlobal); it.State != lifecycle.StateActive || it.Lease != nil {
-				t.Errorf("spawn's global: %+v, want released", it)
+				t.Errorf("spawn's global: %+v, want ACTIVE with no lease", it)
 			}
 			// The creator's mark stands: no lease, and its time is on the item,
 			// so the next run's verdict sees it too.
@@ -772,7 +797,7 @@ func TestAccountIdleACalqueCreatorsMarkFencesTheTurn(t *testing.T) {
 			if err != nil || !ok || it.Lease != nil || it.PulseAt.IsZero() {
 				t.Errorf("calque's global: %+v (exists %v, %v), want the creator's mark standing", it, ok, err)
 			}
-			wantLogs(t, w.logs.String(), tc.wantLog, "the lease is released, not finished: calque:")
+			wantLogs(t, w.logs.String(), tc.wantLog...)
 		})
 	}
 }
