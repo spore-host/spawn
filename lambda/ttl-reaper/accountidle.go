@@ -572,7 +572,7 @@ func (r *reaper) accountVerdict(ctx context.Context, acct account, infra infraAc
 	// calque, only when spawn's own signals say idle: it cannot change an
 	// active verdict, and its inventory lists every enabled region.
 	if !v.anyActive() {
-		why := ""
+		var why string
 		if calque != nil {
 			why = *calque
 		} else {
