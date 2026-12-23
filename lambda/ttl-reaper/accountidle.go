@@ -169,10 +169,11 @@ import (
 // (lifecycle SetIdleIfUnchanged: its own idle Observe is that write). Only
 // reap finishes a lease (Lease.Finish) or closes a table
 // (CloseTableIfEmpty). calque's item, when it exists, is written in either
-// mode (calque#254): its Observe on a run that read calque's activity
-// whole and, in report mode, once it is due, an active Observe that
-// restarts its grace (no lease). Only calque's reap claims it, and only that
-// reap finishes it.
+// mode (calque#254): an idle Observe on a run that read calque whole and
+// idle; on one that read it active or not whole, and in report mode once it
+// is due, an ActivateIfUnchanged on the item as read, which restarts its
+// grace and takes no lease. Only calque's reap claims it, and only that reap
+// finishes it.
 //
 // # Held plans (spawn#1684)
 //

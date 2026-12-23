@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -67,10 +68,14 @@ type idleEC2 struct {
 	managedErr error
 	// calqueWorkers answers the query for instances under calque's
 	// instance profiles (calqueWorkers), and calqueWorkersErr fails it;
-	// profiles are the profile ARNs it last asked for.
+	// profiles are the profile ARNs it last asked for, and profileCalls
+	// every query's. With workerProfile set, only a query that asks for it
+	// is answered with calqueWorkers.
 	calqueWorkers    int
 	calqueWorkersErr error
 	profiles         []string
+	profileCalls     [][]string
+	workerProfile    string
 	regions          []string
 	calls            int
 }
@@ -99,7 +104,10 @@ func (e *idleEC2) DescribeInstances(_ context.Context, in *ec2.DescribeInstances
 				return nil, e.calqueWorkersErr
 			}
 			e.profiles = append([]string(nil), f.Values...)
-			n = e.calqueWorkers
+			e.profileCalls = append(e.profileCalls, e.profiles)
+			if e.workerProfile == "" || slices.Contains(f.Values, e.workerProfile) {
+				n = e.calqueWorkers
+			}
 		}
 	}
 	var insts []ec2types.Instance
@@ -272,10 +280,12 @@ type idleWorld struct {
 	// conditional write, with the item's key (tool#<tool>#<scope>).
 	beforeClaim func(key string)
 	// beforeGet, when set, runs right before each read of an item, with its
-	// key.
-	beforeGet func(key string)
-	calque    *calquefootprint.Footprint
-	calqErr   error
+	// key; beforeWrite right before each transaction's write of an item (an
+	// observation's, a creator's, ActivateIfUnchanged's), with its key.
+	beforeGet   func(key string)
+	beforeWrite func(key string)
+	calque      *calquefootprint.Footprint
+	calqErr     error
 	// calqueDeleter is calque's deleter in reap mode (spawn#1657).
 	calqueDeleter *recordingDeleter
 	r             *reaper
@@ -376,6 +386,22 @@ func (t leaseTable) UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput
 		}
 	}
 	return t.API.UpdateItem(ctx, in, o...)
+}
+
+// TransactWriteItems runs w.beforeWrite before the write, with the key of
+// each item it updates.
+func (t leaseTable) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, o ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	if t.w.beforeWrite != nil {
+		for _, ti := range in.TransactItems {
+			if ti.Update == nil {
+				continue
+			}
+			if k, ok := ti.Update.Key["pk"].(*ddbtypes.AttributeValueMemberS); ok {
+				t.w.beforeWrite(k.Value)
+			}
+		}
+	}
+	return t.API.TransactWriteItems(ctx, in, o...)
 }
 
 // markActive is a spawn creator marking scope, as pkg/lifecyclemark does.

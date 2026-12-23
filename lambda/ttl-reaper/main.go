@@ -977,11 +977,12 @@ type Summary struct {
 	AccountIdleFailed     int `json:"account_idle_failed"`
 	AccountIdleFinished   int `json:"account_idle_finished"`
 	// calque's scope, judged on its own lease item each run (calque#254):
-	// Active counts calque active (its item in use, or its footprint or
-	// workers active or not read whole), Waiting an item idle within the
-	// grace, LeaseUnavailable one that could not be read or observed (calque
-	// counted active, for every scope), and Reported the turns run in report
-	// mode, which take no lease, with WouldDelete their deletable rows.
+	// Active counts calque active (its item in use or changed since its
+	// read, or its footprint or workers active or not read whole), Waiting
+	// an item idle within the grace, LeaseUnavailable one that could not be
+	// read, observed or recorded active (calque counted active, for every
+	// scope), and Reported the turns run in report mode, which take no
+	// lease, with WouldDelete their deletable rows.
 	CalqueIdleActive           int `json:"calque_idle_active"`
 	CalqueIdleWaiting          int `json:"calque_idle_waiting"`
 	CalqueIdleLeaseUnavailable int `json:"calque_idle_lease_unavailable"`

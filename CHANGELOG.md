@@ -26,25 +26,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     inventoried, and no observation can take a running teardown's lease.
   - Otherwise calque's activity is read: its footprint, and its workers,
     the live instances in every enabled region under one of calque's
-    instance profiles (the footprint lists only instances tagged
-    `calque:managed=true`, which a worker scaled up before calque#227 is
-    not). A reading not made whole (the footprint unread or incomplete, the
-    workers not listed) counts as calque active and is not recorded on the
-    item. A whole one is observed as spawn's scopes are (`ObserveDetail`,
-    conditional on the epoch read): IDLE when nothing of calque's is
-    active, ACTIVE when anything is, which restarts calque's grace. An
-    observation that made the item again (a `calque teardown` finished it
-    since the read) is undone, the table with it if the observation made
-    that.
+    instance profiles, asked about 200 to a query (the footprint lists
+    only instances tagged `calque:managed=true`, which a worker scaled up
+    before calque#227 is not).
+  - A reading that finds calque active, and one not made whole (the
+    footprint unread or incomplete, the workers not listed), counts as
+    calque active and restarts calque's grace. The item is recorded ACTIVE
+    with its idleSince removed, but only as the run read it before the
+    footprint (libs `lifecycle.ActivateIfUnchanged`). That write takes no
+    lease and never removes a live one, so a `calque teardown` that
+    claimed the item while the reaper read keeps its lease. So calque is
+    never reaped within a grace of a reading that saw it active, or could
+    not see all of it.
+  - A whole reading that finds calque idle is observed as spawn's scopes
+    are (an idle `ObserveDetail`, conditional on the epoch read): IDLE,
+    with idleSince set once. An observation that made the item again (a
+    `calque teardown` finished it since the read) is undone, the table
+    with it if the observation made that. Only an item exactly as that
+    observation makes it is removed: one a calque creator marked in
+    between is left, the creator's, and counts as calque active.
   - Once the item has been idle past the grace, under
     `REAPER_CALQUE_IDLE=reap` (confirmed, and not a dry run) calque's turn
     claims it exactly as judged and with the grace, reads the footprint
     and workers again, and reaps, fenced by calque's own lease. It is not
     claimed with no way to delete calque's footprint. Under `report` no
-    lease is taken: calque's rows are logged, and an active observation
-    restarts the grace, unless the item is in use or gone since; a grace
-    that cannot be restarted counts as an error, and the next run reports
-    again. So calque is reaped a grace after the first run that saw it
+    lease is taken: calque's rows are logged, and the grace restarts on
+    the item as read again then (`ActivateIfUnchanged`), unless the item
+    is in use, changed or gone since; a grace whose write fails counts as
+    an error, and the next run reports again. So calque is reaped a grace after the first run that saw it
     idle, and a report never leaves the item due.
   - calque's turn ends before any of spawn's leases is claimed, so the
     reaper never holds both, and spawn's footprint is read after calque's
@@ -67,6 +76,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - No IAM, template or environment change: calque's item is on the lease
     table, and its workers are read with `ec2:DescribeInstances`, both of
     which the member role is already granted.
+  - The reaper now requires libs v0.62.0 and calque v0.10.0 (the root
+    module requires libs v0.62.0 too).
 
 ## [0.182.0] - 2026-12-22
 

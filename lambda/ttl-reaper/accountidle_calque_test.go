@@ -426,9 +426,10 @@ func TestAccountIdleCalqueMarkAfterItsJudgmentHoldsSpawnsGlobalAtTheReCheck(t *t
 
 // A calque footprint that cannot be read, or read whole, counts as active, as
 // every read that fails does: nothing of calque's is claimed and, as calque's
-// activity is spawn's, nothing of spawn's either. It is not recorded on
-// calque's item, as no activity was seen: calque's grace runs on, and the
-// next run that reads calque whole and idle reaps it.
+// activity is spawn's, nothing of spawn's either. It restarts calque's grace
+// on its item (calque#254 review): what it could not see may be activity, so
+// the next run that reads calque whole and idle does not reap it, and the
+// reap comes a grace after that run.
 func TestAccountIdleCalqueFootprintThatCannotBeReadCountsAsActive(t *testing.T) {
 	for name, tc := range map[string]struct {
 		fail    func(w *idleWorld)
@@ -454,19 +455,23 @@ func TestAccountIdleCalqueFootprintThatCannotBeReadCountsAsActive(t *testing.T) 
 			if len(*order) != 0 || sum.CalqueIdleClaimed != 0 || sum.AccountIdleClaimed != 0 || sum.CalqueIdleActive != 1 {
 				t.Fatalf("deleted %v; %+v: want nothing claimed or deleted\n%s", *order, sum, w.logs.String())
 			}
-			if it, _ := w.calqueItem(); it.State != lifecycle.StateIdle || !it.IdleSince.Equal(first) || it.Lease != nil {
-				t.Errorf("calque's item %+v, want it as it was: IDLE since %s", it, first)
+			if it, _ := w.calqueItem(); it.State != lifecycle.StateActive || !it.IdleSince.IsZero() || !it.LastActivityAt.Equal(w.clock.Now()) || it.Lease != nil {
+				t.Errorf("calque's item %+v (idle since %s), want its grace restarted: ACTIVE, its last activity now", it, first)
 			}
-			wantLogs(t, w.logs.String(), tc.wantLog, "; counted active, its item not written",
+			wantLogs(t, w.logs.String(), tc.wantLog, "; counted active, its grace starts over",
 				"region=global: active: calque: ")
 
-			// Read whole and idle again, ten minutes on: due, by the grace
-			// that ran on.
+			// Read whole and idle again, ten minutes on: not due, its grace
+			// restarted; due a grace after that reading.
 			w.calqErr, w.calque = nil, calquePlan(w)
 			w.clock.add(10 * time.Minute)
+			if sum = w.run(); sum.CalqueIdleClaimed != 0 || sum.CalqueIdleWaiting != 1 || len(*order) != 0 {
+				t.Fatalf("read whole again: %+v, deleted %v; want calque waiting out its grace", sum, *order)
+			}
+			w.clock.add(graceIdle)
 			w.run()
 			if len(*order) < len(calquePlanARNs) || !slices.Equal((*order)[:len(calquePlanARNs)], calquePlanARNs) {
-				t.Errorf("read whole again: deleted %v, want calque's plan first", *order)
+				t.Errorf("a grace after the whole reading: deleted %v, want calque's plan first", *order)
 			}
 		})
 	}
@@ -590,26 +595,31 @@ func (w *idleWorld) calqueIdleOnce() time.Time {
 }
 
 // A reading of calque that is not whole (its footprint unread or incomplete,
-// its workers not listed) is never recorded on calque's item: with no
-// activity seen, an active observation would only take the lease of a
-// `calque teardown` that began while the reaper read, whose deletes are what
-// makes calque's own listings fail. The teardown keeps its lease; with none,
-// the item is left as it was, its grace running on.
-func TestAccountIdleCalqueReadingNotWholeIsNotRecorded(t *testing.T) {
-	for name, partial := range map[string]func(w *idleWorld){
-		"its footprint unread": func(w *idleWorld) { w.calqErr = errors.New("NoSuchEntity: the role cannot be found") },
-		"its footprint incomplete": func(w *idleWorld) {
+// its workers not listed), and one made whole that finds calque active,
+// restarts calque's grace on its item, as read at the start of calque's turn
+// (lifecycle ActivateIfUnchanged): a `calque teardown` that began while the
+// reaper read keeps its lease, and calque counts active (calque#254 review).
+func TestAccountIdleCalqueReadingNotWholeOrActiveRestartsItsGraceAsRead(t *testing.T) {
+	for name, tc := range map[string]struct {
+		read    func(w *idleWorld)
+		counted string
+	}{
+		"its footprint unread": {func(w *idleWorld) { w.calqErr = errors.New("NoSuchEntity: the role cannot be found") }, "counted active, "},
+		"its footprint incomplete": {func(w *idleWorld) {
 			w.calque = &calquefootprint.Footprint{Report: calquePlan(w).Report, Incomplete: []string{"iam"}}
-		},
-		"its workers not listed": func(w *idleWorld) { w.ec2.calqueWorkersErr = errors.New("RequestLimitExceeded") },
+		}, "counted active, "},
+		"its workers not listed": {func(w *idleWorld) { w.ec2.calqueWorkersErr = errors.New("RequestLimitExceeded") }, "counted active, "},
+		"read whole, a queue active": {func(w *idleWorld) {
+			w.calque.Report.Resources[0] = calqueRes(calqueQueue, calquefootprint.TypeQueue, "us-east-1", "calque-pool-x", footprint.ClassActive, nil)
+		}, ""},
 	} {
 		for _, during := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/teardown begun during the read %v", name, during), func(t *testing.T) {
 				w, order := reapWorld(t, accountIdleReap)
 				w.calque = calquePlan(w)
-				first := w.calqueIdleOnce()
+				w.calqueIdleOnce()
 				w.clock.add(2 * time.Hour)
-				partial(w)
+				tc.read(w)
 				inner, claimed := w.acct.calqueFor, false
 				w.acct.calqueFor = func(ctx context.Context, now time.Time) (*calquefootprint.Footprint, error) {
 					if during && !claimed {
@@ -619,44 +629,110 @@ func TestAccountIdleCalqueReadingNotWholeIsNotRecorded(t *testing.T) {
 					return inner(ctx, now)
 				}
 				sum := w.run()
-				if sum.CalqueIdleActive != 1 || sum.CalqueIdleClaimed != 0 || len(*order) != 0 {
+				if sum.CalqueIdleActive != 1 || sum.CalqueIdleClaimed != 0 || sum.CalqueIdleLeaseUnavailable != 0 || len(*order) != 0 {
 					t.Fatalf("%+v, deleted %v; want calque counted active, nothing claimed\n%s", sum, *order, w.logs.String())
 				}
 				it, _ := w.calqueItem()
-				switch {
-				case during && (it.State != lifecycle.StateTeardown || it.Lease == nil || it.Lease.Owner != "calque-teardown"):
-					t.Errorf("calque's item %+v, want calque teardown's lease standing", it)
-				case !during && (it.State != lifecycle.StateIdle || !it.IdleSince.Equal(first)):
-					t.Errorf("calque's item %+v, want it as it was: IDLE since %s", it, first)
+				if during {
+					if it.State != lifecycle.StateTeardown || it.Lease == nil || it.Lease.Owner != "calque-teardown" {
+						t.Errorf("calque's item %+v, want calque teardown's lease standing", it)
+					}
+					wantLogs(t, w.logs.String(), "; "+tc.counted+"its item changed since this run read it (", "), so it counts in use and nothing is written")
+					return
 				}
-				wantLogs(t, w.logs.String(), "; counted active, its item not written")
+				if it.State != lifecycle.StateActive || !it.IdleSince.IsZero() || !it.LastActivityAt.Equal(w.clock.Now()) || it.Lease != nil || it.Epoch != 1 {
+					t.Errorf("calque's item %+v, want its grace restarted: ACTIVE, its last activity now, no lease, the epoch as read", it)
+				}
+				wantLogs(t, w.logs.String(), "tool=calque: active: ", "; "+tc.counted+"its grace starts over")
 			})
 		}
 	}
 }
 
-// In report mode a grace that cannot be restarted after the report (the
-// active observation fails) is an error, and leaves nothing claimed: the
-// next run reports again, and restarts it then.
+// A write that restarts calque's grace and fails (not a refusal: a
+// throttle) counts calque's lease unavailable, and so calque active: nothing
+// is claimed, and the item is as it was.
+func TestAccountIdleCalqueGraceThatCannotBeRestartedCountsActive(t *testing.T) {
+	w, order := reapWorld(t, accountIdleReap)
+	w.calque = calquePlan(w)
+	first := w.calqueIdleOnce()
+	w.clock.add(graceIdle)
+	w.calque = &calquefootprint.Footprint{Report: calquePlan(w).Report, Incomplete: []string{"sqs"}}
+	w.table.Err = activeWriteFails
+	sum := w.run()
+	w.table.Err = nil
+	if sum.CalqueIdleLeaseUnavailable != 1 || sum.CalqueIdleActive != 0 || sum.CalqueIdleClaimed != 0 || len(*order) != 0 {
+		t.Fatalf("%+v, deleted %v; want calque's lease unavailable, nothing claimed\n%s", sum, *order, w.logs.String())
+	}
+	if it, _ := w.calqueItem(); it.State != lifecycle.StateIdle || !it.IdleSince.Equal(first) || it.Lease != nil {
+		t.Errorf("calque's item %+v, want it as it was: IDLE since %s", it, first)
+	}
+	wantLogs(t, w.logs.String(), "tool=calque: active: listings failed: sqs; counted active, its grace was not restarted (")
+}
+
+// activeWriteFails fails every write that records calque's item ACTIVE (a
+// transaction, with the table's sentinel).
+func activeWriteFails(_ string, in any) error {
+	if tx, ok := in.(*dynamodb.TransactWriteItemsInput); ok {
+		for _, ti := range tx.TransactItems {
+			if u := ti.Update; u != nil {
+				k, _ := u.Key["pk"].(*ddbtypes.AttributeValueMemberS)
+				if _, act := u.ExpressionAttributeValues[":active"]; act && k != nil && k.Value == calqueGlobalKey {
+					return errors.New("ThrottlingException: rate exceeded")
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// The reviewer's probe (calque#254 review): 30 h of readings of calque that
+// are not whole, one of them with a queue active, then whole and idle ones.
+// Each reading not whole restarts calque's grace, so calque is not claimed
+// until a full grace after the last of them. Before, the item kept the
+// idleSince of calque's first idle run, and the first whole reading, ten
+// minutes after activity the reaper had seen, claimed it at once.
+func TestAccountIdleCalqueReadingsNotWholeHoldItsReapAGraceAfterTheLast(t *testing.T) {
+	w, order := reapWorld(t, accountIdleReap)
+	w.calque = calquePlan(w)
+	w.calqueIdleOnce()
+	var last time.Time
+	for h := 1; h <= 30; h++ {
+		w.clock.add(time.Hour)
+		fp := calquePlan(w)
+		if h == 20 {
+			fp.Report.Resources[0] = calqueRes(calqueQueue, calquefootprint.TypeQueue, "us-east-1", "calque-pool-x", footprint.ClassActive, nil)
+		}
+		fp.Incomplete = []string{"iam"}
+		w.calque, last = fp, w.clock.Now()
+		if sum := w.run(); sum.CalqueIdleActive != 1 || sum.CalqueIdleClaimed != 0 || len(*order) != 0 {
+			t.Fatalf("hour %d, not whole: %+v, deleted %v\n%s", h, sum, *order, w.logs.String())
+		}
+	}
+	w.calque = calquePlan(w)
+	for _, at := range []time.Duration{10 * time.Minute, graceIdle - time.Minute, graceIdle} {
+		w.clock.add(last.Add(at).Sub(w.clock.Now()))
+		if sum := w.run(); sum.CalqueIdleClaimed != 0 || sum.CalqueIdleWaiting != 1 || len(*order) != 0 {
+			t.Fatalf("%s after the last reading not whole: %+v, deleted %v; want calque waiting\n%s", at, sum, *order, w.logs.String())
+		}
+	}
+	// Due a grace after the first whole, idle reading, ten minutes after the
+	// last that was not.
+	w.clock.add(last.Add(10*time.Minute + graceIdle).Sub(w.clock.Now()))
+	if sum := w.run(); sum.CalqueIdleClaimed != 1 || !slices.Equal(*order, calquePlanARNs) {
+		t.Fatalf("a grace after the first whole reading: %+v, deleted %v; want calque reaped\n%s", sum, *order, w.logs.String())
+	}
+}
+
+// In report mode a grace that cannot be restarted after the report (its
+// write fails) is an error, and leaves nothing claimed: the next run reports
+// again, and restarts it then.
 func TestAccountIdleCalqueReportWhoseGraceCannotBeRestartedIsAnError(t *testing.T) {
 	w, order := reapWorld(t, accountIdleReport)
 	w.calque = calquePlan(w)
 	first := w.calqueIdleOnce()
 	w.clock.add(graceIdle)
-	// An observation's write is a transaction (with the table's sentinel).
-	w.table.Err = func(op string, in any) error {
-		if tx, ok := in.(*dynamodb.TransactWriteItemsInput); ok {
-			for _, ti := range tx.TransactItems {
-				if u := ti.Update; u != nil {
-					k, _ := u.Key["pk"].(*ddbtypes.AttributeValueMemberS)
-					if _, act := u.ExpressionAttributeValues[":active"]; act && k != nil && k.Value == calqueGlobalKey {
-						return errors.New("ThrottlingException: rate exceeded")
-					}
-				}
-			}
-		}
-		return nil
-	}
+	w.table.Err = activeWriteFails
 	sum := w.run()
 	if sum.CalqueIdleReported != 1 || sum.CalqueIdleClaimed != 0 || sum.Errors != 1 || len(*order) != 0 {
 		t.Fatalf("%+v, deleted %v; want reported, one error, nothing claimed\n%s", sum, *order, w.logs.String())
@@ -703,10 +779,9 @@ func TestAccountIdleCalqueReportLeavesALeaseTakenSinceItsJudgment(t *testing.T) 
 }
 
 // A `calque teardown` that finishes calque's item between this run's read
-// of it and the observation (here, while the reaper reads calque's
-// footprint, or after its report, before the grace's restart): the
-// observation made the item again, and the table if the teardown had closed
-// it, and both are removed. Nothing is claimed.
+// of it and the idle observation (here, while the reaper reads calque's
+// footprint): the observation made the item again, and the table if the
+// teardown had closed it, and both are removed. Nothing is claimed.
 func TestAccountIdleCalqueObservationThatRemadeAFinishedItemIsUndone(t *testing.T) {
 	for name, tc := range map[string]struct {
 		mode       string
@@ -717,8 +792,6 @@ func TestAccountIdleCalqueObservationThatRemadeAFinishedItemIsUndone(t *testing.
 			"tool=calque: its item was finished since this run read it: the item and the table it made again are removed; nothing claimed"},
 		"while its footprint is read, the table kept": {accountIdleReap, true,
 			"tool=calque: its item was finished since this run read it: the item it made again is removed; nothing claimed"},
-		"after its report, the table closed with it": {accountIdleReport, false,
-			"tool=calque: reported; its item was finished since: the item and the table it made again are removed"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w, order := reapWorld(t, tc.mode)
@@ -728,37 +801,21 @@ func TestAccountIdleCalqueObservationThatRemadeAFinishedItemIsUndone(t *testing.
 			}
 			w.calqueIdleOnce()
 			w.clock.add(2 * time.Hour)
-			if tc.mode == accountIdleReport {
-				w.clock.add(graceIdle)
-				reported := "account-idle REPORT tool=calque account=" + idleAcct + " would_delete="
-				gets, done := 0, false
-				w.beforeGet = func(key string) {
-					if key != calqueGlobalKey || done || !strings.Contains(w.logs.String(), reported) {
-						return
-					}
-					// The restart's own read, then its observation's.
-					if gets++; gets == 2 {
-						done = true
-						w.teardownFinishes()
-					}
+			inner, done := w.acct.calqueFor, false
+			w.acct.calqueFor = func(ctx context.Context, now time.Time) (*calquefootprint.Footprint, error) {
+				if !done {
+					done = true
+					w.teardownFinishes()
 				}
-			} else {
-				inner, done := w.acct.calqueFor, false
-				w.acct.calqueFor = func(ctx context.Context, now time.Time) (*calquefootprint.Footprint, error) {
-					if !done {
-						done = true
-						w.teardownFinishes()
-					}
-					return inner(ctx, now)
-				}
+				return inner(ctx, now)
 			}
 			closesBefore := len(w.table.Deletions())
 			sum := w.run()
 			if _, ok := w.calqueItem(); ok {
 				t.Errorf("calque's item, finished by its teardown, is back: %+v", sum)
 			}
-			if sum.CalqueIdleClaimed != 0 || len(*order) != 0 {
-				t.Errorf("%+v, deleted %v; want nothing claimed", sum, *order)
+			if sum.CalqueIdleClaimed != 0 || sum.CalqueIdleActive != 0 || len(*order) != 0 {
+				t.Errorf("%+v, deleted %v; want nothing claimed, calque not active", sum, *order)
 			}
 			wantCloses := 0
 			if !tc.spawnItems {
@@ -932,6 +989,207 @@ func TestAccountIdleCalqueTeardownBegunDuringAWholeReadKeepsItsLease(t *testing.
 				t.Errorf("calque's item %+v, want calque teardown's lease standing", it)
 			}
 			wantLogs(t, w.logs.String(), "tool=calque: in use by its lease: a lease is held by calque-teardown", "; not reaped")
+		})
+	}
+}
+
+// The grace's restart after a report writes calque's item only as its own
+// read found it (lifecycle ActivateIfUnchanged): a `calque teardown` that
+// claims the item between that read and the write keeps its lease, and one
+// that finishes it there (closing the table) is not undone: neither the item
+// nor the table is made again. Neither is an error: the next run judges the
+// item as it is then.
+func TestAccountIdleCalqueReportRestartsItsGraceOnlyAsRead(t *testing.T) {
+	for name, tc := range map[string]struct {
+		teardown func(w *idleWorld)
+		check    func(t *testing.T, w *idleWorld, closes int)
+	}{
+		"a lease taken": {func(w *idleWorld) { w.teardownClaims() }, func(t *testing.T, w *idleWorld, _ int) {
+			if it, _ := w.calqueItem(); it.State != lifecycle.StateTeardown || it.Lease == nil || it.Lease.Owner != "calque-teardown" {
+				t.Errorf("calque's item %+v, want calque teardown's lease standing", it)
+			}
+		}},
+		"finished, the table closed": {func(w *idleWorld) { w.teardownFinishes() }, func(t *testing.T, w *idleWorld, closes int) {
+			if _, ok := w.calqueItem(); ok || closes != 1 || len(w.table.Keys(lifecycle.TableName)) != 0 {
+				t.Errorf("item exists %v, %d close(s), table keys %v: want the teardown's finish and close to stand",
+					ok, closes, w.table.Keys(lifecycle.TableName))
+			}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, order := reapWorld(t, accountIdleReport)
+			w.calque = calquePlan(w)
+			w.calqueIdleOnce()
+			w.clock.add(graceIdle)
+			reported := "account-idle REPORT tool=calque account=" + idleAcct + " would_delete="
+			took := false
+			w.beforeWrite = func(key string) {
+				if key != calqueGlobalKey || took || !strings.Contains(w.logs.String(), reported) {
+					return
+				}
+				took = true
+				tc.teardown(w)
+			}
+			closesBefore := len(w.table.Deletions())
+			sum := w.run()
+			if !took || sum.CalqueIdleReported != 1 || sum.Errors != 0 || len(*order) != 0 {
+				t.Fatalf("took %v; %+v, deleted %v\n%s", took, sum, *order, w.logs.String())
+			}
+			tc.check(t, w, len(w.table.Deletions())-closesBefore)
+			wantLogs(t, w.logs.String(), "tool=calque: reported; its item changed since (",
+				"), so its grace is not restarted here: it is judged again on the next run")
+		})
+	}
+}
+
+// finishedThenRemade is a `calque teardown` finishing calque's item while
+// the reaper reads calque's footprint, so that the run's idle observation
+// makes the item again; then runs once that observation has written, before
+// it reads the item back. It reports whether then ran.
+func (w *idleWorld) finishedThenRemade(then func()) *bool {
+	inner, finished, written, ran := w.acct.calqueFor, false, false, false
+	w.acct.calqueFor = func(ctx context.Context, now time.Time) (*calquefootprint.Footprint, error) {
+		if !finished {
+			finished = true
+			w.teardownFinishes()
+		}
+		return inner(ctx, now)
+	}
+	w.beforeWrite = func(key string) {
+		if key == calqueGlobalKey && finished {
+			written = true
+		}
+	}
+	w.beforeGet = func(key string) {
+		if key == calqueGlobalKey && written && !ran {
+			ran = true
+			then()
+		}
+	}
+	return &ran
+}
+
+// An idle observation that made calque's item again reads it back after its
+// write, so the item it returns may be a calque creator's: one that marked
+// it in between (MarkActive, Mark or AddHold, or a write with any one of
+// their signs). That item is the creator's fence, and is left (calque#254
+// review): calque counts active, and nothing is claimed or removed.
+func TestAccountIdleCalqueObservationThatRemadeAnItemACreatorMarkedLeavesIt(t *testing.T) {
+	stamp := func(w *idleWorld) ddbtypes.AttributeValue {
+		return &ddbtypes.AttributeValueMemberS{Value: w.clock.Now().UTC().Format("2006-01-02T15:04:05.000Z")}
+	}
+	// raw is a write of one of a creator's signs alone, with no epoch: what
+	// no writer of libs leaves, each sign checked on its own.
+	raw := func(attr string, v func(w *idleWorld) ddbtypes.AttributeValue) func(w *idleWorld) {
+		return func(w *idleWorld) {
+			it := map[string]ddbtypes.AttributeValue{"pk": &ddbtypes.AttributeValueMemberS{Value: calqueGlobalKey},
+				"state": &ddbtypes.AttributeValueMemberS{Value: string(lifecycle.StateIdle)}, attr: v(w)}
+			if err := w.table.PutRaw(lifecycle.TableName, it); err != nil {
+				w.t.Fatal(err)
+			}
+		}
+	}
+	for name, mark := range map[string]func(w *idleWorld){
+		"a MarkActive": func(w *idleWorld) { w.calqueMark() },
+		"a Mark": func(w *idleWorld) {
+			if _, err := w.creator("calque-cli").Mark(context.Background(), calquefootprint.Tool, lifecycle.ScopeGlobal); err != nil {
+				w.t.Fatal(err)
+			}
+		},
+		"a hold": func(w *idleWorld) {
+			if err := w.creator("calque-cli").AddHold(context.Background(), calquefootprint.Tool, lifecycle.ScopeGlobal, "lagotto"); err != nil {
+				w.t.Fatal(err)
+			}
+		},
+		"an epoch alone": raw("epoch", func(*idleWorld) ddbtypes.AttributeValue { return &ddbtypes.AttributeValueMemberN{Value: "1"} }),
+		"a pulse alone":  raw("pulseAt", stamp),
+		"a mark alone": raw("marks", func(w *idleWorld) ddbtypes.AttributeValue {
+			return &ddbtypes.AttributeValueMemberM{Value: map[string]ddbtypes.AttributeValue{"tok": stamp(w)}}
+		}),
+		"a hold alone": raw("holds", func(*idleWorld) ddbtypes.AttributeValue {
+			return &ddbtypes.AttributeValueMemberSS{Value: []string{"lagotto"}}
+		}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, order := reapWorld(t, accountIdleReap)
+			w.calque = calquePlan(w)
+			w.markActive(reapScopes...) // the table stays when the teardown finishes
+			w.calqueIdleOnce()
+			w.clock.add(2 * time.Hour)
+			ran := w.finishedThenRemade(func() { mark(w) })
+			sum := w.run()
+			if !*ran {
+				t.Fatal("the observation never read its item back: this test raced nothing")
+			}
+			if _, ok := w.calqueItem(); !ok {
+				t.Fatalf("the creator's item was removed: %+v\n%s", sum, w.logs.String())
+			}
+			if sum.CalqueIdleActive != 1 || sum.CalqueIdleClaimed != 0 || len(*order) != 0 {
+				t.Errorf("%+v, deleted %v; want calque active, nothing claimed", sum, *order)
+			}
+			wantLogs(t, w.logs.String(), "tool=calque: its item was finished since this run read it: a calque creator marked it since (epoch ",
+				"), so it is left, the creator's; counted active, nothing claimed",
+				"region=global: active: calque: its item was made again since this run read it, and is left: ")
+		})
+	}
+}
+
+// An idle observation that made calque's item again and then failed (its
+// read back) leaves the item, and counts calque active.
+func TestAccountIdleCalqueObservationThatRemadeAnItemAndFailedCountsActive(t *testing.T) {
+	w, order := reapWorld(t, accountIdleReap)
+	w.calque = calquePlan(w)
+	w.calqueIdleOnce()
+	w.clock.add(2 * time.Hour)
+	w.finishedThenRemade(func() { w.unreadableKeys[calqueGlobalKey] = true })
+	sum := w.run()
+	delete(w.unreadableKeys, calqueGlobalKey)
+	if _, ok := w.calqueItem(); !ok {
+		t.Error("the item the observation made was removed, though its observation failed")
+	}
+	if sum.CalqueIdleActive != 1 || sum.CalqueIdleLeaseUnavailable != 0 || sum.CalqueIdleClaimed != 0 || len(*order) != 0 {
+		t.Errorf("%+v, deleted %v; want calque active, nothing claimed\n%s", sum, *order, w.logs.String())
+	}
+	wantLogs(t, w.logs.String(), "tool=calque: its item was finished since this run read it: the observation that made it again failed (",
+		"; counted active, nothing claimed")
+}
+
+// An account with more of calque's instance profiles than one EC2 filter
+// takes is asked about them 200 at a time, each profile once: a worker under
+// the first of them, or the last, is seen.
+func TestAccountIdleCalqueWorkersAreAskedForAFilterAtATime(t *testing.T) {
+	for name, at := range map[string]func(n int) int{"the first": func(int) int { return 0 }, "the last": func(n int) int { return n - 1 }} {
+		t.Run(name, func(t *testing.T) {
+			w, order := reapWorld(t, accountIdleReap)
+			fp := calquePlan(w)
+			want := []string{calqueProfile}
+			for i := range 400 {
+				name := fmt.Sprintf("calque-pool-%03d", i)
+				arn := "arn:aws:iam::" + idleAcct + ":instance-profile/" + name
+				fp.Report.Resources = append(fp.Report.Resources,
+					calqueRes(arn, calquefootprint.TypeInstanceProfile, calquefootprint.RegionGlobal, name, footprint.ClassLitter, nil))
+				want = append(want, arn)
+			}
+			slices.Sort(want)
+			w.calque = fp
+			w.calqueIdleOnce()
+			w.clock.add(graceIdle)
+			w.ec2.profileCalls = nil
+			w.ec2.calqueWorkers, w.ec2.workerProfile = 1, want[at(len(want))]
+			sum := w.run()
+			var sizes []int
+			var asked []string
+			for _, c := range w.ec2.profileCalls {
+				sizes = append(sizes, len(c))
+				asked = append(asked, c...)
+			}
+			if !slices.Equal(sizes, []int{200, 200, 1}) || !slices.Equal(asked, want) {
+				t.Errorf("asked in calls of %v for %d profile(s), want calls of 200, 200, 1, each of the %d once", sizes, len(asked), len(want))
+			}
+			if sum.CalqueIdleActive != 1 || sum.CalqueIdleClaimed != 0 || len(*order) != 0 {
+				t.Errorf("%+v, deleted %v; want calque active for the worker\n%s", sum, *order, w.logs.String())
+			}
+			wantLogs(t, w.logs.String(), "tool=calque: active: us-east-1: 1 live instance(s) run under calque's instance profiles; its grace starts over")
 		})
 	}
 }
