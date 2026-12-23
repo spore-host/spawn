@@ -252,8 +252,10 @@ type idleWorld struct {
 	report  *footprint.Report
 	// gaps are the footprint's incomplete listings (spawn#1684).
 	gaps []spawnaws.FootprintGap
-	// unreadable fails every lease read of these scopes.
-	unreadable map[string]bool
+	// unreadable fails every lease read of these scopes; unreadableKeys
+	// every read of these items, by key (tool#<tool>#<scope>).
+	unreadable     map[string]bool
+	unreadableKeys map[string]bool
 	// beforeClaim, when set, runs right before each lease claim's
 	// conditional write, with the item's key (tool#<tool>#<scope>).
 	beforeClaim func(key string)
@@ -271,7 +273,7 @@ func newIdleWorld(t *testing.T) *idleWorld {
 	w := &idleWorld{t: t, clock: &clock{t: time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)},
 		table: lifecycletest.New(), ec2: &idleEC2{regions: []string{"us-east-1"}}, fsx: &idleFSx{}, sqs: &idleSQS{},
 		infra: &infraTables{items: map[string][]map[string]ddbtypes.AttributeValue{}, err: map[string]error{}}, deleter: &recordingDeleter{},
-		calqueDeleter: &recordingDeleter{}, unreadable: map[string]bool{}}
+		calqueDeleter: &recordingDeleter{}, unreadable: map[string]bool{}, unreadableKeys: map[string]bool{}}
 	lc, err := lifecycle.New(lifecycle.Options{
 		DynamoDB:      func(string) (lifecycle.API, error) { return leaseTable{API: w.table, w: w}, nil },
 		ControlRegion: leaseControlRegion, Owner: leaseOwner, Now: w.clock.Now,
@@ -322,7 +324,8 @@ func newIdleWorld(t *testing.T) *idleWorld {
 }
 
 // leaseTable is the fake lease table, refusing to read the item of a scope
-// in w.unreadable (its key is lifecycle.ItemKey, tool#<tool>#<scope>).
+// in w.unreadable, or of a key in w.unreadableKeys (its key is
+// lifecycle.ItemKey, tool#<tool>#<scope>).
 type leaseTable struct {
 	lifecycle.API
 	w *idleWorld
@@ -332,7 +335,7 @@ var errLeaseDenied = errors.New("AccessDeniedException: not authorized to perfor
 
 func (t leaseTable) GetItem(ctx context.Context, in *dynamodb.GetItemInput, o ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
 	for _, v := range in.Key {
-		if k, ok := v.(*ddbtypes.AttributeValueMemberS); ok && t.w.unreadable[k.Value[strings.LastIndex(k.Value, "#")+1:]] {
+		if k, ok := v.(*ddbtypes.AttributeValueMemberS); ok && (t.w.unreadable[k.Value[strings.LastIndex(k.Value, "#")+1:]] || t.w.unreadableKeys[k.Value]) {
 			return nil, errLeaseDenied
 		}
 	}
