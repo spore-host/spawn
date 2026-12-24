@@ -65,6 +65,16 @@ func productionHostPaths(t *testing.T) {
 	t.Cleanup(setHostPaths(defaultSpawnCompletePath, defaultProvenanceRoot, defaultDockerInstallLogDir))
 }
 
+// productionRecordDir gives one test the production record directory, /tmp,
+// on the same terms. It sets the value directly rather than through
+// SetLocalRecordDirForTest, so nothing converts it on the way.
+func productionRecordDir(t *testing.T) {
+	t.Helper()
+	prev := localRecordDir
+	localRecordDir = defaultLocalRecordDir
+	t.Cleanup(func() { localRecordDir = prev })
+}
+
 // legacyPrefix is the results prefix the generators used to DERIVE from a bucket
 // name, before spawn#646 made it a caller-resolved parameter. The tests below
 // keep naming a bucket because that is what their assertions read, so these three

@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A task launched from the Windows CLI no longer gets relative record
+  paths in its scripts** (#1779). The task wrapper, the pooled job script
+  and the terminal-flush hook name five local files: the completion record,
+  the exit-code file, the start time, the instance facts and the hook's
+  staging file. pkg/taskproto built each with `filepath.Join("/tmp", name)`,
+  which on Windows is `\tmp\name`. Bash on the instance reads that as the
+  relative `tmpname`, resolved from each script's own working directory:
+  the wrapper runs in the user's home directory and the hook runs as root
+  from spored, so the hook need not find the record the wrapper wrote. They
+  are now joined with `path.Join`, so the scripts always get
+  `/tmp/spawn-completion.json` and the rest. A test generates every script
+  (host and container, GPU on and off) and checks that each path in it is
+  absolute with forward slashes; it runs in the Windows CI job. A second
+  test fails if pkg/taskproto's non-test code uses a `path/filepath`
+  function other than `ToSlash`, so the Linux and macOS jobs catch it too.
+  The test helpers `SetLocalRecordDirForTest` and `SetHostPathsForTest`
+  now give the scripts their directory with forward slashes, still a path
+  on the test's own machine: pkg/taskpool's exec test runs the pooled job
+  script on Windows too, and now checks that the script's record is where
+  Go reads it. On Linux and macOS every generated script is byte for byte
+  what it was.
+
 ## [0.183.0] - 2026-12-24
 
 ### Fixed
