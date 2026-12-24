@@ -976,6 +976,17 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 		calqueReaped := scope == lifecycle.ScopeGlobal && !cq.judged && h.none() && r.calqueReaps()
 		if calqueReaped {
 			calqueLeft, calqueDeleted = r.reapCalque(ctx, acct, grace, now, sum)
+			// The cross-tool hold, read once more (spawn#1785): calque had
+			// no item at this run's first read, nor at the re-check, but a
+			// calque creator may have made or marked one since, during
+			// calque's turn. It releases the lease as the re-check does,
+			// before anything of spawn's global plan is run.
+			if why := calqueItemHold(ctx, acct); why != "" {
+				sum.AccountIdleReleased++
+				log.Printf("account-idle: account=%s region=%s: active again after calque's turn (calque: %s); released", acct.accountID, scope, why)
+				releaseLease(ctx, lease, acct.accountID, scope)
+				continue
+			}
 		}
 		end := endRelease
 		if r.spawnReaps() {

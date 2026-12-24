@@ -740,8 +740,9 @@ func TestAccountIdleCalqueLeaseIdleUnderTheGraceRefusesTheTurn(t *testing.T) {
 // observed, fails. Either way nothing of calque's is deleted. A mark within
 // the hour is calque's activity, and so spawn's, for every scope
 // (calque#254): neither of spawn's is claimed. A
-// mark at the claim, on spawn's global turn (no calque item before it),
-// leaves spawn's global lease released, not finished.
+// mark at the claim, on spawn's global turn (no calque item before it), is
+// read once more after calque's turn (spawn#1785): spawn's global lease is
+// released, as at the re-check, and nothing of its plan is run.
 func TestAccountIdleACalqueCreatorsMarkFencesTheTurn(t *testing.T) {
 	calqueGlobal := "tool#" + string(calquefootprint.Tool) + "#" + lifecycle.ScopeGlobal
 	for name, tc := range map[string]struct {
@@ -753,7 +754,7 @@ func TestAccountIdleACalqueCreatorsMarkFencesTheTurn(t *testing.T) {
 			"region=global: active: calque: its lease is in use: a creator marked it active",
 			"region=us-east-1: active: calque: its lease is in use: a creator marked it active"}, nil},
 		"marked as the reaper claims": {false, []string{"tool=calque: not claimed: lifecycle: calque/global not claimable: changed while claiming",
-			"the lease is released, not finished: calque:"}, []string{reapSG, reapProfile, reapRole, reapPolicy}},
+			"region=global: active again after calque's turn (calque: its lease is in use: a creator marked it active at "}, []string{reapSG}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w, order := reapWorld(t, accountIdleReap)

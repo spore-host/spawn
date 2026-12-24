@@ -208,8 +208,15 @@ import (
 // helper, which attaches spawn's spored-baseline-policy (calque
 // internal/pool). calque's activity as its scope was judged (its item in use
 // or unreadable included) counts for every one of spawn's scopes, the global
-// one with them, and calque's item is read again in the re-check after
-// spawn's global claim, for a calque creator that marked in between.
+// one with them, and calque's item is read again (calqueItemHold), for a
+// calque creator that marked in between: in the re-check after spawn's
+// global claim; after calque's turn on spawn's global turn (no item, below),
+// where a hold releases the lease as the re-check does; and right before
+// each delete of spawn's global plan (calqueHoldDeleter, spawn#1785), where
+// a hold refuses that delete and every later one as in use, and the lease
+// is released. What was deleted before a creator marked stays deleted. A
+// mark made after the last read before a delete is not seen by it, and is
+// left to pkg/teardown's own re-check of that delete.
 //
 // calque's turn on spawn's global turn (no item). With no calque item at
 // this run's read, calque's turn runs only on the global scope's turn, while
@@ -522,7 +529,13 @@ func (r *reaper) reapScope(ctx context.Context, acct account, scope string, fp *
 		log.Printf("account-idle: account=%s region=%s: plan: %v", acct.accountID, scope, err)
 		return false, endRelease
 	}
-	res, err := footprint.Execute(ctx, plan, footprint.ModeReap, fp.reaper, lease)
+	deleter := fp.reaper
+	if scope == lifecycle.ScopeGlobal {
+		// The cross-tool hold, read again right before each delete
+		// (spawn#1785).
+		deleter = &calqueHoldDeleter{Deleter: fp.reaper, acct: acct}
+	}
+	res, err := footprint.Execute(ctx, plan, footprint.ModeReap, deleter, lease)
 	if res == nil {
 		log.Printf("account-idle: account=%s region=%s: execute: %v", acct.accountID, scope, err)
 		return false, endRelease
@@ -1086,6 +1099,44 @@ func calqueItemHold(ctx context.Context, acct account) string {
 		return "its lease is in use: " + why
 	}
 	return ""
+}
+
+// calqueHoldDeleter is spawn's global deleter with the cross-tool hold read
+// again right before each delete (spawn#1785): calqueItemHold, after
+// footprint.Execute's re-check and heartbeat, before the delete it wraps. A
+// calque creator that marks calque's item after the re-check after spawn's
+// global claim (`calque pool create` making a worker role, which attaches
+// spawn's spored-baseline-policy) is seen there, before spawn's next
+// delete. While the hold is set the delete is refused as in use
+// (teardown.InUse), as pkg/teardown refuses one a live instance holds: the
+// step is refused, what waits on it is skipped, and the lease is released
+// (endOf), so spawn's global scope is ACTIVE again and its grace starts
+// over. What was deleted before stays deleted. An item that cannot be read
+// holds it, as it does everywhere.
+//
+// Once seen, the hold refuses every later delete of the plan without
+// reading again: calque in use makes spawn's global scope active, and a
+// scope active is not deleted from. So it costs one GetItem per delete,
+// and none once held. It reads calque's item only, and writes nothing.
+type calqueHoldDeleter struct {
+	footprint.Deleter
+	acct account
+	held string
+}
+
+// Delete refuses r while calque's item holds spawn's global scope, and
+// otherwise deletes it.
+func (d *calqueHoldDeleter) Delete(ctx context.Context, r footprint.Resource) error {
+	if d.held == "" {
+		if d.held = calqueItemHold(ctx, d.acct); d.held != "" {
+			log.Printf("account-idle: account=%s region=%s: calque: %s; this delete and every later one of spawn's global plan are refused",
+				d.acct.accountID, lifecycle.ScopeGlobal, d.held)
+		}
+	}
+	if d.held != "" {
+		return teardown.InUse("calque: " + d.held)
+	}
+	return d.Deleter.Delete(ctx, r)
 }
 
 // calqueDeletable is how many of fp's rows are deletable; none for a
