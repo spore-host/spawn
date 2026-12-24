@@ -175,6 +175,24 @@ import (
 // grace and takes no lease. Only calque's reap claims it, and only that reap
 // finishes it.
 //
+// # A stale lease (spawn#1762)
+//
+// A run that ends while it holds a lease (the invocation's 900 s timeout, a
+// crash) neither releases nor finishes it. The lease stays claimed, and the
+// scope in use, until its heartbeat is StaleAfter (20 min) old. The next
+// write to the item that a run makes after that ends it: spawn's Observe
+// (whichever verdict it records, it removes a stale lease), calque's idle
+// Observe or ActivateIfUnchanged, or a ClaimIfUnchanged, which takes a stale
+// lease over.
+// The sweep compares the item as it read it with what that write left, and
+// logs the lease it ended ("stale lease taken over by this run's
+// observation|activation|claim", naming its holder, the step it last
+// recorded and its last heartbeat), counted once, in
+// account_idle_stale_takeovers or calque_idle_stale_takeovers. Taking it over
+// is safe, and already was: the lease fences one teardown from another, and
+// a stale lease is one no live holder can still act under (its next Step
+// fails). The line exists so that such a run is seen.
+//
 // # Held plans (spawn#1684)
 //
 // A plan is HELD, never run, while either of these holds:
@@ -816,6 +834,9 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 			continue
 		}
 		sum.AccountIdleScopes++
+		// A lease left stale by a run that died is ended by this
+		// observation, or by the claim below (A stale lease).
+		stale := staleLease(acct.lease, it)
 		// The signals' verdict, recorded; then the item as it now stands is
 		// judged by the timed rules (see The lease).
 		observed, _, err := acct.lease.Observe(ctx, fs.Tool, scope, active)
@@ -825,6 +846,9 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 			j.state = scopeUnavailable
 			judged = append(judged, j)
 			continue
+		}
+		if staleLeaseEnded(stale, observed) {
+			tookOverStaleLease(acct, string(fs.Tool), scope, stale, "observation", now, sum)
 		}
 		j.item = observed
 		inUse := leasejudge.WhyInUse(acct.lease, observed)
@@ -899,6 +923,11 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 			continue
 		}
 		sum.AccountIdleClaimed++
+		if j.item.Lease != nil {
+			// ClaimIfUnchanged claims an item that carries a lease only by
+			// taking a stale one over, and this one did.
+			tookOverStaleLease(acct, string(fs.Tool), scope, j.item.Lease, "claim", now, sum)
+		}
 		// Re-read every signal now that the lease stops new creators: activity
 		// that started since the verdict above releases the claim.
 		recheck := r.accountVerdict(ctx, acct, infra.fresh(ctx), now, nil)
@@ -1105,6 +1134,46 @@ func releaseLease(ctx context.Context, lease *lifecycle.Lease, account, scope st
 	if err := lease.Release(ctx); err != nil {
 		log.Printf("account-idle: account=%s region=%s: release the lease: %v", account, scope, err)
 	}
+}
+
+// staleLease is the lease on it, as this run read it, when that lease is
+// stale (lifecycle LeaseStale: no heartbeat for StaleAfter), else nil. See
+// A stale lease.
+func staleLease(c *lifecycle.Client, it lifecycle.Item) *lifecycle.LeaseInfo {
+	if it.Lease == nil || !c.LeaseStale(it) {
+		return nil
+	}
+	l := *it.Lease
+	return &l
+}
+
+// staleLeaseEnded reports whether after, the item as this run's write left
+// it, no longer carries stale (false for no stale lease).
+func staleLeaseEnded(stale *lifecycle.LeaseInfo, after lifecycle.Item) bool {
+	return stale != nil && (after.Lease == nil || after.Lease.Token != stale.Token)
+}
+
+// tookOverStaleLease logs and counts a stale lease that this run's write
+// (by: "observation", "activation" or "claim") ended, for spawn's scope or
+// calque's item (spawn#1762, A stale lease).
+func tookOverStaleLease(acct account, tool, scope string, stale *lifecycle.LeaseInfo, by string, now time.Time, sum *Summary) {
+	where := "region=" + scope
+	if tool == string(calquefootprint.Tool) {
+		where = "tool=calque"
+		sum.CalqueIdleStaleTakeovers++
+	} else {
+		sum.AccountIdleStaleTakeovers++
+	}
+	step := ""
+	if stale.Step != "" {
+		step = fmt.Sprintf(", at step %q", stale.Step)
+	}
+	why := "its holder ended without releasing or finishing it"
+	if stale.Owner == leaseOwner {
+		why = "a reaper run ended without releasing or finishing it, most likely an invocation that timed out mid-teardown"
+	}
+	log.Printf("account-idle: account=%s %s: stale lease taken over by this run's %s: held by %s%s, last heartbeat %s (%s before this run): %s",
+		acct.accountID, where, by, stale.Owner, step, stale.Heartbeat.UTC().Format(time.RFC3339), now.Sub(stale.Heartbeat).Round(time.Minute), why)
 }
 
 // reportScope runs the plan for scope in report mode, under the real lease,

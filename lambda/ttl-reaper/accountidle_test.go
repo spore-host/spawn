@@ -284,8 +284,15 @@ type idleWorld struct {
 	// observation's, a creator's, ActivateIfUnchanged's), with its key.
 	beforeGet   func(key string)
 	beforeWrite func(key string)
-	calque      *calquefootprint.Footprint
-	calqErr     error
+	// skipWrite, when set and true for a key, makes a transaction that
+	// writes that item succeed with nothing written: an observation that
+	// records nothing, as libs's does when the item changed under it.
+	skipWrite func(key string) bool
+	// failUpdate, when set, can fail an UpdateItem (a claim, a heartbeat, a
+	// release) before it is made: its error, or nil to make it.
+	failUpdate func(in *dynamodb.UpdateItemInput) error
+	calque     *calquefootprint.Footprint
+	calqErr    error
 	// calqueDeleter is calque's deleter in reap mode (spawn#1657).
 	calqueDeleter *recordingDeleter
 	r             *reaper
@@ -378,6 +385,11 @@ func (t leaseTable) GetItem(ctx context.Context, in *dynamodb.GetItemInput, o ..
 // a lease), so a test can change the item between the claim's read and the
 // condition its write is made on.
 func (t leaseTable) UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput, o ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
+	if t.w.failUpdate != nil {
+		if err := t.w.failUpdate(in); err != nil {
+			return nil, err
+		}
+	}
 	if _, claim := in.ExpressionAttributeValues[":lease"]; claim && t.w.beforeClaim != nil {
 		for _, v := range in.Key {
 			if k, ok := v.(*ddbtypes.AttributeValueMemberS); ok {
@@ -398,6 +410,16 @@ func (t leaseTable) TransactWriteItems(ctx context.Context, in *dynamodb.Transac
 			}
 			if k, ok := ti.Update.Key["pk"].(*ddbtypes.AttributeValueMemberS); ok {
 				t.w.beforeWrite(k.Value)
+			}
+		}
+	}
+	if t.w.skipWrite != nil {
+		for _, ti := range in.TransactItems {
+			if ti.Update == nil {
+				continue
+			}
+			if k, ok := ti.Update.Key["pk"].(*ddbtypes.AttributeValueMemberS); ok && t.w.skipWrite(k.Value) {
+				return &dynamodb.TransactWriteItemsOutput{}, nil
 			}
 		}
 	}

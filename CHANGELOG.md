@@ -7,7 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The TTL reaper alarms when the account-idle sweep's reap fails, and
+  logs when it takes over a stale lease** (#1762). Until now nothing
+  watched `account_idle_failed`: a reap whose deletes failed released its
+  lease and tried again a day later, and only the logs said so.
+  - A new metric filter, `AccountIdleReapFailedMetricFilter`, matches the
+    summary line each scope's reap logs (`account-idle REAP ...
+    failed=N left_for_now=...`) when N is 1 or more. That covers spawn's
+    scopes and calque's. Its alarm, `spawn-ttl-reaper-<env>-account-idle-reap-failed`,
+    notifies `AlarmTopicArn`, when one is set, within the hour. Both exist only with
+    `AlarmsEnabled=true`, as the other alarms do. The filter reads `failed=`
+    rather than `outcome=failed` because the count also includes rows
+    stopped by a heartbeat that failed for any reason other than losing the
+    lease. Report mode deletes nothing, so it never matches.
+  - A run that ends while it holds a lease (the 900 s timeout, mid-reap)
+    leaves the scope claimed until the lease is 20 minutes stale. That was
+    already safe. Now the run that ends the stale lease logs it once:
+    `account-idle: account=<id> region=<scope>: stale lease taken over by
+    this run's observation` (or `activation`, or `claim`), with the lease's
+    holder, the last step it recorded and its last heartbeat. The line uses
+    `tool=calque` for calque's item. Each takeover counts in the new
+    Summary fields `account_idle_stale_takeovers` and
+    `calque_idle_stale_takeovers`.
+
+  The template parts take effect on the next reaper SAM deploy (`make
+  deploy` in `lambda/ttl-reaper`), with the code. The template adds two
+  resources and changes no IAM, parameter or mode default. A reaper
+  deployed with `spawn reaper deploy` gets the log line and the counters
+  with its next deploy. It does not get the alarm or the concurrency limit
+  below, which belong to the SAM template.
+
 ### Fixed
+
+- **Two TTL reaper runs can no longer overlap** (#1762). A run may take up
+  to the function's 900 s timeout, and the schedule fires every 10
+  minutes, so a long run could still be going when the next one started.
+  The account-idle lease fenced that sweep, but no other sweep takes it.
+  The template now sets `ReservedConcurrentExecutions: 1` on
+  `spawn-ttl-reaper-<env>`. Lambda retries a scheduled tick it throttles for
+  up to 6 hours, so the tick runs late rather than being dropped. A
+  synchronous `aws lambda invoke` during a run now fails with
+  `TooManyRequestsException`; retry it after the run ends. The
+  `…-not-invoked` alarm still works: retried ticks start less than its 30
+  minutes apart. This takes effect on the next reaper SAM deploy. That
+  deploy fails if reserving 1 would take the account's unreserved
+  concurrency below Lambda's minimum.
 
 - **A task launched from the Windows CLI no longer gets relative record
   paths in its scripts** (#1779). The task wrapper, the pooled job script

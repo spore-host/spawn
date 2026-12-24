@@ -976,6 +976,11 @@ type Summary struct {
 	AccountIdleLeftForNow int `json:"account_idle_left_for_now"`
 	AccountIdleFailed     int `json:"account_idle_failed"`
 	AccountIdleFinished   int `json:"account_idle_finished"`
+	// AccountIdleStaleTakeovers counts the stale leases on spawn's scopes
+	// this run ended (spawn#1762, accountidle.go, A stale lease): each left
+	// by a run that ended while it held the lease, most likely one that
+	// timed out mid-teardown. In either mode: report mode claims too.
+	AccountIdleStaleTakeovers int `json:"account_idle_stale_takeovers"`
 	// calque's scope, judged on its own lease item each run (calque#254):
 	// Active counts calque active (its item in use or changed since its
 	// read, or its footprint or workers active or not read whole), Waiting
@@ -998,6 +1003,9 @@ type Summary struct {
 	CalqueIdleLeftForNow int `json:"calque_idle_left_for_now"`
 	CalqueIdleFailed     int `json:"calque_idle_failed"`
 	CalqueIdleFinished   int `json:"calque_idle_finished"`
+	// CalqueIdleStaleTakeovers is AccountIdleStaleTakeovers for calque's
+	// item.
+	CalqueIdleStaleTakeovers int `json:"calque_idle_stale_takeovers"`
 
 	// The self-hosted reaper's removal of itself (#1655), report mode:
 	// Planned counts plans logged, OneShots their jobs, Blocked the runs
