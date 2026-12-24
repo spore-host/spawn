@@ -31,6 +31,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Go reads it. On Linux and macOS every generated script is byte for byte
   what it was.
 
+- **A pipeline's `notification_email` sends its notifications** (#1733).
+  `spawn pipeline launch` read the address from the definition but left it
+  out of the run's record, the only place the orchestrator looks. So no
+  pipeline had ever sent a notification, and nothing said so. Now:
+  - The run's record carries the address.
+  - The orchestrator subscribes the address to the pipeline's
+    `spawn-pipeline-<pipeline_id>` SNS topic, in the orchestrator's region,
+    when the run starts. AWS then emails the address a subscription
+    confirmation, and delivers nothing to it until the link in it is
+    followed. Before, the address was subscribed only by the run's last
+    message, so even a working record would never have delivered that
+    message.
+  - The run emails the address when it ends: COMPLETED; FAILED, because a
+    stage failed, the run passed its deadline, or (new) setting up its
+    resources failed; or CANCELLED, because its estimated cost passed
+    `max_cost_usd`. A cancel or `--replace` you ask for sends nothing.
+  - A run launched by an older spawn, whose record has no address, takes it
+    from the definition that spawn uploaded, so it notifies too once the
+    orchestrator is redeployed.
+  - `spawn pipeline validate` and `launch` refuse a `notification_email`
+    that is not one bare address, which SNS would refuse. `launch` prints
+    where notifications go and that the address must confirm, and
+    `validate` lists them.
+
+  The orchestrator half takes effect when `spawn-pipeline-orchestrator` is
+  redeployed. That is a code-only deploy: its role already has the SNS grants
+  this uses (#254, #1377).
+
 ## [0.183.0] - 2026-12-24
 
 ### Fixed

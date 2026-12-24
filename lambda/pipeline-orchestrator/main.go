@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -40,7 +41,6 @@ import (
 const (
 	defaultTableName = "spawn-pipeline-orchestration"
 	maxExecutionDur  = 13 * time.Minute
-	pollInterval     = 10 * time.Second
 
 	// defaultStageRegion is where a stage with no region launches. The launch,
 	// the user data and the cleanup all go through stageRegion so they agree;
@@ -91,6 +91,29 @@ type runInstancesAPI interface {
 	RunInstances(ctx context.Context, params *ec2.RunInstancesInput, optFns ...func(*ec2.Options)) (*ec2.RunInstancesOutput, error)
 }
 
+// snsAPI is what the orchestrator needs from SNS for a run's notifications:
+// the pipeline's topic, the email subscription and the publish. An interface
+// so tests can see what is sent, and to whom.
+type snsAPI interface {
+	CreateTopic(ctx context.Context, params *sns.CreateTopicInput, optFns ...func(*sns.Options)) (*sns.CreateTopicOutput, error)
+	ListSubscriptionsByTopic(ctx context.Context, params *sns.ListSubscriptionsByTopicInput, optFns ...func(*sns.Options)) (*sns.ListSubscriptionsByTopicOutput, error)
+	Subscribe(ctx context.Context, params *sns.SubscribeInput, optFns ...func(*sns.Options)) (*sns.SubscribeOutput, error)
+	Publish(ctx context.Context, params *sns.PublishInput, optFns ...func(*sns.Options)) (*sns.PublishOutput, error)
+	Options() sns.Options
+}
+
+// pollInterval is how long the orchestrator waits between passes, and nowFn
+// the time each pass runs at. Variables so a test can drive a run through its
+// passes without waiting.
+var (
+	pollInterval = 10 * time.Second
+	nowFn        = time.Now
+)
+
+// definitionCacheDir is where downloadPipelineDefinition caches definitions:
+// the Lambda's /tmp, which outlives an invocation on a warm instance.
+var definitionCacheDir = "/tmp"
+
 // Seams over the AWS side effects, replaced in tests.
 var (
 	launchEC2ForRegion = func(ctx context.Context, region string) (runInstancesAPI, error) {
@@ -136,6 +159,7 @@ var (
 	saveStateFn  = savePipelineState
 	reinvokeFn   = reinvokeSelf
 	notifyFn     = sendNotification
+	subscribeFn  = subscribeNotificationEmail
 	cleanupNetFn = cleanupNetworkResources
 	putObjectFn  = func(ctx context.Context, in *s3.PutObjectInput) error {
 		_, err := s3Client.PutObject(ctx, in)
@@ -162,7 +186,7 @@ var (
 	dynamodbClient *dynamodb.Client
 	s3Client       *s3.Client
 	lambdaClient   *lambdasvc.Client
-	snsClient      *sns.Client
+	snsClient      snsAPI
 	tableName      string
 )
 
@@ -215,6 +239,7 @@ func handler(ctx context.Context, event PipelineEvent) error {
 	if err != nil {
 		return fmt.Errorf("failed to download pipeline definition: %w", err)
 	}
+	adoptNotificationEmail(state, pipelineDef)
 
 	// Check if pipeline is already in terminal state
 	if state.Status == pipeline.StatusCompleted || state.Status == pipeline.StatusFailed || state.Status == pipeline.StatusCancelled {
@@ -224,13 +249,29 @@ func handler(ctx context.Context, event PipelineEvent) error {
 
 	// Setup resources if INITIALIZING
 	if state.Status == pipeline.StatusInitializing {
+		// The notification email is subscribed when the run starts, so its
+		// confirmation arrives while the run is in flight. SNS delivers
+		// nothing to an unconfirmed address, and the address used to be
+		// subscribed only by the first notification, the run's last message,
+		// which so never reached it (#1733).
+		if err := subscribeFn(ctx, state); err != nil {
+			log.Printf("Warning: could not subscribe the notification email to the run's topic: %v", err)
+		}
 		log.Println("Setting up pipeline resources...")
 		if err := setupPipelineResources(ctx, state, pipelineDef); err != nil {
 			state.Status = pipeline.StatusFailed
 			state.CompletedAt = timePtr(time.Now())
-			_ = savePipelineState(ctx, state)
+			saveErr := savePipelineState(ctx, state)
 			// Groups already created in other regions are recorded in state.
 			cleanupNetFn(ctx, state)
+			// Not for a run that was replaced meanwhile: the record is the new run's.
+			if !errors.Is(saveErr, errSuperseded) {
+				msg := fmt.Sprintf("Pipeline %s (%s) failed before any stage launched: setting up its resources failed: %v\n\nPipeline ID: %s",
+					state.PipelineName, state.PipelineID, err, state.PipelineID)
+				if nerr := notifyFn(ctx, state, "Spawn Pipeline: FAILED (setup)", msg); nerr != nil {
+					log.Printf("Warning: Failed to send setup failure notification: %v", nerr)
+				}
+			}
 			return fmt.Errorf("failed to setup resources: %w", err)
 		}
 		state.Status = pipeline.StatusRunning
@@ -315,7 +356,7 @@ func downloadPipelineDefinition(ctx context.Context, s3Key string) (*pipeline.Pi
 	bucket, key := parts[0], parts[1]
 
 	// Check cache in /tmp
-	cacheFile := fmt.Sprintf("/tmp/%s", strings.ReplaceAll(key, "/", "_"))
+	cacheFile := filepath.Join(definitionCacheDir, strings.ReplaceAll(key, "/", "_"))
 	if data, err := os.ReadFile(cacheFile); err == nil {
 		log.Printf("Using cached pipeline definition from %s", cacheFile)
 		var p pipeline.Pipeline
@@ -621,7 +662,7 @@ func runPipelinePollingLoop(ctx context.Context, state *pipeline.PipelineState, 
 	}
 
 	for {
-		done, err := pollOnce(ctx, state, pipelineDef, order, time.Now())
+		done, err := pollOnce(ctx, state, pipelineDef, order, nowFn())
 		if err != nil || done {
 			return err
 		}
@@ -728,7 +769,7 @@ func pollOnce(ctx context.Context, state *pipeline.PipelineState, pipelineDef *p
 
 		case pipeline.StageStatusLaunching:
 			// Check if instances are running
-			if allInstancesRunning(ctx, stageState) {
+			if allInstancesRunning(ctx, stageState, now) {
 				log.Printf("Stage %s instances all running", stageID)
 				stageState.Status = pipeline.StageStatusRunning
 				madeProgress = true
@@ -1409,13 +1450,13 @@ exit 0
 	return base64.StdEncoding.EncodeToString([]byte(script)), nil
 }
 
-func allInstancesRunning(ctx context.Context, stageState *pipeline.StageState) bool {
+func allInstancesRunning(ctx context.Context, stageState *pipeline.StageState, now time.Time) bool {
 	// TODO: Query EC2 to check instance states
-	// For now, simple heuristic: if launched > 1 minute ago, assume running
+	// For now, simple heuristic: if launched > 1 minute before this pass, assume running
 	if stageState.LaunchedAt == nil {
 		return false
 	}
-	return time.Since(*stageState.LaunchedAt) > 1*time.Minute
+	return now.Sub(*stageState.LaunchedAt) > 1*time.Minute
 }
 
 type stageOutcome int
@@ -1822,7 +1863,36 @@ func reinvokeSelf(ctx context.Context, pipelineID, runID string) error {
 	return err
 }
 
-// sendNotification sends an SNS notification if NotificationEmail is configured
+// adoptNotificationEmail fills in the run's notification email from its
+// definition when the record has none. `spawn pipeline launch` before #1733
+// uploaded the address in the definition but left it out of the record, which
+// is all the notification path reads, so such a run notified no one. With
+// this, it does once this orchestrator runs it. A record's own address wins.
+func adoptNotificationEmail(state *pipeline.PipelineState, def *pipeline.Pipeline) {
+	if state.NotificationEmail == "" && def != nil {
+		state.NotificationEmail = def.NotificationEmail
+	}
+}
+
+// subscribeNotificationEmail creates the run's notification topic and
+// subscribes its notification email, when the run starts. Without an address
+// it does nothing.
+func subscribeNotificationEmail(ctx context.Context, state *pipeline.PipelineState) error {
+	if state.NotificationEmail == "" {
+		return nil
+	}
+	topicARN, err := getOrCreateNotificationTopic(ctx, state.PipelineID, state.CreatedAt)
+	if err != nil {
+		return fmt.Errorf("get notification topic: %w", err)
+	}
+	if _, err := ensureEmailSubscription(ctx, topicARN, state.NotificationEmail); err != nil {
+		return fmt.Errorf("subscribe to %s: %w", topicARN, err)
+	}
+	return nil
+}
+
+// sendNotification publishes a notification to the run's topic, if the run has
+// a notification email, subscribing the address first if it is not.
 func sendNotification(ctx context.Context, state *pipeline.PipelineState, subject, message string) error {
 	if state.NotificationEmail == "" {
 		return nil // No notification configured
@@ -1835,8 +1905,10 @@ func sendNotification(ctx context.Context, state *pipeline.PipelineState, subjec
 	}
 
 	// Subscribe email if not already subscribed
-	if err := ensureEmailSubscription(ctx, topicARN, state.NotificationEmail); err != nil {
+	if pending, err := ensureEmailSubscription(ctx, topicARN, state.NotificationEmail); err != nil {
 		log.Printf("Warning: Failed to ensure email subscription: %v", err)
+	} else if pending {
+		log.Printf("Warning: the notification email has not confirmed its subscription to %s, so SNS will not deliver %q to it", topicARN, subject)
 	}
 
 	// Publish message
@@ -1881,30 +1953,38 @@ func pipelineTopicTags(region string, createdAt time.Time) map[string]string {
 	return sporetags.At(region, "", createdAt)
 }
 
-func ensureEmailSubscription(ctx context.Context, topicARN, email string) error {
+// pendingSubscriptionARN is the SubscriptionArn SNS lists for a subscription
+// whose endpoint has not confirmed it.
+const pendingSubscriptionARN = "PendingConfirmation"
+
+// ensureEmailSubscription subscribes email to the topic unless it already is.
+// pending reports that the address has not confirmed its subscription, so SNS
+// delivers nothing to it yet; a new email subscription always starts so.
+func ensureEmailSubscription(ctx context.Context, topicARN, email string) (pending bool, err error) {
 	// List existing subscriptions
 	output, err := snsClient.ListSubscriptionsByTopic(ctx, &sns.ListSubscriptionsByTopicInput{
 		TopicArn: aws.String(topicARN),
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// Check if email already subscribed
 	for _, sub := range output.Subscriptions {
 		if sub.Endpoint != nil && *sub.Endpoint == email {
-			return nil // Already subscribed
+			return aws.ToString(sub.SubscriptionArn) == pendingSubscriptionARN, nil
 		}
 	}
 
 	// Subscribe email
-	_, err = snsClient.Subscribe(ctx, &sns.SubscribeInput{
+	if _, err := snsClient.Subscribe(ctx, &sns.SubscribeInput{
 		TopicArn: aws.String(topicARN),
 		Protocol: aws.String("email"),
 		Endpoint: aws.String(email),
-	})
-
-	return err
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func timePtr(t time.Time) *time.Time {

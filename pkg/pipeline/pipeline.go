@@ -3,6 +3,7 @@ package pipeline
 import (
 	"encoding/json"
 	"fmt"
+	"net/mail"
 	"os"
 	"path"
 	"strings"
@@ -38,7 +39,14 @@ type Pipeline struct {
 	// Budget controls
 	MaxCostUSD *float64 `json:"max_cost_usd,omitempty"`
 
-	// Notifications
+	// NotificationEmail is the address the orchestrator emails when the run
+	// ends: COMPLETED, FAILED (a stage failed, setup failed, or the run passed
+	// its deadline) or CANCELLED because its estimated cost passed
+	// max_cost_usd. A cancel or --replace you ask for sends none. The mail goes
+	// through the pipeline's spawn-pipeline-<pipeline_id> SNS topic, in the
+	// orchestrator's region; the address is subscribed when the run starts, and
+	// SNS delivers nothing to it until its confirmation link is followed.
+	// Empty: no notifications.
 	NotificationEmail string `json:"notification_email,omitempty"`
 }
 
@@ -304,6 +312,10 @@ func (p *Pipeline) Validate() error {
 		return fmt.Errorf("s3_bucket is required")
 	}
 
+	if err := validateNotificationEmail(p.NotificationEmail); err != nil {
+		return err
+	}
+
 	// Build stage ID map for dependency validation
 	stageIDs := make(map[string]bool)
 	for _, stage := range p.Stages {
@@ -329,6 +341,21 @@ func (p *Pipeline) Validate() error {
 	}
 
 	return p.validateStreamRegions()
+}
+
+// validateNotificationEmail rejects a notification_email that is not one bare
+// address. The orchestrator subscribes it to the run's SNS topic, and SNS
+// refuses anything else; that refusal is only a warning in the orchestrator's
+// log, so the run would send its notifications to no one (#1733). Empty means
+// no notifications.
+func validateNotificationEmail(email string) error {
+	if email == "" {
+		return nil
+	}
+	if a, err := mail.ParseAddress(email); err != nil || a.Address != email {
+		return fmt.Errorf("notification_email must be one email address, like user@example.com, got %q", email)
+	}
+	return nil
 }
 
 // validateStreamRegions rejects a stream-mode data_input whose source stage is

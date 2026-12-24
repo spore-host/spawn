@@ -93,3 +93,27 @@ instance profile is granted `s3_bucket/<s3_prefix>/*` only. `collect` used to
 read them, so on every example that set them it reported "No results found"
 (#989). To keep a pipeline's results in a particular bucket, make that its
 `s3_bucket`. `validate` and `launch` warn when a definition still sets them.
+
+## Notifications
+
+Set `notification_email` to one address, as `ml-training.json` does, and the
+orchestrator emails it when the run ends:
+
+| the run ends | subject |
+|---|---|
+| every stage completed | `Spawn Pipeline: COMPLETED` |
+| a stage failed (with `on_failure: continue`, once the others finish) | `Spawn Pipeline: FAILED` |
+| it passed its deadline (every stage's timeout plus allowances) | `Spawn Pipeline: FAILED (deadline exceeded)` |
+| setting up its security or placement groups failed | `Spawn Pipeline: FAILED (setup)` |
+| its estimated cost passed `max_cost_usd` | `Spawn Pipeline: Budget Exceeded` |
+
+A `spawn pipeline cancel` or `launch --replace` you ask for sends nothing.
+
+The mail comes through Amazon SNS, from the pipeline's
+`spawn-pipeline-<pipeline_id>` topic in the orchestrator's region. When a run
+starts, the orchestrator subscribes the address to it, and AWS emails the
+address a subscription confirmation. **SNS delivers nothing until the link in
+that email is followed**, so a run that ends first is not reported to it. A
+confirmed address stays subscribed for later runs of the same `pipeline_id`,
+while the topic exists. `validate` refuses a value that is not one bare address (`Name <a@b.c>`, a
+list), which SNS would refuse.
