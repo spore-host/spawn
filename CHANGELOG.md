@@ -16,8 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A new metric filter, `AccountIdleReapFailedMetricFilter`, matches the
     summary line each scope's reap logs (`account-idle REAP ...
     failed=N left_for_now=...`) when N is 1 or more. That covers spawn's
-    scopes and calque's. Its alarm, `spawn-ttl-reaper-<env>-account-idle-reap-failed`,
-    notifies `AlarmTopicArn`, when one is set, within the hour. Both exist only with
+    scopes and calque's. Its alarm,
+    `spawn-ttl-reaper-<env>-account-idle-reap-failed`, notifies
+    `AlarmTopicArn`, when one is set, within the hour. Both exist only with
     `AlarmsEnabled=true`, as the other alarms do. The filter reads `failed=`
     rather than `outcome=failed` because the count also includes rows
     stopped by a heartbeat that failed for any reason other than losing the
