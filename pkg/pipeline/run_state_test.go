@@ -105,8 +105,9 @@ func TestNewRunStateCopiesEveryNamesakeSetting(t *testing.T) {
 
 	got := reflect.ValueOf(NewRunState(&p, RunInfo{})).Elem()
 	for _, name := range shared {
-		want := pv.FieldByName(fieldByJSON(t, pv.Type(), name))
-		have := got.FieldByName(stateFields[name].Name)
+		// The names come from the two struct types' own fields, not from input.
+		want := pv.FieldByName(fieldByJSON(t, pv.Type(), name)) // nosemgrep: go.lang.security.audit.unsafe-reflect-by-name.unsafe-reflect-by-name
+		have := got.FieldByName(stateFields[name].Name)         // nosemgrep: go.lang.security.audit.unsafe-reflect-by-name.unsafe-reflect-by-name
 		if !reflect.DeepEqual(want.Interface(), have.Interface()) {
 			t.Errorf("%s: the record has %v, the definition %v: launch does not copy it, so the orchestrator never sees it",
 				name, describe(have), describe(want))
