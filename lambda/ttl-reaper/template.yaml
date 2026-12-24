@@ -566,6 +566,18 @@ Resources:
       CodeUri: build/
       MemorySize: 256
       Timeout: 900
+      # One run at a time (spawn#1762). A run may take up to the 900 s Timeout and
+      # the Schedule fires every 10 minutes by default, so without this two runs can
+      # overlap. The account-idle lease fences that sweep; no other sweep takes it.
+      # Every invoker is asynchronous (the schedule, and the InstanceEvents rule
+      # when on): Lambda queues an event it throttles here and retries it for up
+      # to 6 hours, so an overlapping tick runs late rather than not at all. A
+      # synchronous `aws lambda invoke` during a run fails with
+      # TooManyRequestsException; retry it once the run ends. 1, never 0: 0
+      # stops every invocation (the not-invoked alarm below). Reserving it takes 1
+      # from the account's unreserved concurrency, which Lambda refuses to leave
+      # below its minimum, so a deploy into an account at that floor fails here.
+      ReservedConcurrentExecutions: 1
       Environment:
         Variables:
           REAPER_ROLE_ARNS: !Join [',', !Ref RoleArns]
@@ -1538,6 +1550,66 @@ Resources:
       AlarmActions: !If [AlarmActionsEnabled, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
       OKActions: !If [AlarmActionsEnabled, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
 
+  # The account-idle sweep's reap (spawn#1657) left a row failed (spawn#1762).
+  # The line this matches is the per-scope summary each reap logs as soon as its
+  # plan has run, spawn's and calque's alike:
+  #   account-idle REAP [tool=calque ]account=<id> ... failed=<n> left_for_now=<n> lease=<end>
+  # Its failed= is that scope's share of account_idle_failed (calque's, of
+  # calque_idle_failed): rows with outcome=failed, and rows stopped by a heartbeat
+  # that failed for a reason other than the lease being lost. A pattern on
+  # outcome=failed alone would miss those stopped rows. The run's Summary is not
+  # matched: it is logged with %+v, not as JSON, so no
+  # { $.account_idle_failed > 0 } pattern can match it, and a run that times out
+  # never logs it. A regex rather than a quoted literal, the only form that tells
+  # failed=0 from failed=3 here. CloudWatch regex has no literal-space symbol,
+  # hence \s. Report mode logs no such line: it deletes nothing, so nothing fails.
+  # TestAccountIdleReapFailedFilterMatchesTheReapsOwnLines runs the sweep and
+  # checks this pattern against what it logs.
+  AccountIdleReapFailedMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Condition: ObservabilityEnabled
+    Properties:
+      LogGroupName: !Ref LogGroup
+      FilterPattern: '%account-idle\sREAP\s.*\sfailed=[1-9][0-9]*\sleft_for_now=%'
+      MetricTransformations:
+        - MetricName: AccountIdleReapFailed
+          MetricNamespace: !Sub spawn/ttl-reaper/${Environment}
+          MetricValue: '1'
+          DefaultValue: 0
+
+  AccountIdleReapFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ObservabilityEnabled
+    Properties:
+      AlarmName: !Sub spawn-ttl-reaper-${Environment}-account-idle-reap-failed
+      AlarmDescription: !Sub >
+        The account-idle sweep's reap could not delete part of an idle member
+        account's footprint: a delete or its re-check failed, or the lease
+        heartbeat before a delete failed. What failed is left, with whatever
+        waits on it (after a failed heartbeat, the rest of the plan); the lease
+        is released, and the scope is planned again a grace later (24 h by
+        default), so this recurs until the cause is fixed. Each datapoint is one
+        scope's reap, spawn's or calque's.
+
+        Most likely a member account's spawn-ttl-reaper-ec2 role predates the
+        reap grants (AccessDenied): redeploy it from
+        ttl-reaper-cross-account-role.yaml. To find the rows: in log group
+        /aws/lambda/spawn-ttl-reaper-${Environment}, filter for
+        "account-idle REAP" and "outcome=failed" (or "outcome=stopped"). Each
+        row names the account, scope, resource and error.
+      Namespace: !Sub spawn/ttl-reaper/${Environment}
+      MetricName: AccountIdleReapFailed
+      Statistic: Sum
+      # One datapoint per failing scope, once per grace: page within the hour
+      # of the run that failed.
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [AlarmActionsEnabled, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
+      OKActions: !If [AlarmActionsEnabled, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
+
   # A run that dies outright — panic, timeout, OOM, a bad deploy — never reaches the
   # code that emits any sentinel above, so those alarms stay silent precisely when
   # things are worst. This one covers that gap and needs no log parsing.
@@ -1583,6 +1655,12 @@ Resources:
   # Period is 1800s (~3 missed ticks at the default rate(10 minutes)) so a
   # single skipped invocation doesn't page, but the reaper going fully silent
   # is caught within the hour rather than passing unnoticed indefinitely.
+  #
+  # The function's ReservedConcurrentExecutions of 1 (spawn#1762) does not
+  # starve it. A throttled tick is not counted in Invocations, but Lambda
+  # retries it, backing off to at most 5 minutes, so even runs that each take
+  # the full 900 s Timeout start under 1800 s apart. Concurrency 0 is still a
+  # cause, as the description says.
   NotInvokedAlarm:
     Type: AWS::CloudWatch::Alarm
     Condition: ObservabilityEnabled

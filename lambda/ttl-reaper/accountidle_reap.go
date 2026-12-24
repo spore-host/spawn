@@ -804,6 +804,9 @@ func (r *reaper) calqueScope(ctx context.Context, acct account, grace time.Durat
 		sum.CalqueIdleActive++
 		return active("its lease is in use: "+why, "in use by its lease: %s; not read or reaped", why)
 	}
+	// A lease left stale by a run that died is ended by the activation or
+	// the observation below, or by the claim (accountidle.go, A stale lease).
+	stale := staleLease(acct.lease, it)
 	fp, why, known := r.readCalqueActivity(ctx, acct, now)
 	if !known || why != "" {
 		// Active, or a reading not whole (a footprint not read whole, workers
@@ -815,7 +818,7 @@ func (r *reaper) calqueScope(ctx context.Context, acct account, grace time.Durat
 		if !known {
 			counted = "counted active, "
 		}
-		return active(why, "active: %s; %s%s", why, counted, r.activateCalque(ctx, acct, it, sum))
+		return active(why, "active: %s; %s%s", why, counted, r.activateCalque(ctx, acct, it, stale, now, sum))
 	}
 	// An idle reading, made whole: recorded as spawn's are, idleSince set by
 	// the first idle observation since the last activation. An idle
@@ -843,6 +846,9 @@ func (r *reaper) calqueScope(ctx context.Context, acct account, grace time.Durat
 	}
 	j.read, j.footprint = true, ""
 	observed := o.Item
+	if staleLeaseEnded(stale, observed) {
+		tookOverStaleLease(acct, string(tool), lifecycle.ScopeGlobal, stale, "observation", now, sum)
+	}
 	if inUse := leasejudge.WhyInUse(acct.lease, observed); inUse != "" {
 		// In use since the read above: the idle observation left it alone.
 		sum.CalqueIdleActive++
@@ -878,6 +884,11 @@ func (r *reaper) calqueScope(ctx context.Context, acct account, grace time.Durat
 		return j
 	}
 	sum.CalqueIdleClaimed++
+	if observed.Lease != nil {
+		// ClaimIfUnchanged claims an item that carries a lease only by
+		// taking a stale one over, and this one did.
+		tookOverStaleLease(acct, string(tool), lifecycle.ScopeGlobal, observed.Lease, "claim", now, sum)
+	}
 	// The turn reads the footprint again, and a reap changes it: the
 	// verdict reads it afresh.
 	j.read, j.footprint = false, ""
@@ -963,12 +974,17 @@ func (r *reaper) calqueWorkers(ctx context.Context, acct account, fp *calquefoot
 // creator's mark, which restarts the grace itself) is left as it is, and so
 // is one whose write fails. calque counts active for this run either way: a
 // write that fails is counted as its lease unavailable, any other outcome as
-// active.
-func (r *reaper) activateCalque(ctx context.Context, acct account, it lifecycle.Item, sum *Summary) string {
+// active. stale is it's stale lease, if any: a write that succeeds removes
+// it, and says so (accountidle.go, A stale lease).
+func (r *reaper) activateCalque(ctx context.Context, acct account, it lifecycle.Item, stale *lifecycle.LeaseInfo, now time.Time, sum *Summary) string {
 	err := acct.lease.ActivateIfUnchanged(ctx, calquefootprint.Tool, lifecycle.ScopeGlobal, lifecycle.ExpectOf(it, true))
 	switch {
 	case err == nil:
 		sum.CalqueIdleActive++
+		if stale != nil {
+			// The write removes a stale lease on it, as judged.
+			tookOverStaleLease(acct, string(calquefootprint.Tool), lifecycle.ScopeGlobal, stale, "activation", now, sum)
+		}
 		return "its grace starts over"
 	case errors.Is(err, lifecycle.ErrChanged):
 		sum.CalqueIdleActive++
