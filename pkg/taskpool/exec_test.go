@@ -72,6 +72,17 @@ func TestScriptExecer_RunsAndReportsExit(t *testing.T) {
 		if rc != 17 {
 			t.Fatalf("exit = %d, want 17", rc)
 		}
+		// The script wrote its local record where Go reads it back. On the
+		// Windows job that is a C:/ path, which the runner's Git Bash opened
+		// (spawn#1779).
+		recPath := taskproto.CompletionRecordPath()
+		rec, err := os.ReadFile(recPath)
+		if err != nil {
+			t.Fatalf("the job script wrote no local completion record at %s: %v", recPath, err)
+		}
+		if !strings.Contains(string(rec), `"task_id": "nf-fail"`) || !strings.Contains(string(rec), `"exit_code": 17`) {
+			t.Errorf("the local completion record at %s is not this task's:\n%s", recPath, rec)
+		}
 	})
 }
 

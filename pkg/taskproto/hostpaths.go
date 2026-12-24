@@ -1,7 +1,7 @@
 package taskproto
 
 import (
-	"path/filepath"
+	"path"
 	"strings"
 )
 
@@ -42,8 +42,12 @@ var (
 //
 // Not safe for parallel use within one package, for the same reason as
 // SetLocalRecordDirForTest.
+//
+// dir reaches the scripts through scriptDir, and the two paths under it are
+// joined with path.Join, as localPath's are (spawn#1779).
 func SetHostPathsForTest(dir string) (restore func()) {
-	return setHostPaths(filepath.Join(dir, "SPAWN_COMPLETE"), filepath.Join(dir, "spawn-provenance"), dqEscape(dir))
+	d := scriptDir(dir)
+	return setHostPaths(path.Join(d, "SPAWN_COMPLETE"), path.Join(d, "spawn-provenance"), dqEscape(d))
 }
 
 // setHostPaths sets the three values as given; dockerLogDir is shell text for

@@ -1,6 +1,9 @@
 package taskproto
 
-import "path/filepath"
+import (
+	"path"
+	"path/filepath"
+)
 
 // localRecordDir is the directory the generated scripts use for their LOCAL
 // copies of the task's terminal artifacts: the completion record, the plain
@@ -25,10 +28,19 @@ import "path/filepath"
 // pkg/taskpool racing on one shared absolute path (#642): `go test ./...` runs
 // packages in parallel, and each package's tests are a separate binary, so a
 // per-process variable gives each one its own directory.
-var localRecordDir = "/tmp"
+var localRecordDir = defaultLocalRecordDir
+
+const defaultLocalRecordDir = "/tmp"
 
 // localPath resolves name against the configured local record directory.
-func localPath(name string) string { return filepath.Join(localRecordDir, name) }
+//
+// path.Join, never filepath.Join (spawn#1779): the result is embedded in bash
+// that runs on a Linux instance, not opened by the process generating it. When
+// the CLI runs on Windows, filepath.Join("/tmp", name) is `\tmp\name`, which
+// bash reads as the relative `tmpname`, resolved from each script's own working
+// directory, so the wrapper and the flush hook would no longer agree on the
+// record the hook's interlock looks for.
+func localPath(name string) string { return path.Join(localRecordDir, name) }
 
 // Local artifact names, resolved through localPath at generation time.
 const (
@@ -61,12 +73,30 @@ func instanceFactsPath() string { return localPath(instanceName) }
 // SetLocalRecordDirForTest points the generated scripts' local artifact paths at
 // dir for the rest of this test binary's run, and returns a function restoring
 // the previous value. Exported because pkg/taskpool's exec tests run generated
-// scripts too and need the same isolation.
+// scripts too and need the same isolation. dir is a directory on this machine;
+// the scripts get it through scriptDir.
 //
 // Not safe for parallel use within one package; tests in a package run
 // sequentially unless they call t.Parallel(), and none of these do.
 func SetLocalRecordDirForTest(dir string) (restore func()) {
 	prev := localRecordDir
-	localRecordDir = dir
+	localRecordDir = scriptDir(dir)
 	return func() { localRecordDir = prev }
 }
+
+// scriptDir is a test's own directory as a generated script carries it: with
+// forward slashes, so nothing path.Join builds from it holds a backslash on any
+// OS (spawn#1779).
+//
+// It stays a path on this machine, not an instance path, because a test that
+// runs a generated script runs it here, and Go then reads back what the script
+// wrote. On Windows, pkg/taskpool's exec test runs the pooled job script under
+// the runner's Git Bash. filepath.ToSlash turns C:\Users\...\Temp\d into
+// C:/Users/.../Temp/d, which that bash and Go both open as the same file; a
+// POSIX form such as /c/Users/... would be another path to Go. So on Windows a
+// test directory is not POSIX-absolute, and it need not be: no instance sees it.
+//
+// On Linux and macOS ToSlash changes nothing, so a test directory whose name
+// holds a backslash (TestSetHostPathsForTestQuotesTheDirectory) reaches bash
+// byte for byte as before.
+func scriptDir(dir string) string { return filepath.ToSlash(dir) }
