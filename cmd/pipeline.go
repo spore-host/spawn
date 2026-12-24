@@ -81,7 +81,13 @@ another run's results, even under the same s3_prefix.
 pipeline_id comes from the definition file, so launching the same file again
 reuses it. If that pipeline has a run still in flight, launch refuses rather
 than replacing the running pipeline's record. --replace cancels the run in
-flight (its instances are terminated) and then starts the new one.`,
+flight (its instances are terminated) and then starts the new one.
+
+If the definition sets notification_email, the orchestrator emails it when the
+run ends: completed, failed, or cancelled because its estimated cost passed
+max_cost_usd. A cancel or --replace you ask for sends nothing. The mail comes
+through an SNS topic, which emails the address a subscription confirmation when
+the run starts; nothing is delivered until its link is followed.`,
 	Args: cobra.ExactArgs(1),
 	RunE: runLaunchPipeline,
 }
@@ -257,6 +263,9 @@ func runValidatePipeline(cmd *cobra.Command, args []string) error {
 	if p.MaxCostUSD != nil {
 		_, _ = fmt.Fprintf(os.Stdout, "  • Budget limit: $%.2f\n", *p.MaxCostUSD)
 	}
+	if p.NotificationEmail != "" {
+		_, _ = fmt.Fprintf(os.Stdout, "  • Email notifications to %s when the run ends\n", p.NotificationEmail)
+	}
 
 	return nil
 }
@@ -353,7 +362,12 @@ func runLaunchPipeline(cmd *cobra.Command, args []string) error {
 
 	fmt.Fprintf(os.Stderr, "🚀 Launching pipeline: %s\n", p.PipelineName)
 	fmt.Fprintf(os.Stderr, "   Pipeline ID: %s\n", p.PipelineID)
-	fmt.Fprintf(os.Stderr, "   Stages: %d\n\n", len(p.Stages))
+	fmt.Fprintf(os.Stderr, "   Stages: %d\n", len(p.Stages))
+	if p.NotificationEmail != "" {
+		fmt.Fprintf(os.Stderr, "   Notifications: %s. AWS emails it a subscription confirmation when the run starts; "+
+			"nothing is delivered until the link in it is followed.\n", p.NotificationEmail)
+	}
+	fmt.Fprintln(os.Stderr)
 
 	// Load AWS config
 	region := flagRegion
@@ -431,7 +445,7 @@ func runLaunchPipeline(cmd *cobra.Command, args []string) error {
 	// (#911). Created here, with the caller's credentials, as `spawn task run`
 	// does, so the orchestrator Lambda needs only iam:PassRole on it.
 	fmt.Fprintf(os.Stderr, "🔐 Preparing the stage instance profile...\n")
-	instanceProfile, err := awsClient.CreateOrGetInstanceProfile(ctx, pipelineStageIAMConfig(p))
+	instanceProfile, err := pipelineStageProfiles(awsClient).CreateOrGetInstanceProfile(ctx, pipelineStageIAMConfig(p))
 	if err != nil {
 		return fmt.Errorf("create stage instance profile: %w", err)
 	}
@@ -464,34 +478,16 @@ func runLaunchPipeline(cmd *cobra.Command, args []string) error {
 	// Step 2: Create DynamoDB record
 	fmt.Fprintf(os.Stderr, "💾 Creating pipeline orchestration record...\n")
 
-	// Build the initial pipeline state as the typed PipelineState (the store
-	// marshals it; the attribute names match what the orchestrator reads/writes).
-	now := time.Now().UTC()
-	state := &pipeline.PipelineState{
-		PipelineID:      p.PipelineID,
-		PipelineName:    p.PipelineName,
+	// The run's record, with every setting the orchestrator reads from it
+	// rather than from the definition: notification_email among them, which
+	// this used to leave out (#1733).
+	state := pipeline.NewRunState(p, pipeline.RunInfo{
 		RunID:           runID,
 		UserID:          userAccountID,
-		CreatedAt:       now,
-		UpdatedAt:       now,
-		Status:          pipeline.StatusInitializing,
-		CancelRequested: false,
-		S3ConfigKey:     fmt.Sprintf("s3://%s/%s", bucketName, s3Key),
-		S3Bucket:        p.S3Bucket,
-		S3Prefix:        p.S3Prefix,
-		OnFailure:       p.OnFailure,
-		CurrentCostUSD:  0.0,
-		TotalStages:     len(p.Stages),
-		CompletedStages: 0,
-		FailedStages:    0,
-		Stages:          []pipeline.StageState{}, // empty (non-nil), as before
-		MaxCostUSD:      p.MaxCostUSD,
+		ConfigKey:       fmt.Sprintf("s3://%s/%s", bucketName, s3Key),
 		InstanceProfile: instanceProfile,
-	}
-
-	// Recorded though deprecated, so collect can say the results are not there.
-	//lint:ignore SA1019 the deprecated fields are copied, not used (#989)
-	state.ResultS3Bucket, state.ResultS3Prefix = p.ResultS3Bucket, p.ResultS3Prefix
+		CreatedAt:       time.Now().UTC(),
+	})
 
 	if err := createPipelineRecord(ctx, store, state, flagReplace, os.Stderr); err != nil {
 		// Nothing will read this run's definition.
@@ -565,6 +561,16 @@ func pipelineLeaseScopes(p *pipeline.Pipeline, orchestratorRegion string) []stri
 	sort.Strings(regions)
 	return append(regions, lifecyclemark.ScopeGlobal)
 }
+
+// stageProfileCreator creates the stages' instance profile.
+type stageProfileCreator interface {
+	CreateOrGetInstanceProfile(ctx context.Context, cfg spawnaws.IAMRoleConfig) (string, error)
+}
+
+// pipelineStageProfiles is what creates the stages' instance profile: the
+// launch's AWS client. A seam so a test can run a launch through to the
+// orchestrator invoke without IAM.
+var pipelineStageProfiles = func(client *spawnaws.Client) stageProfileCreator { return client }
 
 // pipelineBPACheck is aws.Client.CheckLaunchBlockPublicAccess. A seam so
 // tests need no AWS.

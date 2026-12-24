@@ -57,7 +57,7 @@ func TestLaunchRunsTheEFACheckFirst(t *testing.T) {
 	}
 	body := src[start:]
 	check := strings.Index(body, "checkEFAStages(ctx, p, awsClient.ValidateInstanceTypeForEFAInRegion)")
-	create := strings.Index(body, "awsClient.CreateOrGetInstanceProfile(ctx,")
+	create := strings.Index(body, "pipelineStageProfiles(awsClient).CreateOrGetInstanceProfile(ctx,")
 	if create < 0 {
 		t.Fatal("the instance profile creation was not found; this matcher is stale")
 	}

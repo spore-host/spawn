@@ -16,7 +16,13 @@ import (
 // table for the test.
 func useSubstrateTable(t *testing.T) *pipeline.Store {
 	t.Helper()
-	env := testutil.SubstrateServer(t)
+	return useSubstrateTableIn(t, testutil.SubstrateServer(t))
+}
+
+// useSubstrateTableIn is useSubstrateTable in env, so a test can use the same
+// emulator for S3.
+func useSubstrateTableIn(t *testing.T, env *testutil.TestEnv) *pipeline.Store {
+	t.Helper()
 	db := env.DynamoClient()
 	const table = "pipeline-orchestration-test"
 	if _, err := db.CreateTable(context.Background(), &dynamodb.CreateTableInput{

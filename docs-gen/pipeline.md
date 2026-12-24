@@ -97,6 +97,12 @@ reuses it. If that pipeline has a run still in flight, launch refuses rather
 than replacing the running pipeline's record. --replace cancels the run in
 flight (its instances are terminated) and then starts the new one.
 
+If the definition sets notification_email, the orchestrator emails it when the
+run ends: completed, failed, or cancelled because its estimated cost passed
+max_cost_usd. A cancel or --replace you ask for sends nothing. The mail comes
+through an SNS topic, which emails the address a subscription confirmation when
+the run starts; nothing is delivered until its link is followed.
+
 ```
 spawn pipeline launch <file> [flags]
 ```

@@ -39,6 +39,12 @@ type pipelineAWS struct {
 	mu        sync.Mutex
 	seq       []string
 	activeRun bool // GetItem answers a RUNNING run of the pipeline
+	// creates: the run's S3 upload, DynamoDB record and Lambda invoke are
+	// accepted, and their request bodies kept, so a launch whose stage
+	// profile is faked (pipelineStageProfiles) runs to the end.
+	creates  bool
+	uploaded []byte // the S3 PutObject body
+	record   []byte // the DynamoDB PutItem request
 }
 
 func (f *pipelineAWS) add(s string) {
@@ -74,6 +80,22 @@ func (f *pipelineAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.add("ec2:DescribeInstanceTypes")
 		w.Header().Set("Content-Type", "text/xml")
 		_, _ = io.WriteString(w, `<DescribeInstanceTypesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><requestId>t</requestId><instanceTypeSet/></DescribeInstanceTypesResponse>`)
+	case f.creates && r.Method == http.MethodPut:
+		f.add("s3:PutObject")
+		f.mu.Lock()
+		f.uploaded = body
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	case f.creates && action == "DynamoDB_20120810.PutItem":
+		f.add("dynamodb:PutItem")
+		f.mu.Lock()
+		f.record = body
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
+		_, _ = io.WriteString(w, `{}`)
+	case f.creates && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/invocations"):
+		f.add("lambda:Invoke")
+		w.WriteHeader(http.StatusAccepted)
 	default:
 		service := "unexpected"
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/invocations") {
@@ -101,6 +123,10 @@ type pipelineLeaseRun struct {
 	seq     []string
 	tables  map[string]*lifecycletest.Fake
 	userOut string
+	// With pipelineLease.creates: the uploaded definition and the record's
+	// PutItem request. stderr is what the launch printed.
+	uploaded, record []byte
+	stderr           string
 }
 
 // launchPipelineWithLease runs runLaunchPipeline on the definition p, with
@@ -121,6 +147,9 @@ type pipelineLease struct {
 	// teardown holds.
 	createDelay int
 	held        []string
+	// creates runs the launch to the end: pipelineAWS.creates, with the stage
+	// instance profile faked.
+	creates bool
 }
 
 // launchPipeline is launchPipelineWithLease with the lease's tables in the
@@ -147,7 +176,7 @@ func launchPipeline(t *testing.T, p *pipeline.Pipeline, o pipelineLease) pipelin
 		t.Fatal(err)
 	}
 
-	f := &pipelineAWS{activeRun: activeRun}
+	f := &pipelineAWS{activeRun: activeRun, creates: o.creates}
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
 	t.Setenv("AWS_ENDPOINT_URL", srv.URL)
@@ -156,10 +185,14 @@ func launchPipeline(t *testing.T, p *pipeline.Pipeline, o pipelineLease) pipelin
 	pipelineBPACheck = func(_ context.Context, _ *spawnaws.Client, cfg spawnaws.LaunchConfig) (spawnaws.BPACheck, error) {
 		return spawnaws.BPACheck{BPA: spawnaws.BlockPublicAccess{Region: cfg.Region, Mode: spawnaws.BPAModeOff}}, nil
 	}
+	prevProfile := pipelineStageProfiles
+	if o.creates {
+		pipelineStageProfiles = func(*spawnaws.Client) stageProfileCreator { return fakeStageProfiles{} }
+	}
 	prevRegion, prevReplace, prevWait := flagRegion, flagReplace, flagWait
 	flagRegion, flagReplace, flagWait = regionFlag, false, false
 	t.Cleanup(func() {
-		pipelineBPACheck = prevBPA
+		pipelineBPACheck, pipelineStageProfiles = prevBPA, prevProfile
 		flagRegion, flagReplace, flagWait = prevRegion, prevReplace, prevWait
 	})
 
@@ -183,17 +216,25 @@ func launchPipeline(t *testing.T, p *pipeline.Pipeline, o pipelineLease) pipelin
 	t.Cleanup(restore)
 	t.Cleanup(lifecyclemark.OverrideSleep(func(context.Context, time.Duration) error { return nil }))
 
-	_ = captureStderr(t, func() {
+	run.stderr = captureStderr(t, func() {
 		_ = captureStdout(t, func() { run.err = runLaunchPipeline(launchPipelineCmd, []string{file}) })
 	})
 	f.mu.Lock()
 	run.seq = append([]string(nil), f.seq...)
+	run.uploaded, run.record = f.uploaded, f.record
 	f.mu.Unlock()
 	run.userOut = userOut.String()
 	if debug.Len() > 0 {
 		t.Logf("lifecyclemark: %s", debug.String())
 	}
 	return run
+}
+
+// fakeStageProfiles stands in for IAM: the stage profile "exists".
+type fakeStageProfiles struct{}
+
+func (fakeStageProfiles) CreateOrGetInstanceProfile(context.Context, spawnaws.IAMRoleConfig) (string, error) {
+	return "spawn-instance-test", nil
 }
 
 // marked reports whether the lease records spawn ACTIVE in scope.

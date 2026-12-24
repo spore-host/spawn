@@ -210,3 +210,41 @@ func attrKeys(m map[string]dynamodbtypes.AttributeValue) map[string]bool {
 	}
 	return keys
 }
+
+// #1733, the record: the notification email is written under
+// notification_email, the attribute the orchestrator reads, and read back. A
+// run without one writes no attribute.
+func TestPipelineStore_NotificationEmailRoundTrip(t *testing.T) {
+	env := testutil.SubstrateServer(t)
+	db := env.DynamoClient()
+	setupPipelineTable(t, db)
+	s := NewStoreWithTableName(db, testPipelineTable)
+	ctx := context.Background()
+
+	for _, tc := range []struct{ id, email string }{{"pl-mail", "ops@example.com"}, {"pl-quiet", ""}} {
+		if err := s.Put(ctx, &PipelineState{PipelineID: tc.id, RunID: "r1", Status: StatusInitializing, NotificationEmail: tc.email}); err != nil {
+			t.Fatalf("Put %s: %v", tc.id, err)
+		}
+		raw, err := db.GetItem(ctx, &dynamodb.GetItemInput{
+			TableName: aws.String(testPipelineTable),
+			Key:       map[string]dynamodbtypes.AttributeValue{"pipeline_id": &dynamodbtypes.AttributeValueMemberS{Value: tc.id}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		attr, has := raw.Item["notification_email"].(*dynamodbtypes.AttributeValueMemberS)
+		switch {
+		case tc.email != "" && (!has || attr.Value != tc.email):
+			t.Errorf("%s: notification_email attribute = %v, want %q", tc.id, raw.Item["notification_email"], tc.email)
+		case tc.email == "" && raw.Item["notification_email"] != nil:
+			t.Errorf("%s: a run without an email wrote notification_email = %v", tc.id, raw.Item["notification_email"])
+		}
+		got, err := s.Get(ctx, tc.id)
+		if err != nil || got == nil {
+			t.Fatalf("Get %s: %v %v", tc.id, got, err)
+		}
+		if got.NotificationEmail != tc.email {
+			t.Errorf("%s: NotificationEmail read back as %q, want %q", tc.id, got.NotificationEmail, tc.email)
+		}
+	}
+}
