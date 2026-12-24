@@ -935,7 +935,7 @@ type Summary struct {
 	AccountIdleActive           int `json:"account_idle_active"`
 	AccountIdleWaiting          int `json:"account_idle_waiting"` // idle, within the grace
 	AccountIdleClaimed          int `json:"account_idle_claimed"`
-	AccountIdleReleased         int `json:"account_idle_released"` // active again at the post-claim re-check
+	AccountIdleReleased         int `json:"account_idle_released"` // active again at the post-claim re-check, or after calque's turn (spawn#1785)
 	AccountIdleReported         int `json:"account_idle_reported"`
 	AccountIdleWouldDelete      int `json:"account_idle_would_delete"`
 	AccountIdleKept             int `json:"account_idle_kept"`

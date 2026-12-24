@@ -930,6 +930,202 @@ func TestAccountIdleCalqueItemUnreadableAtSpawnsReCheckHoldsItsGlobal(t *testing
 	wantLogs(t, w.logs.String(), "region=global: active again after the claim (calque: its lease could not be read (")
 }
 
+// reapPolicyV2 is a policy of spawn's global plan that nothing in reapPlan
+// holds or depends on: planned after reapPolicy, it is refused, not
+// skipped, when a delete before it is refused.
+const reapPolicyV2 = "arn:aws:iam::" + idleAcct + ":policy/spore-host/spored-policy-v2"
+
+// globalDeletesWorld is a reap world whose spawn scopes are due and whose
+// calque item is idle inside its grace, so calque's turn does not run and
+// spawn's global plan does: reapPlan's profile, role and policy, then
+// reapPolicyV2. reads counts the reads of calque's item.
+func globalDeletesWorld(t *testing.T) (*idleWorld, *[]string, *int) {
+	t.Helper()
+	w, order := reapWorld(t, accountIdleReap)
+	w.calque = calquePlan(w)
+	w.report.Resources = append(w.report.Resources,
+		reapRes(reapPolicyV2, fs.TypeManagedPolicy, fs.RegionGlobal, "spored-policy-v2", spawnTags(), fs.Facts{}))
+	w.markActive(reapScopes...)
+	w.run()
+	w.clock.add(2 * time.Hour)
+	w.calqueIdleOnce() // calque goes quiet after spawn: waiting when spawn is due
+	w.clock.add(graceIdle - 2*time.Hour)
+	reads := 0
+	w.beforeGet = func(key string) {
+		if key == calqueGlobalKey {
+			reads++
+		}
+	}
+	return w, order, &reads
+}
+
+// Each of spawn's global deletes reads calque's item once, right before it
+// (spawn#1785): one GetItem per delete.
+func TestAccountIdleReapReadsCalquesItemOnceBeforeEachGlobalDelete(t *testing.T) {
+	w, order, reads := globalDeletesWorld(t)
+	at := map[string]int{}
+	w.deleter.onDelete = func(arn string) { at[arn] = *reads }
+	sum := w.run()
+	if want := []string{reapSG, reapProfile, reapRole, reapPolicy, reapPolicyV2}; !slices.Equal(*order, want) || sum.AccountIdleDeleted != 5 {
+		t.Fatalf("deleted %v, want %v; %+v\n%s", *order, want, sum, w.logs.String())
+	}
+	for i, arn := range (*order)[2:] {
+		if prev := (*order)[i+1]; at[arn]-at[prev] != 1 {
+			t.Errorf("calque's item was read %d time(s) between the deletes of %s and %s, want once", at[arn]-at[prev], prev, arn)
+		}
+	}
+}
+
+// A calque creator that marks calque's item between two of spawn's global
+// deletes (`calque pool create` making a worker role, which attaches
+// spawn's spored-baseline-policy), after the re-check after spawn's global
+// claim, is seen right before the next delete (spawn#1785). The delete
+// before the mark stands; the next one is refused as in use, what waits on
+// it is skipped, and every later delete is refused too, without reading
+// calque's item again. spawn's global lease is released, as any refusal
+// releases it: ACTIVE, its grace starting over. calque's item is only read:
+// the creator's mark stands, and the next run finds spawn's global active.
+func TestAccountIdleCalqueMarkBetweenSpawnsGlobalDeletesRefusesTheRest(t *testing.T) {
+	w, order, reads := globalDeletesWorld(t)
+	markedAt := -1
+	w.deleter.onDelete = func(arn string) {
+		if arn == reapProfile {
+			w.calqueMark()
+			markedAt = *reads
+		}
+	}
+	sum := w.run()
+	if want := []string{reapSG, reapProfile}; !slices.Equal(*order, want) {
+		t.Fatalf("deleted %v, want %v: the profile, deleted before the mark, and nothing of spawn's global plan after it\n%s", *order, want, w.logs.String())
+	}
+	if got := *reads - markedAt; got != 1 {
+		t.Errorf("calque's item was read %d time(s) after the mark, want once: before the role's delete, and not again once held", got)
+	}
+	if sum.AccountIdleDeleted != 2 || sum.AccountIdleLeftForNow != 3 || sum.AccountIdleFailed != 0 || sum.Errors != 0 ||
+		sum.AccountIdleFinished != 1 || sum.AccountIdleReleased != 0 {
+		t.Errorf("summary %+v; want the role and policy-v2 refused and policy-v3 skipped, left for now, the region finished, no failure", sum)
+	}
+	if it := w.item(lifecycle.ScopeGlobal); it.State != lifecycle.StateActive || it.Lease != nil || !it.IdleSince.IsZero() {
+		t.Errorf("spawn's global: %+v, want released: ACTIVE, no lease, no idleSince", it)
+	}
+	if it, ok := w.calqueItem(); !ok || it.Lease != nil || !it.PulseAt.Equal(w.clock.Now()) {
+		t.Errorf("calque's item: %+v (exists %v), want the creator's mark standing", it, ok)
+	}
+	held := "calque: its lease is in use: a creator marked it active at "
+	logs := w.logs.String()
+	wantLogs(t, logs,
+		"account-idle DELETED account="+idleAcct+" region=global type=AWS::IAM::InstanceProfile name=spawn-instance-abc",
+		"outcome=refused type=AWS::IAM::Role name=spawn-instance-abc arn="+reapRole+` reason="at the delete: in use: `+held,
+		"outcome=skipped type=AWS::IAM::ManagedPolicy name=spored-policy-v3",
+		"outcome=refused type=AWS::IAM::ManagedPolicy name=spored-policy-v2 arn="+reapPolicyV2+` reason="at the delete: in use: `+held,
+		"account-idle REAP account="+idleAcct+" region=global deleted=1 gone=0 kept=0 refused=2 skipped=1 failed=0 left_for_now=3 lease=release",
+	)
+	if n := strings.Count(logs, "this delete and every later one of spawn's global plan are refused"); n != 1 {
+		t.Errorf("the hold was logged %d time(s), want once:\n%s", n, logs)
+	}
+
+	w.clock.add(time.Hour - time.Minute)
+	if sum := w.run(); len(*order) != 2 || sum.AccountIdleClaimed != 0 {
+		t.Errorf("the next run: %+v, deleted %v; want nothing claimed or deleted while calque's mark is live", sum, *order)
+	}
+	wantLogs(t, w.logs.String(), "region=global: active: calque: its lease is in use: a creator marked it active at ")
+}
+
+// calque's item that cannot be read right before one of spawn's global
+// deletes counts as in use, as every read that fails does: that delete and
+// every later one are refused, not failed, and spawn's global lease is
+// released.
+func TestAccountIdleCalqueItemUnreadableBetweenSpawnsGlobalDeletesRefusesTheRest(t *testing.T) {
+	w, order, _ := globalDeletesWorld(t)
+	w.deleter.onDelete = func(arn string) {
+		if arn == reapProfile {
+			w.unreadableKeys[calqueGlobalKey] = true
+		}
+	}
+	sum := w.run()
+	delete(w.unreadableKeys, calqueGlobalKey)
+	if want := []string{reapSG, reapProfile}; !slices.Equal(*order, want) {
+		t.Fatalf("deleted %v, want %v\n%s", *order, want, w.logs.String())
+	}
+	if sum.AccountIdleLeftForNow != 3 || sum.AccountIdleFailed != 0 || sum.Errors != 0 {
+		t.Errorf("summary %+v; want three left for now and no failure", sum)
+	}
+	if it := w.item(lifecycle.ScopeGlobal); it.State != lifecycle.StateActive || it.Lease != nil || !it.IdleSince.IsZero() {
+		t.Errorf("spawn's global: %+v, want released", it)
+	}
+	unread := `reason="at the delete: in use: calque: its lease could not be read (`
+	wantLogs(t, w.logs.String(),
+		"outcome=refused type=AWS::IAM::Role name=spawn-instance-abc arn="+reapRole+" "+unread,
+		"outcome=refused type=AWS::IAM::ManagedPolicy name=spored-policy-v2 arn="+reapPolicyV2+" "+unread,
+		"region=global deleted=1 gone=0 kept=0 refused=2 skipped=1 failed=0 left_for_now=3 lease=release")
+}
+
+// With no calque item at the run's first read (a calque older than
+// calque#253 marks none), calque's turn runs on spawn's global turn and
+// finishes, leaving no item. A calque creator that marks after it, between
+// two of spawn's global deletes, is seen right before the next one, as when
+// calque's item was there (spawn#1785): the rest of spawn's global plan is
+// refused, and its lease released.
+func TestAccountIdleCalqueMarkAfterItsTurnOnSpawnsGlobalTurnRefusesSpawnsLaterDeletes(t *testing.T) {
+	w, order := reapWorld(t, accountIdleReap)
+	w.calque = calquePlan(w)
+	w.deleter.onDelete = func(arn string) {
+		if arn == reapProfile {
+			w.calqueMark()
+		}
+	}
+	sum := w.due(reapScopes...)
+	want := append(append([]string{reapSG}, calquePlanARNs...), reapProfile)
+	if !slices.Equal(*order, want) {
+		t.Fatalf("deleted\n %v\nwant\n %v\n%s", *order, want, w.logs.String())
+	}
+	if sum.CalqueIdleFinished != 1 || sum.AccountIdleLeftForNow != 2 || sum.AccountIdleFailed != 0 || sum.AccountIdleReleased != 0 {
+		t.Errorf("summary %+v; want calque's turn finished, the role refused and the policy behind it skipped", sum)
+	}
+	if it := w.item(lifecycle.ScopeGlobal); it.State != lifecycle.StateActive || it.Lease != nil {
+		t.Errorf("spawn's global: %+v, want released", it)
+	}
+	if it, ok := w.calqueItem(); !ok || it.Lease != nil || it.PulseAt.IsZero() {
+		t.Errorf("calque's item: %+v (exists %v), want the creator's mark standing", it, ok)
+	}
+	wantLogs(t, w.logs.String(),
+		"outcome=refused type=AWS::IAM::Role name=spawn-instance-abc arn="+reapRole+` reason="at the delete: in use: calque: its lease is in use: a creator marked it active at `,
+		"region=global deleted=1 gone=0 kept=0 refused=1 skipped=1 failed=0 left_for_now=2 lease=release")
+}
+
+// On spawn's global turn with no calque item at the run's first read, calque's
+// item is read once more after calque's turn (spawn#1785). One that cannot be
+// read then holds spawn's global scope as at the re-check: its lease is
+// released, and nothing of its plan is run.
+func TestAccountIdleCalqueItemUnreadableAfterItsTurnOnSpawnsGlobalTurnReleasesIt(t *testing.T) {
+	w, order := reapWorld(t, accountIdleReap)
+	w.calque = calquePlan(w)
+	w.calqueDeleter.onDelete = func(arn string) {
+		if arn == calqueRole {
+			w.unreadableKeys[calqueGlobalKey] = true
+		}
+	}
+	sum := w.due(reapScopes...)
+	delete(w.unreadableKeys, calqueGlobalKey)
+	want := append([]string{reapSG}, calquePlanARNs...)
+	if !slices.Equal(*order, want) || sum.CalqueIdleFinished != 1 || sum.AccountIdleReleased != 1 || sum.AccountIdleReaped != 1 {
+		t.Fatalf("deleted %v (want %v); %+v: want calque's turn, then spawn's global released unplanned\n%s", *order, want, sum, w.logs.String())
+	}
+	for _, arn := range []string{reapProfile, reapRole, reapPolicy} {
+		if slices.Contains(w.deleter.describedARNs, arn) {
+			t.Errorf("spawn's global plan was run: %s was re-read", arn)
+		}
+	}
+	if it := w.item(lifecycle.ScopeGlobal); it.State != lifecycle.StateActive || it.Lease != nil {
+		t.Errorf("spawn's global: %+v, want released", it)
+	}
+	logs := w.logs.String()
+	wantLogs(t, logs, "region=global: active again after calque's turn (calque: its lease could not be read (")
+	if strings.Contains(logs, "account-idle REAP account="+idleAcct+" region=global ") {
+		t.Errorf("spawn's global plan was logged:\n%s", logs)
+	}
+}
+
 // A calque claim that fails (a transient error) leaves calque's resources,
 // so spawn's global lease, due in the same run, is released, not finished.
 func TestAccountIdleCalqueClaimThatFailsKeepsSpawnsGlobalReleased(t *testing.T) {

@@ -56,6 +56,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deploy fails if reserving 1 would take the account's unreserved
   concurrency below Lambda's minimum.
 
+- **The reaper reads calque's lease item again before each of spawn's
+  global deletes** (#1785). calque creates its worker roles with spawn's IAM
+  helper, which attaches spawn's `spored-baseline-policy`, so calque's item,
+  `tool#calque#global`, holds spawn's `global` scope while it is in use or
+  can't be read. The account-idle sweep read that item at the verdict and
+  once more at the re-check after spawn's global claim, and not after. A
+  calque creator that marked it later, such as `calque pool create` making a
+  worker role, didn't stop spawn's global plan, which could then delete a
+  spored policy the new role was about to attach. Now:
+  - In reap mode each of spawn's global deletes reads calque's item right
+    before it, one GetItem per delete. While the item is in use or can't be
+    read, that delete is refused as in use, and so is every later delete of
+    the plan, without another read. What waits on a refused step is
+    skipped, and the lease is released, as any refusal releases it: spawn's
+    `global` item is ACTIVE again and its grace starts over. What was
+    deleted before the mark stays deleted, and calque's item is only read.
+  - With no calque item at the run's first read (a calque older than
+    calque#253), calque's turn runs on spawn's `global` turn. calque's item
+    is now read once more after that turn. If it holds spawn's `global`
+    scope then, the lease is released as at the re-check (counted in
+    `account_idle_released`), and nothing of spawn's global plan is run.
+  - No IAM, template or environment change: the read is the
+    `dynamodb:GetItem` on the lease table the member role already has.
+
 - **A task launched from the Windows CLI no longer gets relative record
   paths in its scripts** (#1779). The task wrapper, the pooled job script
   and the terminal-flush hook name five local files: the completion record,
