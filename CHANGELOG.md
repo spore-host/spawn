@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.184.0] - 2026-12-26
+
 ### Added
 
 - **The TTL reaper alarms when the account-idle sweep's reap fails, and
@@ -16249,7 +16251,8 @@ Initial tagged release from the standalone `spore-host/spawn` repository.
 Older releases are summarized in the
 [GitHub Releases](https://github.com/spore-host/spawn/releases) for this repo.
 
-[Unreleased]: https://github.com/spore-host/spawn/compare/v0.183.0...HEAD
+[Unreleased]: https://github.com/spore-host/spawn/compare/v0.184.0...HEAD
+[0.184.0]: https://github.com/spore-host/spawn/compare/v0.183.0...v0.184.0
 [0.183.0]: https://github.com/spore-host/spawn/compare/v0.182.0...v0.183.0
 [0.182.0]: https://github.com/spore-host/spawn/compare/v0.181.0...v0.182.0
 [0.181.0]: https://github.com/spore-host/spawn/compare/v0.180.0...v0.181.0
