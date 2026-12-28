@@ -15,7 +15,7 @@ spawn instance trusts (`infra/iam/github-oidc`, #1601).
 | Secret | Target (only) | Permissions | Read by |
 |---|---|---|---|
 | `RELEASE_APP_PRIVATE_KEY` (GitHub App `spore-host-release`) | `spore-host/homebrew-tap`, `spore-host/scoop-bucket` (the installation; never spawn) | Contents: write, Metadata: read | `release.yaml` step "Mint the tap and bucket token", which mints a one-hour token for both repositories that GoReleaser uses |
-| `DOCS_SYNC_TOKEN` | `spore-host/spore-host` | Contents: write (what `POST /dispatches` needs), Metadata: read | `release.yaml` step "Notify docs site of new release" |
+| `DOCS_APP_PRIVATE_KEY` (GitHub App `spore-host-docs`) | `spore-host/spore-host` (the installation; never spawn) | Contents: write (what `POST /dispatches` needs), Metadata: read | `release.yaml` step "Mint the docs dispatch token", which mints a one-hour token that the step "Notify docs site of new release" uses |
 
 ## In CI
 
@@ -29,7 +29,11 @@ spawn instance trusts (`infra/iam/github-oidc`, #1601).
 
 ## Comparing against live (owner, about 5 minutes)
 
-1. **The App.** Under Settings → GitHub Apps → `spore-host-release` → Configure, *Repository access* is exactly `homebrew-tap` and `scoop-bucket`, and the app's permissions are Contents: write and Pull requests: write only.
+1. **The Apps.** Under Settings → GitHub Apps → Configure:
+   - for `spore-host-release`, *Repository access* is exactly `homebrew-tap` and `scoop-bucket`;
+   - for `spore-host-docs`, it is exactly `spore-host`.
+
+   Both apps' permissions are Contents: write and Pull requests: write only.
 2. **Fine-grained tokens with access to the org.** Go to
    <https://github.com/organizations/spore-host/settings/personal-access-tokens/active>.
    For each token behind one of these secrets, check:
@@ -59,8 +63,8 @@ spawn instance trusts (`infra/iam/github-oidc`, #1601).
 5. **Who can read each secret.** All three are org secrets with selected-repository
    visibility, not secrets on spawn. On 2026-11-14:
    ```bash
-   gh api orgs/spore-host/actions/secrets/DOCS_SYNC_TOKEN/repositories --jq '.repositories[].full_name'
-   # calque lagotto spawn spore-host truffle
+   gh api orgs/spore-host/actions/secrets/DOCS_APP_PRIVATE_KEY/repositories --jq '.repositories[].full_name'
+   # lagotto spawn spore-host truffle   (2026-12-27; the variable DOCS_APP_CLIENT_ID: the same)
    gh api orgs/spore-host/actions/secrets/RELEASE_APP_PRIVATE_KEY/repositories --jq '.repositories[].full_name'
    # calque lagotto spawn spore-host-mcp truffle   (2026-11-15; the variable RELEASE_APP_CLIENT_ID: the same)
    ```
@@ -73,11 +77,14 @@ scoping the tokens, because an admin-owned classic token bypasses the ruleset.
 
 ## Replacing them (proposed)
 
-- **`DOCS_SYNC_TOKEN` can go entirely.** spore-host's `sync-cli-docs.yaml`
-  could poll on a schedule (hourly, say) for a spawn, truffle or lagotto
-  release newer than the one it vendored, using its own `GITHUB_TOKEN`. Then no
-  release job holds a token for spore-host at all, and the secret can be
-  deleted from every repository above.
+- **Done (2026-12-27): the docs dispatch token is the GitHub App
+  `spore-host-docs`,** installed only on `spore-host/spore-host`, **never on
+  spawn**. The release job mints a one-hour token for that repository's
+  contents. spore-host's `sync-cli-docs.yaml` mints from the same App to open
+  its PR. The `DOCS_SYNC_TOKEN` PAT it replaced is deleted from the org.
+  Dropping the dispatch altogether (sync-cli-docs.yaml polling for new
+  releases with its own `GITHUB_TOKEN`) would remove even this token from the
+  release job.
 - **Done (2026-11-15): the tap and bucket tokens are the GitHub App
   `spore-host-release`,** installed only on `homebrew-tap` and `scoop-bucket`,
   **never on spawn**. The release job mints a token per run with

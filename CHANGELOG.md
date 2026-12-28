@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **The release's docs dispatch uses a GitHub App token, not a PAT**
+  (`release.yaml`, `infra/github-tokens`). It mints a one-hour token from the
+  `spore-host-docs` App, which is installed only on `spore-host/spore-host`,
+  limited to that repo's contents (`DOCS_APP_CLIENT_ID`,
+  `DOCS_APP_PRIVATE_KEY`). The `DOCS_SYNC_TOKEN` PAT it replaces belonged to
+  a person and could expire. `tokens.json` lists the App key in its place,
+  and `github_tokens_test.go` holds the mint to `repositories: spore-host` and
+  `permission-contents: write`. Without the App configured the step still
+  skips, as before.
+
 ## [0.184.0] - 2026-12-26
 
 ### Added

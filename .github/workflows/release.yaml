@@ -410,21 +410,36 @@ jobs:
 
       # Nudge the umbrella docs repo to vendor this release's generated reference
       # (docs/gen/spawn/). Fires repository_dispatch → sync-cli-docs.yaml, which
-      # opens a PR; merging deploys. Needs a cross-repo PAT (DOCS_SYNC_TOKEN) —
-      # the default GITHUB_TOKEN can't dispatch to another repo. If the secret is
-      # absent the step skips cleanly: the sync workflow's weekly schedule is the
-      # backstop, so a missing token never fails a release.
+      # opens a PR; merging deploys. The dispatch needs contents write on
+      # spore-host/spore-host, which this job's GITHUB_TOKEN cannot have, so it
+      # mints a one-hour token from the spore-host-docs GitHub App: installed on
+      # spore-host/spore-host alone, never on spawn, and minted for that repo's
+      # contents only (infra/github-tokens). If the App is not configured, or the
+      # mint fails, the dispatch skips cleanly: the sync workflow's weekly
+      # schedule is the backstop, so the docs nudge never fails a release.
+      - name: Mint the docs dispatch token
+        id: docs-token
+        if: ${{ !cancelled() && vars.DOCS_APP_CLIENT_ID != '' }}
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.DOCS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DOCS_APP_PRIVATE_KEY }}
+          owner: spore-host
+          repositories: spore-host
+          permission-contents: write
+
       - name: Notify docs site of new release
         if: ${{ !cancelled() }}
         env:
-          DOCS_SYNC_TOKEN: ${{ secrets.DOCS_SYNC_TOKEN }}
+          DOCS_TOKEN: ${{ steps.docs-token.outputs.token }}
         run: |
-          if [ -z "${DOCS_SYNC_TOKEN:-}" ]; then
-            echo "DOCS_SYNC_TOKEN not set — skipping docs dispatch (weekly sync will catch up)."
+          if [ -z "${DOCS_TOKEN:-}" ]; then
+            echo "No docs App token (DOCS_APP_CLIENT_ID unset or minting failed) — skipping docs dispatch (weekly sync will catch up)."
             exit 0
           fi
           curl -fsS -X POST \
-            -H "Authorization: Bearer ${DOCS_SYNC_TOKEN}" \
+            -H "Authorization: Bearer ${DOCS_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
             https://api.github.com/repos/spore-host/spore-host/dispatches \
             -d '{"event_type":"cli-docs-updated","client_payload":{"cli":"spawn"}}'
