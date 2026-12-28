@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The Linux bootstrap installs AWS CLI 2.44.8 instead of 2.39.3 on an image with no aws CLI** (#1495). This changes the published bootstrap body, so deploy the sweep orchestrator from the release that ships it, as the deploy checklist says. Both installer zips' signatures verified against the AWS CLI team's PGP key (`FB5DB77FD5C118B80511ADA8A6310ACC4672475C`) before their sha256s were pinned: x86_64 `26bcf80dd4a42ea441b4d0e6a993bc517814e4aa2af56d9b943996148cbeae32`, aarch64 `6310548fa94e90bfa2a789495d841076a5997ae484ede67dca89c7e649a8e348`. Opened by the weekly AWS CLI pin workflow.
+
 ### Security
 
 - **The release's docs dispatch uses a GitHub App token, not a PAT**

@@ -741,9 +741,9 @@ func bodyFuncs() string {
 // rewrites these three constants by name, so rename them only together with
 // scripts/awsclipin. Run that script by hand to move the pin now.
 const (
-	awsCLIVersion       = "2.39.3"
-	awsCLISHA256x86_64  = "14cb35809ad7547dd3c69fa9899a3975fbd850b6a6791f3fe264856490cd9a63"
-	awsCLISHA256aarch64 = "f6eb845fbacb11bee87de3f5fbe8043773cbe89d0414607b44b71e216eb9226b"
+	awsCLIVersion       = "2.44.8"
+	awsCLISHA256x86_64  = "26bcf80dd4a42ea441b4d0e6a993bc517814e4aa2af56d9b943996148cbeae32"
+	awsCLISHA256aarch64 = "6310548fa94e90bfa2a789495d841076a5997ae484ede67dca89c7e649a8e348"
 )
 
 // AWSCLIPin is one architecture's pinned AWS CLI installer zip: what the Linux
