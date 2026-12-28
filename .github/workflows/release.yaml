@@ -86,7 +86,7 @@ jobs:
       # binary prints the same bytes. Not optional, unlike the spored signature
       # below: an unsigned or missing body would retire every launch.
       - name: Configure AWS credentials (bootstrap body)
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: arn:aws:iam::966362334030:role/GitHubActions-spore-host-release
           role-session-name: bootstrap-body-upload
@@ -290,7 +290,7 @@ jobs:
       # every repo their owner can.
       - name: Mint the tap and bucket token
         id: tap-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
@@ -379,7 +379,7 @@ jobs:
       # what they write. TestReleaseNeverWritesTheFrozenLatest holds it.
       - name: Configure AWS credentials
         if: ${{ !cancelled() && steps.spored-dist-match.outcome == 'success' }}
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: arn:aws:iam::966362334030:role/GitHubActions-spore-host-release
           role-session-name: spored-s3-upload
@@ -421,7 +421,7 @@ jobs:
         id: docs-token
         if: ${{ !cancelled() && vars.DOCS_APP_CLIENT_ID != '' }}
         continue-on-error: true
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.DOCS_APP_CLIENT_ID }}
           private-key: ${{ secrets.DOCS_APP_PRIVATE_KEY }}
