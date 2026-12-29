@@ -133,6 +133,8 @@ func DecideOrphan(f OrphanFacts, now time.Time) OrphanDecision {
 		return keep(KeepService)
 	case !IsCandidate(f.Name):
 		return keep(KeepNotPerTask)
+	case otherOwner(f.Tags) != "":
+		return keep(keepOtherTool(otherOwner(f.Tags)))
 	case strings.HasPrefix(f.Name, PoolWorkerPrefix) && !poolRoleMatches(f.Name, f.Tags):
 		return keep(KeepPoolProfileUnmatched)
 	case f.Tags[ManagedTagKey] != ManagedTagValue:

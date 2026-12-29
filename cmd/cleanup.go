@@ -44,6 +44,9 @@ var cleanupCmd = &cobra.Command{
 in dependency order. Running instances are NEVER removed — stop or terminate
 them first. A cluster placement group that still has members is reported and
 skipped, since EC2 refuses to delete one — re-run once those instances are gone.
+An IAM role or instance profile whose spore-host:managed-by names another tool
+(calque, lagotto) is that tool's, even if it carries spawn:managed: cleanup
+reports it and never removes it.
 
 Preview what would be removed with --dry-run; otherwise cleanup prompts for
 confirmation (skip with --yes) and then deletes. By default it acts only on
@@ -86,7 +89,8 @@ per distinct set of permissions, and the per-pool spawn-instance-pool-<hash>
 ones 'spawn pool create' makes (and spawn-pool-worker-<hash>, their name
 before v0.147.0) when the pool was never drained; a pool role also needs its
 spawn:pool-run-id tag to match its name. A role goes only when it and its profile are
-tagged spawn:managed=true, no instance in any enabled region (pending through
+tagged spawn:managed=true, neither's spore-host:managed-by names another tool,
+no instance in any enabled region (pending through
 stopped) has the profile attached, the role and profile are at least 24 hours
 old, and the role is unused for 24 hours. A role an enabled schedule names
 (its params' iam_role) is kept until the schedule is paused, cancelled or
@@ -280,6 +284,8 @@ func runCleanup(cmd *cobra.Command, args []string) error {
 			switch {
 			case aws.IsKeptByTag(r):
 				reason = keptNotYetReason(r)
+			case isOtherToolsIAM(r):
+				reason = otherToolNotYetReason(r)
 			case aws.IsSharedSporedIdentity(r):
 				reason = "shared infrastructure reused by every launch — never removed"
 			case r.ResourceType == "placement-group":
@@ -389,6 +395,11 @@ func splitCleanupResources(found []aws.ManagedResource) (running, addresses, alr
 			// `spawn snapshot mount --keep` volume is, or role=service): every
 			// teardown keeps it, so cleanup does too (spawn#1686).
 			notYet = append(notYet, r)
+		case isOtherToolsIAM(r):
+			// Another tool's IAM role or profile, found by the spawn:managed
+			// tag spawn's library stamped on it (spawn#1800): reported, never
+			// removed.
+			notYet = append(notYet, r)
 		case aws.IsOrphanedSpawnAddress(r):
 			// An Elastic IP a multi-interface EFA launch allocated whose instance
 			// is gone (#661): spawn's, billing, and released here.
@@ -461,6 +472,21 @@ func keptNotYetReason(r aws.ManagedResource) string {
 		return "spore.host's own service (" + libtags.Role + "=" + libtags.RoleService + "); never removed"
 	}
 	return "tagged " + libtags.Permanent + "=" + libtags.PermanentTrue + " to be kept (e.g. by `spawn snapshot mount --keep`); never removed here, delete it yourself when you are done"
+}
+
+// isOtherToolsIAM reports whether r is another tool's IAM role or instance
+// profile (aws.OtherToolsIAM), which cleanup reports and never removes.
+func isOtherToolsIAM(r aws.ManagedResource) bool {
+	_, ok := aws.OtherToolsIAM(r)
+	return ok
+}
+
+// otherToolNotYetReason is why cleanup reports another tool's IAM role or
+// instance profile and leaves it (spawn#1800): its spore-host:managed-by
+// names that tool, whatever spawn's legacy spawn:managed tag says.
+func otherToolNotYetReason(r aws.ManagedResource) string {
+	tool, _ := aws.OtherToolsIAM(r)
+	return fmt.Sprintf("%s's (tagged %s=%s), not spawn's; never removed here", tool, libtags.ManagedBy, tool)
 }
 
 func launchAddressNotYetReason(r aws.ManagedResource) string {

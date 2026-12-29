@@ -881,6 +881,7 @@ func NewClientWithRegion(ctx context.Context, region string) (*Client, error)
 func NewDisplayPrice(price float64, origin truffleaws.PriceOrigin) DisplayPrice
 func NewLaunchSettings(lc LaunchConfig, rootDeviceName string, amiMinGiB int32) LaunchSettings
 func NewSweepRoleIAM(cfg aws.Config) SweepRoleIAM
+func OtherToolsIAM(r ManagedResource) (libtags.Tool, bool)
 func PlacementGroupAvailableWait() time.Duration
 func PlanAccountRemoval(ctx context.Context, api AccountSetupAPI, account string, offboard bool) (*AccountRemovalPlan, error)
 func PostLaunchTagKeys() []string

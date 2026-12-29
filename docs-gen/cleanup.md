@@ -4,6 +4,9 @@ Remove the shared AWS resources spore.host created (tagged spawn:managed),
 in dependency order. Running instances are NEVER removed — stop or terminate
 them first. A cluster placement group that still has members is reported and
 skipped, since EC2 refuses to delete one — re-run once those instances are gone.
+An IAM role or instance profile whose spore-host:managed-by names another tool
+(calque, lagotto) is that tool's, even if it carries spawn:managed: cleanup
+reports it and never removes it.
 
 Preview what would be removed with --dry-run; otherwise cleanup prompts for
 confirmation (skip with --yes) and then deletes. By default it acts only on
@@ -46,7 +49,8 @@ per distinct set of permissions, and the per-pool spawn-instance-pool-&lt;hash&g
 ones 'spawn pool create' makes (and spawn-pool-worker-&lt;hash&gt;, their name
 before v0.147.0) when the pool was never drained; a pool role also needs its
 spawn:pool-run-id tag to match its name. A role goes only when it and its profile are
-tagged spawn:managed=true, no instance in any enabled region (pending through
+tagged spawn:managed=true, neither's spore-host:managed-by names another tool,
+no instance in any enabled region (pending through
 stopped) has the profile attached, the role and profile are at least 24 hours
 old, and the role is unused for 24 hours. A role an enabled schedule names
 (its params' iam_role) is kept until the schedule is paused, cancelled or

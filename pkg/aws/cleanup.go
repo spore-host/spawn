@@ -15,6 +15,8 @@ import (
 	rgt "github.com/aws/aws-sdk-go-v2/service/resourcegroupstaggingapi"
 	rgttypes "github.com/aws/aws-sdk-go-v2/service/resourcegroupstaggingapi/types"
 	libtags "github.com/spore-host/libs/tags"
+
+	"github.com/spore-host/spawn/pkg/sporetags"
 )
 
 // ManagedResource is one spawn-created AWS resource discovered by tag.
@@ -543,6 +545,8 @@ func IsLikelyOrphan(r ManagedResource, hasRunningInstance bool) bool {
 	switch {
 	case IsKeptByTag(r):
 		return false // kept on purpose; never an orphan (spawn#1686)
+	case isOtherToolsIAM(r):
+		return false // another tool's role or profile, not spawn's (spawn#1800)
 	case r.ResourceType == "instance":
 		return false // instances aren't orphans; they're the thing infra serves
 	case r.ResourceType == "volume":
@@ -671,6 +675,14 @@ func (c *Client) RemoveResource(ctx context.Context, r ManagedResource) error {
 		return fmt.Errorf("refusing to release Elastic IP %s (%s) — spawn does not own it; "+
 			"release it yourself with 'aws ec2 release-address --allocation-id %s' if unneeded", r.ID, r.PublicIP, r.ID)
 
+	case isOtherToolsIAM(r):
+		// Found by spawn's legacy spawn:managed tag, which spawn's library
+		// stamped on IAM it created for another tool (spawn#1800). That
+		// tool's spore-host:managed-by is the owner.
+		tool, _ := OtherToolsIAM(r)
+		return fmt.Errorf("refusing to remove IAM %s %s: it is tagged %s=%s, so it is %s's, not spawn's (spawn#1800)",
+			r.ResourceType, r.ID, libtags.ManagedBy, tool, tool)
+
 	case r.Service == "iam" && r.ResourceType == "instance-profile":
 		return c.deleteInstanceProfile(ctx, cfg, r.ID)
 
@@ -793,6 +805,28 @@ func isSharedSporedIdentity(id string) bool {
 // and `spawn cleanup` and `spawn orphans` must keep them too.
 func IsKeptByTag(r ManagedResource) bool {
 	return libtags.IsPermanent(r.Tags) || libtags.IsService(r.Tags)
+}
+
+// OtherToolsIAM reports the tool that owns r when r is an IAM resource
+// whose spore-host:managed-by names a tool other than spawn
+// (sporetags.OtherOwner). spawn's library stamped spawn:managed=true and
+// spawn:created-by=spawn on the IAM roles and instance profiles it created
+// for other tools before spawn#1800 (calque's real-run role and profile,
+// lagotto's before v0.73), and the discovery finds them by that tag. Where
+// another tool's spore-host:managed-by is present, spawn ignores its legacy
+// tags: such a resource is neither an orphan nor removable here, and its
+// tags are left as they are.
+func OtherToolsIAM(r ManagedResource) (libtags.Tool, bool) {
+	if r.Service != "iam" {
+		return "", false
+	}
+	return sporetags.OtherOwner(r.Tags)
+}
+
+// isOtherToolsIAM is OtherToolsIAM's verdict alone.
+func isOtherToolsIAM(r ManagedResource) bool {
+	_, ok := OtherToolsIAM(r)
+	return ok
 }
 
 // IsSharedSporedIdentity reports whether a resource is spawn's shared, reused

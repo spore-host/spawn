@@ -197,8 +197,9 @@ func TestSporeTags_InstanceRoleSetup(t *testing.T) {
 }
 
 // Precedence on IAM: a caller's spore-host:managed-by on IAMRoleConfig.Tags
-// survives on the role and the profile. The spored managed policy is
-// spawn's, shared by every role it is attached to, whoever's the role is.
+// survives on the role and the profile, which carry none of spawn's legacy
+// ownership tags (spawn#1800). The spored managed policy is spawn's, shared
+// by every role it is attached to, whoever's the role is.
 func TestSporeTags_InstanceRoleKeepsTheCallersManagedBy(t *testing.T) {
 	m := newIAMModel()
 	m.seedBoundary()
@@ -216,8 +217,15 @@ func TestSporeTags_InstanceRoleKeepsTheCallersManagedBy(t *testing.T) {
 		if got[libtags.ManagedBy] != "calque" || got[libtags.Scope] != "pool-workers" {
 			t.Errorf("%s tags = %v, want the caller's managed-by and scope", what, got)
 		}
-		if got["spawn:managed"] != "true" || got[libtags.Schema] != libtags.SchemaVersion {
-			t.Errorf("%s tags = %v, want spawn's spawn:managed and the schema filled in", what, got)
+		if got[libtags.Schema] != libtags.SchemaVersion {
+			t.Errorf("%s tags = %v, want the schema filled in", what, got)
+		}
+		// calque's claim is its only one (spawn#1800).
+		if _, ok := got["spawn:managed"]; ok {
+			t.Errorf("%s tags = %v, want no spawn:managed beside calque's managed-by", what, got)
+		}
+		if _, ok := got["spawn:created-by"]; ok {
+			t.Errorf("%s tags = %v, want no spawn:created-by beside calque's managed-by", what, got)
 		}
 	}
 	if len(callerTags) != 2 {

@@ -110,8 +110,8 @@ type (
 
 // ownedBySporeHost reports whether an IAM role or instance profile spawn found
 // carries spore.host's ownership: spore-host:managed-by naming any tool, or
-// spawn's legacy spawn:managed=true, which every spawn has stamped on what its
-// IAM code creates. Converging the spore-host:* tags onto a found resource
+// spawn's legacy spawn:managed=true, which spawn's IAM code stamps on what it
+// creates for itself (and, before #1800, for other tools too). Converging the spore-host:* tags onto a found resource
 // that carries neither would claim for spore.host something it did not
 // create, a role a caller named (#1780), so CreateOrGetInstanceProfile adds
 // them only where this holds. spawn's fixed-name roles converge regardless

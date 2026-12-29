@@ -122,6 +122,21 @@ func TestNeverDeletable(t *testing.T) {
 		{"lagotto's role",
 			footprint.Resource{ARN: "arn:aws:iam::" + account + ":role/spawn-instance-lag", Type: TypeRole, Name: "spawn-instance-lag", Tags: map[string]string{tags.ManagedBy: "lagotto", "spawn:managed": "true"}},
 			Facts{}, `ownership is "foreign"`},
+		// What spawn's library made for another tool before spawn#1800:
+		// that tool's managed-by and spawn's legacy pair. teardown and the
+		// account-idle sweep plan from this verdict.
+		{"calque's dual-claimed real-run role",
+			footprint.Resource{ARN: "arn:aws:iam::" + account + ":role/calque-real-run-0011223344556677", Type: TypeRole, Name: "calque-real-run-0011223344556677",
+				Tags: map[string]string{tags.ManagedBy: "calque", "calque:managed": "true", "spawn:managed": "true", "spawn:created-by": "spawn"}},
+			Facts{}, `ownership is "foreign"`},
+		{"calque's dual-claimed real-run profile",
+			footprint.Resource{ARN: "arn:aws:iam::" + account + ":instance-profile/calque-real-run-0011223344556677", Type: TypeInstanceProfile, Name: "calque-real-run-0011223344556677",
+				Tags: map[string]string{tags.ManagedBy: "calque", "calque:managed": "true", "spawn:managed": "true", "spawn:created-by": "spawn"}},
+			Facts{}, `ownership is "foreign"`},
+		{"lagotto's dual-claimed profile for an authorized role",
+			footprint.Resource{ARN: "arn:aws:iam::" + account + ":instance-profile/research-role", Type: TypeInstanceProfile, Name: "research-role",
+				Tags: map[string]string{tags.ManagedBy: "lagotto", "lagotto:managed": "instance-profile", "spawn:managed": "true", "spawn:created-by": "spawn"}},
+			Facts{}, `ownership is "foreign"`},
 		{"a legacy-name (spawn:managed only) role",
 			footprint.Resource{ARN: "arn:aws:iam::" + account + ":role/spawn-instance-old", Type: TypeRole, Name: "spawn-instance-old", Tags: map[string]string{"spawn:managed": "true"}},
 			Facts{}, `ownership is "legacy-name"`},

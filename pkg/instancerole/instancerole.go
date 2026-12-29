@@ -49,6 +49,12 @@
 // spawn-instance-<hash> name (spore-host 52ae503, 2026-01-14, "Add IAM instance
 // profile support"), so an untagged role with the prefix is not one spawn made
 // and there is no legacy population to adopt by name.
+//
+// So are those tagged spore-host:managed-by naming another tool, on the role
+// or its profile, whatever spawn:managed says (spawn#1800). Before #1800
+// spawn's library stamped spawn:managed=true on IAM it created for any
+// caller, another tool included; the other tool's spore-host:managed-by is
+// the claim that counts.
 package instancerole
 
 import (
@@ -67,6 +73,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/spore-host/spawn/pkg/servicetags"
+	"github.com/spore-host/spawn/pkg/sporetags"
 )
 
 const (
@@ -134,6 +141,13 @@ const (
 	// service (spore-host/spore-host#750), which cleanup never deletes,
 	// whatever its name.
 	KeepService = "tagged spore-host:role=service"
+	// KeepOtherToolPrefix opens the reason a role is kept when it or its
+	// profile is tagged spore-host:managed-by naming a tool other than
+	// spawn (spawn#1800), whatever spawn:managed says: "tagged
+	// spore-host:managed-by=calque: calque's, not spawn's". Before #1800
+	// spawn's library stamped spawn:managed=true on IAM it created for
+	// other tools.
+	KeepOtherToolPrefix = "tagged spore-host:managed-by="
 	// KeepProfileLaunchedPrefix opens the reason a role whose profile a
 	// launch stamped (LastLaunchTagKey) within Grace is kept, for now
 	// (Decision.Wait): "a launch used the instance profile within the 24h
@@ -275,6 +289,8 @@ func decide(f Facts, now time.Time, opts Options) verdict {
 		return keep(KeepService)
 	case !legacy && !IsCandidate(f.Name):
 		return keep(KeepNotPerTask)
+	case otherOwner(f.RoleTags, f.ProfileTags) != "":
+		return keep(keepOtherTool(otherOwner(f.RoleTags, f.ProfileTags)))
 	case pool && !poolRoleMatches(f.Name, f.RoleTags):
 		return keep(KeepPoolUnmatched)
 	case f.RoleTags[ManagedTagKey] != ManagedTagValue:
@@ -305,6 +321,22 @@ func decide(f Facts, now time.Time, opts Options) verdict {
 		}
 	}
 	return verdict{Delete: true}
+}
+
+// otherOwner is the tool other than spawn that the first of tagSets to name
+// one in spore-host:managed-by names (sporetags.OtherOwner), or "".
+func otherOwner(tagSets ...map[string]string) string {
+	for _, t := range tagSets {
+		if tool, ok := sporetags.OtherOwner(t); ok {
+			return string(tool)
+		}
+	}
+	return ""
+}
+
+// keepOtherTool is the KeepOtherToolPrefix reason for tool.
+func keepOtherTool(tool string) string {
+	return KeepOtherToolPrefix + tool + ": " + tool + "'s, not spawn's"
 }
 
 // ProfileStampKeeps is the per-task rule's last test, a launch's

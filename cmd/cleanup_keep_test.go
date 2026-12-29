@@ -45,6 +45,31 @@ func TestSplitCleanupResources_KeptByTagIsNeverRemovable(t *testing.T) {
 	}
 }
 
+// Another tool's IAM role or profile, found by the spawn:managed=true and
+// spawn:created-by=spawn spawn's library stamped on it before spawn#1800
+// (calque's real-run pair), is reported and never removable. spawn's own
+// per-task role is removable as before.
+func TestSplitCleanupResources_AnotherToolsIAMIsNeverRemovable(t *testing.T) {
+	dual := map[string]string{libtags.ManagedBy: "calque", "calque:managed": "true", "spawn:managed": "true", "spawn:created-by": "spawn"}
+	found := []aws.ManagedResource{
+		{Service: "iam", ResourceType: "role", ID: "calque-real-run-0011223344556677", Tags: dual},
+		{Service: "iam", ResourceType: "instance-profile", ID: "calque-real-run-0011223344556677", Tags: dual},
+		{Service: "iam", ResourceType: "role", ID: "spawn-instance-b4848ca7",
+			Tags: map[string]string{libtags.ManagedBy: "spawn", "spawn:managed": "true", "spawn:created-by": "spawn"}},
+	}
+	_, _, _, notYet, removable := splitCleanupResources(found)
+	if len(removable) != 1 || removable[0].ID != "spawn-instance-b4848ca7" {
+		t.Errorf("removable = %v, want only spawn's own role: calque's must never be removed", idsOf(removable))
+	}
+	if len(notYet) != 2 {
+		t.Errorf("notYet = %v, want calque's role and profile reported", idsOf(notYet))
+	}
+	if r := otherToolNotYetReason(found[0]); !strings.Contains(r, "calque's") || !strings.Contains(r, "spore-host:managed-by=calque") ||
+		!strings.Contains(r, "never removed") {
+		t.Errorf("reason %q", r)
+	}
+}
+
 // The mount says how long the volume lives, and warns, naming what removes
 // it, when it was meant to die with the instance and EC2 refused
 // (spawn#1686). The warning asks for no IAM work (spawn#1728).
