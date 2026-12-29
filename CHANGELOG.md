@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`pkg/aws.OtherToolsIAM`** (#1800). It reports the tool that owns an
+  IAM resource that `DiscoverManagedResources` found, when the resource's
+  `spore-host:managed-by` names a tool other than spawn. `spawn cleanup`
+  uses it to leave such a resource alone. This is backward-compatible: an
+  addition only.
+
 ### Fixed
 
 - **IAM roles and instance profiles that spawn's library creates for

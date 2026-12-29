@@ -264,7 +264,7 @@ func TestCleanup_AnotherToolsDualClaimedIAMIsNotSpawns(t *testing.T) {
 		{"spawn:managed": "true", "spawn:created-by": "spawn"},
 	} {
 		own := ManagedResource{Service: "iam", ResourceType: "role", ID: "spawn-instance-b4848ca7", Tags: tags}
-		if IsOtherToolsIAM(own) || !IsLikelyOrphan(own, false) {
+		if isOtherToolsIAM(own) || !IsLikelyOrphan(own, false) {
 			t.Errorf("spawn's own per-task role (%v) is no longer an orphan in an idle account", tags)
 		}
 		m := newIAMModel()
@@ -277,7 +277,7 @@ func TestCleanup_AnotherToolsDualClaimedIAMIsNotSpawns(t *testing.T) {
 	// carries that tool's managed-by, and its release is unchanged here.
 	eip := ManagedResource{Service: "ec2", ResourceType: "address", ID: "eipalloc-1",
 		Tags: map[string]string{"spawn:managed": "true", libtags.ManagedBy: "calque", ElasticIPInstanceTagKey: "i-1"}}
-	if IsOtherToolsIAM(eip) {
+	if isOtherToolsIAM(eip) {
 		t.Error("the IAM rule reached an Elastic IP")
 	}
 }

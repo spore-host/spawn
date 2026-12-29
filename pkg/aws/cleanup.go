@@ -545,7 +545,7 @@ func IsLikelyOrphan(r ManagedResource, hasRunningInstance bool) bool {
 	switch {
 	case IsKeptByTag(r):
 		return false // kept on purpose; never an orphan (spawn#1686)
-	case IsOtherToolsIAM(r):
+	case isOtherToolsIAM(r):
 		return false // another tool's role or profile, not spawn's (spawn#1800)
 	case r.ResourceType == "instance":
 		return false // instances aren't orphans; they're the thing infra serves
@@ -675,7 +675,7 @@ func (c *Client) RemoveResource(ctx context.Context, r ManagedResource) error {
 		return fmt.Errorf("refusing to release Elastic IP %s (%s) — spawn does not own it; "+
 			"release it yourself with 'aws ec2 release-address --allocation-id %s' if unneeded", r.ID, r.PublicIP, r.ID)
 
-	case IsOtherToolsIAM(r):
+	case isOtherToolsIAM(r):
 		// Found by spawn's legacy spawn:managed tag, which spawn's library
 		// stamped on IAM it created for another tool (spawn#1800). That
 		// tool's spore-host:managed-by is the owner.
@@ -823,8 +823,8 @@ func OtherToolsIAM(r ManagedResource) (libtags.Tool, bool) {
 	return sporetags.OtherOwner(r.Tags)
 }
 
-// IsOtherToolsIAM is OtherToolsIAM's verdict alone.
-func IsOtherToolsIAM(r ManagedResource) bool {
+// isOtherToolsIAM is OtherToolsIAM's verdict alone.
+func isOtherToolsIAM(r ManagedResource) bool {
 	_, ok := OtherToolsIAM(r)
 	return ok
 }

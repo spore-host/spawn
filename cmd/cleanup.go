@@ -284,7 +284,7 @@ func runCleanup(cmd *cobra.Command, args []string) error {
 			switch {
 			case aws.IsKeptByTag(r):
 				reason = keptNotYetReason(r)
-			case aws.IsOtherToolsIAM(r):
+			case isOtherToolsIAM(r):
 				reason = otherToolNotYetReason(r)
 			case aws.IsSharedSporedIdentity(r):
 				reason = "shared infrastructure reused by every launch — never removed"
@@ -395,7 +395,7 @@ func splitCleanupResources(found []aws.ManagedResource) (running, addresses, alr
 			// `spawn snapshot mount --keep` volume is, or role=service): every
 			// teardown keeps it, so cleanup does too (spawn#1686).
 			notYet = append(notYet, r)
-		case aws.IsOtherToolsIAM(r):
+		case isOtherToolsIAM(r):
 			// Another tool's IAM role or profile, found by the spawn:managed
 			// tag spawn's library stamped on it (spawn#1800): reported, never
 			// removed.
@@ -472,6 +472,13 @@ func keptNotYetReason(r aws.ManagedResource) string {
 		return "spore.host's own service (" + libtags.Role + "=" + libtags.RoleService + "); never removed"
 	}
 	return "tagged " + libtags.Permanent + "=" + libtags.PermanentTrue + " to be kept (e.g. by `spawn snapshot mount --keep`); never removed here, delete it yourself when you are done"
+}
+
+// isOtherToolsIAM reports whether r is another tool's IAM role or instance
+// profile (aws.OtherToolsIAM), which cleanup reports and never removes.
+func isOtherToolsIAM(r aws.ManagedResource) bool {
+	_, ok := aws.OtherToolsIAM(r)
+	return ok
 }
 
 // otherToolNotYetReason is why cleanup reports another tool's IAM role or
