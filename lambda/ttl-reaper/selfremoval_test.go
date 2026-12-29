@@ -136,6 +136,19 @@ func (f *selfAWS) DeleteRule(context.Context, *eventbridge.DeleteRuleInput, ...f
 	return &eventbridge.DeleteRuleOutput{}, nil
 }
 
+// selfEvents is selfAWS as EventBridge: its TagResource and
+// ListTagsForResource are EventBridge's, not Lambda's (#1810).
+type selfEvents struct{ *selfAWS }
+
+func (f selfEvents) TagResource(context.Context, *eventbridge.TagResourceInput, ...func(*eventbridge.Options)) (*eventbridge.TagResourceOutput, error) {
+	f.w("events:TagResource")
+	return &eventbridge.TagResourceOutput{}, nil
+}
+func (f selfEvents) ListTagsForResource(context.Context, *eventbridge.ListTagsForResourceInput, ...func(*eventbridge.Options)) (*eventbridge.ListTagsForResourceOutput, error) {
+	f.r("events:ListTagsForResource")
+	return &eventbridge.ListTagsForResourceOutput{}, nil
+}
+
 // S3
 func (f *selfAWS) HeadBucket(context.Context, *s3.HeadBucketInput, ...func(*s3.Options)) (*s3.HeadBucketOutput, error) {
 	f.r("s3:HeadBucket")
@@ -199,6 +212,18 @@ func (f *selfAWS) DeleteLogGroup(context.Context, *cwlogs.DeleteLogGroupInput, .
 	return &cwlogs.DeleteLogGroupOutput{}, nil
 }
 
+// selfLogs is selfAWS as CloudWatch Logs, for the same reason as selfEvents.
+type selfLogs struct{ *selfAWS }
+
+func (f selfLogs) TagResource(context.Context, *cwlogs.TagResourceInput, ...func(*cwlogs.Options)) (*cwlogs.TagResourceOutput, error) {
+	f.w("logs:TagResource")
+	return &cwlogs.TagResourceOutput{}, nil
+}
+func (f selfLogs) ListTagsForResource(context.Context, *cwlogs.ListTagsForResourceInput, ...func(*cwlogs.Options)) (*cwlogs.ListTagsForResourceOutput, error) {
+	f.r("logs:ListTagsForResource")
+	return &cwlogs.ListTagsForResourceOutput{}, nil
+}
+
 // EventBridge Scheduler
 func (f *selfAWS) CreateScheduleGroup(context.Context, *scheduler.CreateScheduleGroupInput, ...func(*scheduler.Options)) (*scheduler.CreateScheduleGroupOutput, error) {
 	f.w("scheduler:CreateScheduleGroup")
@@ -233,7 +258,7 @@ func selfWorld(t *testing.T) (*idleWorld, *selfAWS) {
 	w := newIdleWorld(t)
 	w.acct.label = "self"
 	f := &selfAWS{tagged: true, objects: []string{"ttl-reaper/v0.170.0.zip"}}
-	d := &reaperdeploy.Deployer{IAM: f, Lambda: f, Events: f, S3: f, Logs: f, Scheduler: f}
+	d := &reaperdeploy.Deployer{IAM: f, Lambda: f, Events: selfEvents{f}, S3: f, Logs: selfLogs{f}, Scheduler: f}
 	w.r.selfRemoval = selfRemovalReport
 	w.r.self = &selfHosted{accountID: idleAcct, region: "us-east-1", deployer: d,
 		lambdaIn: func(string) reaperdeploy.LambdaAPI { return &otherRegion{parent: f} }}

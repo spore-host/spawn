@@ -41,6 +41,11 @@ type LogsAPI interface {
 	// A re-deploy without --log-retention-days keeps the live retention (#1214).
 	DescribeLogGroups(context.Context, *cwlogs.DescribeLogGroupsInput, ...func(*cwlogs.Options)) (*cwlogs.DescribeLogGroupsOutput, error)
 	DeleteLogGroup(context.Context, *cwlogs.DeleteLogGroupInput, ...func(*cwlogs.Options)) (*cwlogs.DeleteLogGroupOutput, error)
+	// CreateLogGroup is the only call that tags a new group, so an existing
+	// one is tagged with TagResource, keeping the first stamp
+	// ListTagsForResource reads (#1810).
+	TagResource(context.Context, *cwlogs.TagResourceInput, ...func(*cwlogs.Options)) (*cwlogs.TagResourceOutput, error)
+	ListTagsForResource(context.Context, *cwlogs.ListTagsForResourceInput, ...func(*cwlogs.Options)) (*cwlogs.ListTagsForResourceOutput, error)
 }
 
 // LogGroupName is where the in-account reaper writes.

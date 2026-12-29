@@ -198,18 +198,67 @@ type fakeEvents struct {
 	targeted   []string
 	untargeted []string
 	deleted    []string
+
+	// tags are each rule's tags by name; a rule with an entry exists. As in
+	// EventBridge, PutRule writes Tags only when it creates the rule and
+	// ignores them on an existing one, and only TagResource changes an
+	// existing rule's (#1810). tagErr / listErr, when set, are TagResource's
+	// and ListTagsForResource's answers; taggedARNs the ARNs TagResource
+	// named.
+	tags            map[string]map[string]string
+	tagErr, listErr error
+	taggedARNs      []string
 }
+
+// fakeRuleARN is the ARN the fake's PutRule returns for a rule.
+func fakeRuleARN(name string) string { return "arn:aws:events:us-east-1:111122223333:rule/" + name }
+
+func ruleNameOf(arn string) string { return arn[strings.LastIndex(arn, "/")+1:] }
 
 func (f *fakeEvents) PutRule(_ context.Context, in *eventbridge.PutRuleInput, _ ...func(*eventbridge.Options)) (*eventbridge.PutRuleOutput, error) {
 	f.calls = append(f.calls, "PutRule")
 	if f.rules == nil {
 		f.rules = map[string]*eventbridge.PutRuleInput{}
 	}
-	f.rules[awssdk.ToString(in.Name)] = in
-	if awssdk.ToString(in.Name) == RuleName {
+	name := awssdk.ToString(in.Name)
+	f.rules[name] = in
+	if name == RuleName {
 		f.putSchedule = awssdk.ToString(in.ScheduleExpression)
 	}
-	return &eventbridge.PutRuleOutput{}, nil
+	if f.tags == nil {
+		f.tags = map[string]map[string]string{}
+	}
+	if _, exists := f.tags[name]; !exists {
+		f.tags[name] = ebTagMap(in.Tags)
+	}
+	return &eventbridge.PutRuleOutput{RuleArn: awssdk.String(fakeRuleARN(name))}, nil
+}
+func (f *fakeEvents) ListTagsForResource(_ context.Context, in *eventbridge.ListTagsForResourceInput, _ ...func(*eventbridge.Options)) (*eventbridge.ListTagsForResourceOutput, error) {
+	f.calls = append(f.calls, "ListTagsForResource")
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	t, ok := f.tags[ruleNameOf(awssdk.ToString(in.ResourceARN))]
+	if !ok {
+		return nil, &ebtypes.ResourceNotFoundException{}
+	}
+	return &eventbridge.ListTagsForResourceOutput{Tags: ebTagList(t)}, nil
+}
+func (f *fakeEvents) TagResource(_ context.Context, in *eventbridge.TagResourceInput, _ ...func(*eventbridge.Options)) (*eventbridge.TagResourceOutput, error) {
+	f.calls = append(f.calls, "TagResource")
+	if f.tagErr != nil {
+		return nil, f.tagErr
+	}
+	arn := awssdk.ToString(in.ResourceARN)
+	t, ok := f.tags[ruleNameOf(arn)]
+	if !ok {
+		return nil, &ebtypes.ResourceNotFoundException{}
+	}
+	f.taggedARNs = append(f.taggedARNs, arn)
+	for k, v := range ebTagMap(in.Tags) {
+		t[k] = v
+	}
+	return &eventbridge.TagResourceOutput{}, nil
 }
 func (f *fakeEvents) PutTargets(_ context.Context, in *eventbridge.PutTargetsInput, _ ...func(*eventbridge.Options)) (*eventbridge.PutTargetsOutput, error) {
 	f.calls = append(f.calls, "PutTargets")
