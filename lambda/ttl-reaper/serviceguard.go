@@ -23,8 +23,8 @@ import (
 //   - no resource tagged spore-host:role=service is ever deleted, in any
 //     account.
 //
-// The idle sweep itself (spawn#1654) does not exist yet; these are the checks it
-// must call. The existing orphan sweeps call them already: the net-resource,
+// The account-idle sweep (spawn#1654, accountidle.go) runs GuardTeardown
+// before any read. The orphan sweeps call them too: the net-resource,
 // empty-bucket, per-task role and pool-queue sweeps run GuardTeardown before
 // they list anything, and check each resource with GuardDelete or, inside
 // pkg/bucketsweep, pkg/instancerole and pkg/poolqueue, the same

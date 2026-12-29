@@ -37,41 +37,47 @@ import (
 // whose mark is still waiting when lifecycle's wait runs out is refused
 // (lifecyclemark.ErrTeardownRunning).
 //
-// Every scope is judged before any is claimed, and none is claimed while any
-// refuses. Every lease is taken before anything is deleted and held until the
-// run ends. footprint.Execute heartbeats one of them before each delete
+// Every scope is judged before any lease is taken, and none is taken while
+// any refuses. Every lease is taken before anything is deleted and held until
+// the run ends. footprint.Execute heartbeats one of them before each delete
 // (Lease.Step), and leasedDeleter the rest, so every lease is renewed right
 // before each delete and the run stops at the first one that fails.
 //
 // # The grace, and what in use means
 //
 // This is the human-run path, so the person running it has decided: it does
-// not wait out the reaper's 24 h grace, and claims with grace 0, as lagotto's
-// `teardown --plan` does. It still takes a scope only as the protocol allows.
-// Only a component that sees every activity signal may record a scope idle
-// (lifecycle Observe with active=false, or SetIdleIfUnchanged), and this one
-// does not. Its plan was made earlier, perhaps of one region, and it reads
-// neither the infra account's sweeps, pipelines and schedules nor calque's
-// activity, which the reaper's verdict counts. So it never turns an item a
-// creator or a backstop recorded ACTIVE into IDLE. It judges each scope's item
-// as read:
+// not wait out the reaper's 24 h grace, as lagotto's `teardown --plan` does
+// not. It still takes a scope only as the protocol allows. Only a component
+// that sees every activity signal may record a scope idle (lifecycle Observe
+// with active=false, or SetIdleIfUnchanged), and this one does not. Its plan
+// was made earlier, perhaps of one region, and it reads neither the infra
+// account's sweeps, pipelines and schedules nor calque's activity, which the
+// reaper's verdict counts. So it never turns an item a creator or a backstop
+// recorded ACTIVE into IDLE: an ACTIVE scope nothing uses now is locked, not
+// claimed. It judges each scope's item as read:
 //
-//   - a live lease (lifecycle LeaseStale false): refused, held, naming its
-//     holder, its last heartbeat and its step;
+//   - a live lease (lifecycle LeaseStale false), a claim or a lock: refused,
+//     held, naming its holder, its last heartbeat and its step;
 //   - in use by the timed rules (pkg/leasejudge.WhyInUse: a hold, a creator's
 //     mark or MarkActive within the hour, an older spawn's ACTIVE that records
 //     no time): refused, in use;
-//   - ACTIVE otherwise: refused. A creator marked it, the reaper saw spawn
-//     active there, or a teardown gave it back, and only a backstop that sees
-//     every signal may record it idle again. The reaper's sweep does, on its
-//     first run that finds nothing active there. `spawn reaper teardown
-//     --if-idle-for` reads the verdict by the same rule
-//     (pkg/reaperdeploy.LeaseIdleness);
+//   - ACTIVE otherwise (its marks and MarkActive older than the mark bound,
+//     no hold): locked, exactly as read (lifecycle LockIfUnchanged with
+//     ExpectOf the item). A lock takes the lease without changing the state,
+//     so nothing is recorded idle: the item stays ACTIVE, and the reaper's
+//     grace is untouched. While it is held, MarkActive waits and Claim
+//     refuses, as under a claim; an active Observe (the reaper seeing spawn
+//     active there) ends it, so the next heartbeat fails and the run stops.
+//     A scope a creator marked stays ACTIVE until a reaper that sees it
+//     records it idle, and an account's reaper may sweep only some regions,
+//     so this is what lets a human teardown run in the others;
 //   - IDLE, or TEARDOWN under a stale lease: claimed at grace 0, exactly as
-//     read (lifecycle ClaimIfUnchanged with ExpectOf the item). That takes a
-//     stale lease over, as the reaper's claim does, and the takeover is
-//     reported: a stale lease is one whose holder stopped heartbeating
-//     (StaleAfter, 20 min) and can no longer act under it;
+//     read (lifecycle ClaimIfUnchanged with ExpectOf the item).
+//
+// Either way a stale lease (one whose holder stopped heartbeating, StaleAfter,
+// 20 min, and can no longer act under it) is taken over, as the reaper's claim
+// takes one over: LockIfUnchanged and ClaimIfUnchanged both refuse only a
+// live one. The takeover is reported.
 //   - absent (no creator has marked the scope, or a teardown finished it):
 //     recorded IDLE as judged absent (SetIdleIfUnchanged with an absent
 //     Expect, which creates the region's table if it has none) and claimed at
@@ -81,24 +87,26 @@ import (
 //     when the run ends.
 //
 // A read or a write that fails (IAM, the network) refuses: unreadable. So
-// does a claim refused because the item changed since it was read (a creator
-// marked it, or another teardown claimed it), as in use. A refusal names the
+// does a lock or a claim refused because the item changed since it was read
+// (a creator marked it, or another teardown or a backstop took its lease), as
+// in use. A refusal names the
 // scope and the reason, and nothing has been deleted.
 //
 // # Giving it back
 //
 // Every lease taken is given back on every exit: after the run, whatever it
 // did (failed steps, a stop, an interrupt), and before anything is deleted
-// when another scope refused. A scope a creator has marked (Epoch > 0) is
-// released (Lease.Release: ACTIVE again, its grace restarted), as the reaper
-// releases a scope its reap left anything in. The reaper's sweep records it
-// idle again once nothing is active there. One no creator has marked (Epoch
-// 0, including one this run recorded) is finished (Lease.Finish deletes its
-// item), which restores the absence it was judged in. Released, it would be an
-// ACTIVE item no creator marked, which the reaper never judges and this
-// command would refuse from then on. A lease lost during the run (taken over
-// once stale, or removed by the reaper's active Observe) belongs to whoever
-// took it, and is left to them.
+// when another scope refused. A locked scope is unlocked (Lease.Unlock): its
+// lease removed, its state and last activity as they were, still ACTIVE. A
+// claimed scope a creator has marked (Epoch > 0) is released (Lease.Release:
+// ACTIVE again, its grace restarted), as the reaper releases a scope its reap
+// left anything in. The reaper's sweep records it idle again once nothing is
+// active there. One no creator has marked (Epoch 0, including one this run
+// recorded) is finished (Lease.Finish deletes its item), which restores the
+// absence it was judged in. Released, it would be an ACTIVE item no creator
+// marked, which the reaper never judges, so never records idle again. A
+// lease lost during the run (taken over once stale, or removed by the
+// reaper's active Observe) belongs to whoever took it, and is left to them.
 
 // teardownLeaseOwnerBase is how this command names itself in the leases it
 // takes, before the caller's identity.
@@ -199,17 +207,14 @@ type leaseRefusalKind string
 
 // The refusals. Each leaves everything as it was: nothing is deleted.
 const (
-	// leaseHeld: a live lease is on the scope (another teardown, or a
-	// backstop's lock), or its table is being deleted.
+	// leaseHeld: a live lease is on the scope (another teardown's claim or
+	// lock, or a backstop's lock), or its table is being deleted.
 	leaseHeld leaseRefusalKind = "held"
 	// leaseInUse: the scope is in use by the protocol's timed rules (a hold,
 	// a creator's mark or MarkActive within the hour, an older spawn's
-	// ACTIVE), or a creator or another teardown changed it while it was
-	// being claimed.
+	// untimed ACTIVE), or a creator, another teardown or a backstop changed
+	// it while its lease was being taken.
 	leaseInUse leaseRefusalKind = "in use"
-	// leaseActive: the scope is ACTIVE and no backstop has recorded it idle
-	// since.
-	leaseActive leaseRefusalKind = "active"
 	// leaseUnreadable: its lease could not be read or written (IAM, the
 	// network), or holds what this spawn cannot judge.
 	leaseUnreadable leaseRefusalKind = "unreadable"
@@ -320,6 +325,9 @@ const (
 	// endFinish: Lease.Finish, the item deleted, for a scope no creator has
 	// marked.
 	endFinish
+	// endUnlock: Lease.Unlock, the lease removed and the state left ACTIVE,
+	// for a scope this run locked.
+	endUnlock
 )
 
 // heldLease is one scope's lease, and how it is given back.
@@ -342,8 +350,8 @@ type leaseJudgment struct {
 }
 
 // take takes the lease of every scope, or none: each is judged (judge), and
-// claimed only once all of them may be (claim). A refusal gives back every
-// lease taken before it, and is a *leaseRefusedError.
+// locked or claimed only once all of them may be (claim). A refusal gives
+// back every lease taken before it, and is a *leaseRefusedError.
 func (lz *teardownLeaser) take(ctx context.Context, scopes []string) (*teardownLeases, error) {
 	if lz == nil || lz.c == nil {
 		return nil, errors.New("--mode reap refused, and nothing was deleted: there is no lifecycle client to take the teardown lease with")
@@ -393,9 +401,8 @@ func (lz *teardownLeaser) judge(ctx context.Context, scope string) (leaseJudgmen
 		return refuse(leaseInUse, why+"; try again once nothing marks it")
 	}
 	switch {
-	case it.State == lifecycle.StateActive:
-		return refuse(leaseActive, activeWhy(it))
-	case it.State == lifecycle.StateIdle,
+	case it.State == lifecycle.StateActive, // locked, its state left as it is
+		it.State == lifecycle.StateIdle,
 		it.State == lifecycle.StateTeardown && it.Lease != nil: // stale: taken over
 		return j, nil
 	}
@@ -412,9 +419,9 @@ func orUnset(s string) string {
 // heldWhy is a live lease's refusal: whose, and how fresh. A lease records
 // when it last heartbeat, not when it was claimed.
 func heldWhy(l *lifecycle.LeaseInfo, now time.Time) string {
-	what := "a teardown"
+	what := "a teardown's claim"
 	if l.Kind == "lock" {
-		what = "a backstop's lock"
+		what = "a lock: a teardown's, or a backstop's"
 	}
 	why := fmt.Sprintf("its lease is held by %s (%s), last heartbeat %s", l.Owner, what, leaseStamp(l.Heartbeat))
 	if !l.Heartbeat.IsZero() {
@@ -426,16 +433,6 @@ func heldWhy(l *lifecycle.LeaseInfo, now time.Time) string {
 	return why + fmt.Sprintf("; try again once it is given back, or once it goes stale %s after its last heartbeat", lifecycle.DefaultStaleAfter)
 }
 
-// activeWhy is an ACTIVE scope's refusal.
-func activeWhy(it lifecycle.Item) string {
-	return fmt.Sprintf("it is ACTIVE (last activity %s): a spawn creator marked it, the reaper saw spawn active there, "+
-		"or a teardown gave it back, and nothing that sees all of spawn's activity has recorded it idle since. "+
-		"This command does not see it all (the infra account's sweeps, pipelines and schedules, calque, every region), "+
-		"so it never records a scope idle itself. spawn's reaper does, on its first run that finds nothing active "+
-		"there (every 10 minutes by default); 'spawn reaper status' shows whether this account has one",
-		leaseStamp(it.LastActivityAt))
-}
-
 func leaseStamp(t time.Time) string {
 	if t.IsZero() {
 		return "unknown"
@@ -443,12 +440,13 @@ func leaseStamp(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }
 
-// claim takes j's lease at grace 0, exactly as judged: an absent item is
-// first recorded IDLE as judged absent. A claim refused because the item
-// changed since it was judged is in use; any other failure is unreadable. A
-// claim whose answer was lost may have applied all the same: a lease this
-// client took is then looked for and given back, and an item this run
-// recorded is removed again unless someone changed it since.
+// claim takes j's lease exactly as judged: an ACTIVE item is locked, any
+// other claimed at grace 0, an absent one first recorded IDLE as judged
+// absent. A lock or claim refused because the item changed since it was
+// judged is in use; any other failure is unreadable. One whose answer was
+// lost may have applied all the same: a lease this client took is then
+// looked for and given back, and an item this run recorded is removed again
+// unless someone changed it since.
 func (lz *teardownLeaser) claim(ctx context.Context, j leaseJudgment) (*heldLease, *scopeRefusal) {
 	c := lz.c
 	refuse := func(kind leaseRefusalKind, why string, err error) (*heldLease, *scopeRefusal) {
@@ -456,7 +454,10 @@ func (lz *teardownLeaser) claim(ctx context.Context, j leaseJudgment) (*heldLeas
 	}
 	e := lifecycle.ExpectOf(j.item, j.exists)
 	end := endRelease
-	if !j.exists || j.item.Epoch == 0 {
+	switch {
+	case j.exists && j.item.State == lifecycle.StateActive:
+		end = endUnlock
+	case !j.exists || j.item.Epoch == 0:
 		end = endFinish
 	}
 	recorded := false
@@ -475,10 +476,16 @@ func (lz *teardownLeaser) claim(ctx context.Context, j leaseJudgment) (*heldLeas
 		e = lifecycle.Expect{Exists: true, State: lifecycle.StateIdle}
 		recorded = true
 	}
-	l, err := c.ClaimIfUnchanged(ctx, fs.Tool, j.scope, 0, e)
+	var l *lifecycle.Lease
+	var err error
+	if end == endUnlock {
+		l, err = c.LockIfUnchanged(ctx, fs.Tool, j.scope, e)
+	} else {
+		l, err = c.ClaimIfUnchanged(ctx, fs.Tool, j.scope, 0, e)
+	}
 	if err == nil {
 		if j.item.Lease != nil {
-			lz.notef("took over a stale teardown lease on %s: held by %s, at step %q, last heartbeat %s (%s ago): its holder ended "+
+			lz.notef("took over a stale lease on %s: held by %s, at step %q, last heartbeat %s (%s ago): its holder ended "+
 				"without giving it back", j.scope, j.item.Lease.Owner, j.item.Lease.Step, leaseStamp(j.item.Lease.Heartbeat),
 				lz.clock().Sub(j.item.Lease.Heartbeat).Round(time.Minute))
 		}
@@ -504,9 +511,10 @@ func (lz *teardownLeaser) claim(ctx context.Context, j leaseJudgment) (*heldLeas
 		}
 	}
 	if refusal {
-		return refuse(leaseInUse, fmt.Sprintf("it changed while it was being claimed (%s): a spawn creator marked it, or another teardown claimed it", nc.Reason), nil)
+		return refuse(leaseInUse, fmt.Sprintf("it changed while its lease was being taken (%s): a spawn creator marked it, "+
+			"or another teardown or a backstop took its lease", nc.Reason), nil)
 	}
-	return refuse(leaseUnreadable, fmt.Sprintf("its lease could not be claimed (IAM, or the network): %v", err), err)
+	return refuse(leaseUnreadable, fmt.Sprintf("its lease could not be taken (IAM, or the network): %v", err), err)
 }
 
 // giveBack gives back every lease in ls (see Giving it back), each on a
@@ -545,6 +553,8 @@ func giveBackLease(ctx context.Context, h *heldLease) error {
 				err = nil
 			}
 		}
+	case endUnlock:
+		err = h.lease.Unlock(gctx)
 	default:
 		err = h.lease.Release(gctx)
 	}

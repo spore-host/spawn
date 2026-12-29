@@ -57,15 +57,18 @@ wait. A creator whose identity cannot write the lease table is not held back:
 what protects its instances is the re-check right before each delete.
 
 Reap mode does not wait out the reaper's 24-hour grace: running it is the
-decision. It takes a scope that is IDLE, that no spawn creator has marked, or
-whose lease went stale (20 minutes without a heartbeat; the takeover is
-reported). It refuses, and deletes nothing, when a scope's lease is held by
-another teardown, when the scope is in use (a creator marked it within the
-hour, or holds it), when it is ACTIVE (only the reaper, which sees all of
-spawn's activity, records a scope idle again), or when its lease cannot be
-read. Each lease is renewed before every delete, and the run stops if one is
-lost. They are given back when the run ends, however it ends. Reap mode never
-runs in spore.host's infra account.
+decision. It never records a scope idle, since only the reaper sees all of
+spawn's activity. It claims a scope that is IDLE or that no spawn creator has
+marked. It locks one that is ACTIVE but that nothing uses now (no creator
+marked it within the hour, and nothing holds it), which takes the lease and
+leaves the scope ACTIVE. A lease that went stale (20 minutes without a
+heartbeat) is taken over, and the takeover is reported. It refuses, and
+deletes nothing, when a scope's lease is held by another teardown or a lock,
+when the scope is in use, or when its lease cannot be read. Each lease is
+renewed before every delete, and the run stops if one is lost: the reaper
+ends a lock or a claim when it sees spawn active there. They are given back
+when the run ends, however it ends: a lock is removed with the scope still
+ACTIVE. Reap mode never runs in spore.host's infra account.
 
 ```
 spawn teardown [flags]

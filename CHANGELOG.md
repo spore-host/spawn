@@ -53,30 +53,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - It takes the lease on every scope the plan may delete in, split as the
     reaper splits them: the global scope (IAM and other account-wide
     resources; its item is in us-east-1's table) and each region's.
-    Every scope is judged before any is claimed, and every lease is taken
-    before anything is deleted. A refusal names the scope, says why, and
-    says that nothing was deleted.
+    Every scope is judged before any lease is taken, and every lease is
+    taken before anything is deleted. A refusal names the scope, says why,
+    and says that nothing was deleted.
   - It doesn't wait out the reaper's 24-hour grace: running it is the
-    decision, as with lagotto's `teardown --plan`. It still takes only what
-    the protocol lets it take. It claims a scope that is IDLE, that no
-    creator has marked, or whose lease went stale (20 minutes without a
-    heartbeat). A takeover is reported. It refuses a scope whose lease is
-    live (naming the holder, its last heartbeat and its step), one in use (a
-    creator marked it within the hour, or something holds it), one that is
-    ACTIVE, and one whose lease can't be read or written (IAM, the
-    network). It refuses an ACTIVE scope because only a component that sees
-    every activity signal may record a scope idle. This command doesn't: its
-    plan was made earlier, perhaps of one region, and it doesn't read the
-    infra account's sweeps, pipelines or schedules, or calque. The reaper's
-    sweep records an ACTIVE scope idle on its first run that finds nothing
-    active there. In an account with no reaper, a scope a creator marked
-    stays ACTIVE, and reap refuses it.
+    decision, as with lagotto's `teardown --plan`. It still never records a
+    scope idle, because only a component that sees every activity signal
+    may do that. This command doesn't: its plan was made earlier, perhaps of
+    one region, and it doesn't read the infra account's sweeps, pipelines or
+    schedules, or calque.
+    - It claims a scope that is IDLE, or that no creator has marked.
+    - It locks a scope that is ACTIVE but that nothing uses now: no live
+      mark, no MarkActive within the hour, and no hold. A lock takes the
+      lease without changing the state, so the scope stays ACTIVE and its
+      grace is untouched. This lets reap run in a region that the account's
+      reaper doesn't sweep, where a scope a creator once marked stays
+      ACTIVE.
+    - It takes over a lease that went stale (20 minutes without a
+      heartbeat), whether a claim or a lock, and reports the takeover.
+    - It refuses a scope whose lease is live, naming the holder, its last
+      heartbeat and its step. It also refuses a scope in use (a live mark, a
+      creator's MarkActive within the hour, or a hold), whether ACTIVE or
+      IDLE, and one whose lease can't be read or written (IAM, the network).
   - Each lease is renewed right before every delete, and the run stops at
     the first renewal that fails: that step is stopped, and the rest don't
-    run. The leases are given back however the run ends, including after a
-    failed step, a lost lease or an interrupt. A scope a creator marked is
-    released, so it is ACTIVE again with its grace restarted. A scope no
-    creator marked has its item removed again.
+    run. The reaper's active verdict ends a lock as it ends a claim. The
+    leases are given back however the run ends, including after a failed
+    step, a lost lease or an interrupt.
+    - A locked scope is unlocked, and left ACTIVE as it was.
+    - A claimed scope a creator marked is released, so it is ACTIVE again
+      with its grace restarted.
+    - A scope no creator marked has its item removed again.
   - A creator in a scope the teardown holds waits for the lease, and is
     refused if the teardown still holds it at the end of the wait. The
     `spore-host/spawn-user-lifecycle` policy `spawn setup-account`
