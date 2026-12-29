@@ -697,6 +697,11 @@ func (c *Client) Launch(ctx context.Context, launchConfig LaunchConfig) (*Launch
 	if err := lifecyclemark.Mark(ctx, c.cfg, lifecyclemark.LaunchScopes(c.regionalConfig(launchConfig.Region).Region, launchConfig.IamInstanceProfile)...); err != nil {
 		return nil, err
 	}
+	// A global teardown this process waited for may have deleted the profile
+	// (spawn#1754): set it up again, or fail now rather than at RunInstances.
+	if err := c.recheckReusedProfile(ctx, launchConfig.IamInstanceProfile); err != nil {
+		return nil, err
+	}
 	p, err := c.prepareLaunch(ctx, launchConfig)
 	if err != nil {
 		return nil, err

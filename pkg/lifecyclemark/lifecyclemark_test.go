@@ -791,7 +791,8 @@ func holdLease(t *testing.T, f *lifecycletest.Fake, scope string) *lifecycle.Lea
 	// MarkActive has aged out when it claims at testNow (libs v0.58.0).
 	reaperNow := testNow.Add(-lifecycle.DefaultMarkBound)
 	reaper, err := lifecycle.New(lifecycle.Options{DynamoDB: func(string) (lifecycle.API, error) { return f, nil },
-		Owner: "spawn-ttl-reaper", Now: func() time.Time { return reaperNow }, Sleep: func(context.Context, time.Duration) error { return nil }})
+		ControlRegion: ControlRegion, Owner: "spawn-ttl-reaper", Now: func() time.Time { return reaperNow },
+		Sleep: func(context.Context, time.Duration) error { return nil }})
 	if err != nil {
 		t.Fatal(err)
 	}

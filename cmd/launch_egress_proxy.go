@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	sdkaws "github.com/aws/aws-sdk-go-v2/aws"
+
 	"github.com/spore-host/spawn/pkg/aws"
 	spawnconfig "github.com/spore-host/spawn/pkg/config"
 	"github.com/spore-host/spawn/pkg/egressproxy"
@@ -181,11 +183,16 @@ func findOrCreateEgressProxy(ctx context.Context, awsClient *aws.Client, region 
 	// run as: it is shared by every launch in the VPC. So the mark, before
 	// the proxy, its groups and the profile (spawn#1654), is of the region
 	// and the global scope, which fences the shared role whether Profile
-	// sets it up or, on a nested spore, only names it (spawn#1743).
-	if awsClient != nil { // nil only in tests, through the seams
-		if err := lifecyclemark.Mark(ctx, awsClient.Config(), egressProxyLeaseScopes(region)...); err != nil {
-			return egressProxyFor{client: client}, err
-		}
+	// sets it up or, on a nested spore, only names it (spawn#1743). The mark
+	// is made on every path, so everything below runs after it (spawn#1754):
+	// awsClient is nil only in tests, through the seams, and a zero Config
+	// has no credentials, so Mark marks nothing then.
+	var leaseCfg sdkaws.Config
+	if awsClient != nil {
+		leaseCfg = awsClient.Config()
+	}
+	if err := lifecyclemark.Mark(ctx, leaseCfg, egressProxyLeaseScopes(region)...); err != nil {
+		return egressProxyFor{client: client}, err
 	}
 	profile, err := client.Profile(ctx)
 	if err != nil {

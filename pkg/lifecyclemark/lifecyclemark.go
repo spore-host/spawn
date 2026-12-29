@@ -49,6 +49,12 @@
 // most once per scope, and what its caller checked after the first mark
 // stays current through the later ones.
 //
+// A mark that waited for a teardown and then marked (the teardown finished,
+// or gave the lease up) returns nil, as any mark does. The teardown may have
+// deleted what it covers while spawn waited, so TeardownWaitedOut tells a
+// caller that one was: a launch that reuses spawn's instance profile checks
+// the profile is still there before it runs the instance (spawn#1754).
+//
 // Whatever else goes wrong (the caller's identity may not read or write the
 // table, DynamoDB is throttling or cannot be reached, the wait ran out on
 // something else), Mark returns nil and prints nothing a user sees. It writes a line to spawn's
@@ -417,6 +423,13 @@ type marker struct {
 	// all through a mark's wait this process, and the error that mark
 	// returned. A later mark of one does not wait for a teardown again.
 	held map[string]error
+	// waitedOut: by credentials and scope (as marked), the latest mark that
+	// waited for a teardown holding the scope and then marked, numbered by
+	// waitSeq, which counts every such mark this process makes
+	// (TeardownWaitedOut, spawn#1754). waitSeq is never reset, so a number
+	// names one mark for the life of the process.
+	waitedOut map[string]uint64
+	waitSeq   uint64
 	// accountOf resolves cfg's caller (sts:GetCallerIdentity, which needs no
 	// permission); accounts caches it by access key.
 	accountOf func(ctx context.Context, cfg aws.Config) (caller, error)
@@ -442,6 +455,7 @@ func newMarker() *marker {
 		logged:      map[string]bool{},
 		marked:      map[string]time.Time{},
 		held:        map[string]error{},
+		waitedOut:   map[string]uint64{},
 		accountOf:   defaultAccountOf,
 		accounts:    map[string]caller{},
 	}
@@ -537,13 +551,14 @@ func Override(f Factory, out io.Writer, debugf func(format string, args ...any))
 	}
 	std.refused, std.rejected, std.refusedAll, std.logged, std.loggedGlobal = map[string]bool{}, map[string]bool{}, false, map[string]bool{}, false
 	std.marked, std.accounts, std.held = map[string]time.Time{}, map[string]caller{}, map[string]error{}
-	std.unreachable = map[string]time.Time{}
+	std.unreachable, std.waitedOut = map[string]time.Time{}, map[string]uint64{}
 	return func() {
 		std.mu.Lock()
 		defer std.mu.Unlock()
 		std.factory, std.out, std.debugf, std.now, std.sleep = saved.factory, saved.out, saved.debugf, saved.now, saved.sleep
 		std.refused, std.rejected, std.refusedAll, std.logged, std.loggedGlobal = map[string]bool{}, map[string]bool{}, false, map[string]bool{}, false
 		std.marked, std.accounts, std.held = map[string]time.Time{}, map[string]caller{}, map[string]error{}
+		std.waitedOut = map[string]uint64{}
 	}
 }
 
@@ -573,6 +588,27 @@ func OverrideSleep(sleep func(ctx context.Context, d time.Duration) error) (rest
 // logged and is nil: see the package documentation.
 func Mark(ctx context.Context, cfg aws.Config, scopes ...string) error {
 	return std.mark(ctx, cfg, scopes...)
+}
+
+// TeardownWaitedOut names the latest mark of scope, by cfg's credentials,
+// that this process made after waiting for a teardown that held the scope,
+// or after an earlier mark a teardown made give up (spawn#1754); it is 0
+// when there is none. Each such mark has its own number for
+// the life of the process, so a caller that keeps the number it last saw
+// can tell whether one has been made since.
+//
+// Such a mark returns nil: the teardown finished, or gave the lease up, and
+// spawn is marked. But while spawn waited the teardown may have deleted what
+// it covers, which for ScopeGlobal is spawn's roles and instance profiles. A
+// caller about to reuse one, rather than create it (a launch naming spawn's
+// profile), checks it is still there when this has changed since it last
+// knew, and makes it again or fails at once, rather than hand EC2 a profile
+// that is gone and fail a minute later.
+func TeardownWaitedOut(ctx context.Context, cfg aws.Config, scope string) uint64 {
+	who := identity(ctx, cfg)
+	std.mu.Lock()
+	defer std.mu.Unlock()
+	return std.waitedOut[who+"|"+scope]
 }
 
 // ErrTeardownRunning is in Mark's error (errors.Is) when a teardown is
@@ -808,12 +844,20 @@ func (m *marker) mark(ctx context.Context, cfg aws.Config, scopes ...string) err
 		scope, blocker, noWait = s, "", held != nil
 		err := c.MarkActive(ctx, Tool, s)
 		if err == nil {
+			m.mu.Lock()
 			if who != "" {
-				m.mu.Lock()
 				m.marked[key] = m.now()
 				delete(m.held, key)
-				m.mu.Unlock()
 			}
+			if waits.teardown[s] > 0 || held != nil {
+				// It waited out a teardown, or one held the scope at an
+				// earlier mark this process and has gone since: either may
+				// have deleted what the caller is about to reuse
+				// (TeardownWaitedOut).
+				m.waitSeq++
+				m.waitedOut[key] = m.waitSeq
+			}
+			m.mu.Unlock()
 			continue
 		}
 		if held != nil && (errors.Is(err, errNoWait) || teardownWait(err)) {

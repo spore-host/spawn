@@ -1141,7 +1141,9 @@ func ensureIAMProfile(ctx context.Context, awsClient *aws.Client, config *aws.La
 		// heuristic, no AWS IAM call at all. It takes precedence even over
 		// --iam-role/--iam-policy/etc. so the caller's explicit choice can never
 		// be second-guessed by the hash/name matching those flags would otherwise
-		// trigger (#550).
+		// trigger (#550). (Client.Launch reads a spawn profile, after its mark,
+		// only when this process has waited for a teardown that may have
+		// deleted it, spawn#1754.)
 		if instanceProfile != "" {
 			config.IamInstanceProfile = instanceProfile
 			auditLog.LogOperation("create_iam_role", instanceProfile, "success", nil)

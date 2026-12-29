@@ -77,6 +77,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The removal is still report-only: `REAPER_SELF_REMOVAL=reap` still
   reports, and nothing is created or deleted.
 
+- **A launch that reuses spawn's instance profile no longer fails a minute
+  late when a teardown has just deleted the profile** (#1754). A launch
+  that names one of spawn's profiles (`--instance-profile
+  spored-instance-profile` or a `spawn-instance-*` profile, or a nested
+  spore's child launch) waits while a teardown holds the global scope of
+  spawn's lifecycle lease. That teardown can delete the profile. The
+  launch then failed at RunInstances about a minute later, after its
+  retries, with "Invalid IAM Instance Profile name". Now, when a launch
+  waited for such a teardown, it checks the profile with
+  `iam:GetInstanceProfile` before it creates anything:
+  - If `spored-instance-profile` is gone, spawn sets it up again and the
+    launch goes on. If spawn can't set it up (your identity may not create
+    IAM roles, say), the launch stops at once and says why.
+  - If another spawn profile is gone, the launch stops at once and names
+    it. spawn can't make it again, because it doesn't know the role and
+    policies the profile was made for.
+  - If spawn may not read the profile, the launch goes on as before.
+  - A launch that did not wait for a teardown makes no IAM call for the
+    profile, as before. A profile that isn't spawn's is never checked.
+  - `spawn array retry` can now make the IAM calls that set up
+    `spored-instance-profile` (docs/reference/cli-iam-actions.md).
+
 ## [0.186.0] - 2026-12-29
 
 ### Added

@@ -628,10 +628,12 @@ func resumeSweepDetached(ctx context.Context, sweepID string) error {
 	// FAILED or CANCELLED, which the reaper's account-idle sweep counts as
 	// finished, so without the mark nothing would make the relaunches wait
 	// for a teardown of those regions, or a teardown wait for them.
-	if markCfg, scopes := detachedResumeLeaseScopes(ctx, state, params, computeClient); len(scopes) > 0 {
-		if err := lifecyclemark.Mark(ctx, markCfg, scopes...); err != nil {
-			return err
-		}
+	// With no scopes (credentials for another account) Mark marks nothing;
+	// it is called on every path all the same, so what follows runs after
+	// it (spawn#1754).
+	markCfg, scopes := detachedResumeLeaseScopes(ctx, state, params, computeClient)
+	if err := lifecyclemark.Mark(ctx, markCfg, scopes...); err != nil {
+		return err
 	}
 
 	// After the mark, not before: a mark waits (up to lifecycle's 10 minutes)
