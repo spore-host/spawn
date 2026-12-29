@@ -21,6 +21,14 @@ import (
 // published spored or bootstrap body, so it is refused (#1368).
 var releaseTagRe = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
 
+// releaseVersionRe is a spawn:version a deploy from a clean release checkout
+// writes: the tag without its v. This tool stamps exactly that, and every
+// manual mechanism stamps `git describe --tags --always --dirty` with the v
+// stripped, which is this form only on a clean tag checkout. Anything else
+// (0.150.0-3-gabc1234, a -dirty suffix, a bare sha, SAM's default `unknown`)
+// was deployed from something other than a release (#1754).
+var releaseVersionRe = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+
 // volatileConfig are the get-function-configuration fields a code update changes
 // by itself: the code, the update status, and the runtime version, which Lambda
 // moves to the latest on a function update under the Auto and FunctionUpdate
@@ -268,6 +276,127 @@ func (d *deployer) save(ctx context.Context, p *prepared) error {
 	}
 	p.saved = filepath.Join(d.workDir, fn+".live.zip")
 	return os.WriteFile(p.saved, b, 0o600)
+}
+
+// mechanismFiles are the files of a component's deploy mechanisms, as the
+// checklist lists them: the script or template, the Makefile beside a template,
+// and what they read. scripts/deploychecklist marks a Lambda manual exactly when
+// one of these differs between its two refs.
+func mechanismFiles(l checklistLambda) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range l.Mechanisms {
+		for _, f := range m.Files {
+			if !seen[f] {
+				seen[f] = true
+				out = append(out, f)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// manualCommands names how to deploy l by hand: the checklist's command for
+// each mechanism that owns one of changed, or for every mechanism when changed
+// is empty.
+func manualCommands(l checklistLambda, changed []string) string {
+	hit := map[string]bool{}
+	for _, f := range changed {
+		hit[f] = true
+	}
+	var cmds []string
+	for _, m := range l.Mechanisms {
+		owns := len(changed) == 0
+		for _, f := range m.Files {
+			owns = owns || hit[f]
+		}
+		if !owns {
+			continue
+		}
+		cmd := m.Command
+		if cmd == "" {
+			cmd = m.Path
+		}
+		cmds = append(cmds, "`"+cmd+"`")
+	}
+	if len(cmds) == 0 {
+		return "its deploy mechanism"
+	}
+	return strings.Join(cmds, " or ")
+}
+
+// checkLive is the live-version check (#1754), run after save has read the
+// function's tags. The checklist is --from..--tag, so this update is code-only
+// for the live function only if the live configuration is --from's. Without it,
+// a release whose manual deploy was never run makes the next release's
+// code-only diff look safe, and its code lands on an older configuration.
+//
+// The record is spawn:version: the release whose code the function last
+// received, from either kind of deploy. This tool stamps it after a code update
+// (deployOne), and every manual mechanism stamps it alongside the configuration
+// (`aws lambda tag-resource` in the shell scripts, `spawn:version: !Ref
+// Version` in the SAM templates). The stack's Version parameter and the
+// function's SPAWN_VERSION do not move on a code-only update, so they cannot
+// serve.
+//
+// spawn:version moves only when the function is deployed, and a release that
+// does not change a component does not deploy it. So the live version is often
+// older than --from with nothing skipped. It is accepted when it is --from or
+// this release, or when it is an earlier release in this one's history whose
+// deploy mechanism files are identical to this release's: nothing a manual
+// deploy applies has changed since. A missing or non-release stamp is refused:
+// the configuration it runs is unknown, so the check fails closed.
+//
+// It returns a note for the record, and an error when the function is refused.
+func (d *deployer) checkLive(ctx context.Context, c *checklist, p *prepared) (string, error) {
+	fn, id := p.t.Function, p.t.Lambda.ID
+	from := strings.TrimPrefix(c.From, "v")
+	live := strings.TrimPrefix(p.prevTag, "v")
+	remedy := func(changed []string) string {
+		return fmt.Sprintf("deploy %s by hand with %s from a clean checkout of %s, which applies its configuration and code together and stamps %s=%s; then re-run this job",
+			id, manualCommands(p.t.Lambda, changed), d.tag, versionTag, d.version)
+	}
+	refuse := func(format string, a ...any) error {
+		return fmt.Errorf("%s: refusing a code-only update: "+format, append([]any{fn}, a...)...)
+	}
+	switch {
+	case !p.hadPrevTag || live == "":
+		return remedy(nil), refuse("it has no %s tag, so which release's configuration it runs is unknown", versionTag)
+	case live == from:
+		return "", nil
+	case live == d.version:
+		return fmt.Sprintf("%s is already %s: deployed from this release before", versionTag, live), nil
+	case !releaseVersionRe.MatchString(live):
+		return remedy(nil), refuse("%s is %q, which is not a release, so it was last deployed from an untagged or modified checkout (or by a deploy that stamped no version) and its configuration is unknown", versionTag, p.prevTag)
+	}
+	liveTag := "v" + live
+	if _, err := d.git(ctx, "merge-base", "--is-ancestor", liveTag, d.tag); err != nil {
+		return "find out which release is live and how it got there before deploying anything", refuse("%s is %s, which is not an earlier release in %s's history (a later release, another branch, or a tag this checkout lacks), so this update could replace newer code: %v", versionTag, live, d.tag, err)
+	}
+	files := mechanismFiles(p.t.Lambda)
+	if len(files) == 0 {
+		return remedy(nil), refuse("%s is %s, not %s (--from), and the checklist lists no deploy mechanism files for %s to compare", versionTag, live, from, id)
+	}
+	out, err := d.git(ctx, append([]string{"diff", "--name-only", liveTag, d.tag, "--"}, files...)...)
+	if err != nil {
+		return remedy(nil), refuse("%s is %s, not %s (--from), and its deploy mechanism could not be compared with %s: %v", versionTag, live, from, liveTag, err)
+	}
+	var changed []string
+	for _, f := range strings.Split(out, "\n") {
+		if f = strings.TrimSpace(f); f != "" {
+			changed = append(changed, f)
+		}
+	}
+	if len(changed) > 0 {
+		// --from..--tag is code-only for this component, so its mechanism files
+		// are the same at both: the change landed between the live release and
+		// --from.
+		return remedy(changed), refuse("%s is %s, not %s (--from), and %s's deploy mechanism changed between %s and %s (%s). The manual deploy of %s in that range appears to have been skipped, so its live configuration is older than this code expects",
+			versionTag, live, from, id, liveTag, c.From, strings.Join(changed, ", "), id)
+	}
+	return fmt.Sprintf("%s is %s, not %s (--from), so the function was last deployed from %s; %s's deploy mechanism is unchanged from %s to %s, so no manual deploy was skipped",
+		versionTag, live, from, liveTag, id, liveTag, d.tag), nil
 }
 
 // waitUpdated polls until the function's last update settles. Counted, not
@@ -529,6 +658,13 @@ func (d *deployer) run(ctx context.Context, c *checklist) (rec *record, err erro
 		}
 		r.BuiltSha = p.localSha
 		if err := d.save(ctx, p); err != nil {
+			return fail(err)
+		}
+		note, err := d.checkLive(ctx, c, p)
+		if note != "" {
+			r.Notes = append(r.Notes, note)
+		}
+		if err != nil {
 			return fail(err)
 		}
 		if p.exp.SAM {

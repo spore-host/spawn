@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The CI Lambda deploy refuses a code-only update when a manual deploy of
+  that Lambda was skipped** (part of #1754). `scripts/deploylambdas` picked
+  code-only changes from the previous tag to this one. It never checked what
+  was live. Suppose a release changed a Lambda's template and its manual
+  `make deploy` never ran. The next release's code-only change then shipped
+  onto a configuration older than the code expects. Now:
+  - Before any change, it reads each function's `spawn:version`, which
+    every deploy kind stamps.
+  - The function passes when that is the previous tag or this one. It also
+    passes when that is an earlier release whose deploy mechanism files
+    (template, Makefile, deploy script) match this release's.
+  - Otherwise the function is `refused`. The record names the live version,
+    the mechanism files that changed and the range they changed in. It also
+    gives the checklist's deploy command for the Lambda.
+  - A missing stamp, or one that is not a release (`-dirty`, `-3-gabc…`,
+    `unknown`), is refused too.
+  - A dry run reports the same refusal.
+
+  The read is the `get-function` call the deploy already makes, so the CI
+  role needs no new permission. See docs/infra-account.md, "Deploying
+  code-only changes from CI".
+
 ## [0.186.0] - 2026-12-29
 
 ### Added

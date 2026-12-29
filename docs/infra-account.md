@@ -355,7 +355,10 @@ guess when:
 
   Review the diff and apply it by hand, the way v0.151.0's role and mapping
   changes were applied (snapshot, dry run, apply, diff; the record is on PR
-  #1440).
+  #1440). Run it from a clean checkout of the tag, so it stamps that release
+  as `spawn:version`. A Lambda line left manual and never deployed blocks
+  that Lambda's next code-only CI deploy (#1754, see "Deploying code-only
+  changes from CI").
 - **added**: a new mechanism, so this is the function's first deploy.
 - **removed**: nothing deploys it any more, so tear down what it created.
 
@@ -447,6 +450,56 @@ be run: `workflow_dispatch` reads the workflow from the ref it runs on.
   `-ldflags="-s -w"`.
 - It downloads the live code from `get-function`'s presigned URL, and checks
   that its sha is the live CodeSha256.
+- It checks the function's live `spawn:version` (#1754), read from the same
+  `get-function` call. The checklist covers `--from..--to`, so the update is
+  code-only for the live function only if its configuration is `--from`'s. It
+  is not when an earlier release changed the component's template, Makefile or
+  deploy script and that manual deploy was never run. See the rules below.
+
+**The live-version check.** `spawn:version` is the release whose code the
+function last received, from either kind of deploy:
+
+- This job stamps it with the tag after a code update.
+- Every manual mechanism stamps it in the same deploy that applies the
+  configuration: the shell deploy scripts call `aws lambda tag-resource`, and
+  the SAM templates set
+  `spawn:version: !Ref Version`. The value is `git describe --tags --always
+  --dirty` without the `v`, which is `X.Y.Z` only from a clean tag checkout.
+
+The stack's `Version` parameter and the function's `SPAWN_VERSION` don't move
+on a code-only update, so the check can't use them. A release that doesn't
+change a component doesn't deploy it, so the live version is often older
+than `--from` while nothing was skipped. The function passes when its
+`spawn:version` is one of these:
+
+- `--from`;
+- this tag (a re-run, or a manual deploy of this tag);
+- an earlier release in this tag's history, when the component's deploy
+  mechanism files (the checklist's `files`) are identical there and at this
+  tag.
+
+Otherwise it is **refused**, before anything is changed:
+
+- **Skipped manual deploy.** The mechanism files differ. The record names the
+  live version, the files and the range they changed in. It also gives the
+  checklist's deploy command, to run from a clean checkout of this tag.
+  `--from..--to` is code-only, so that deploy applies `--from`'s configuration
+  with this tag's code. Then re-run the job, which finds the function
+  already stamped with this tag.
+- **No stamp, or a stamp that is not a release.** `0.150.0-3-gabc1234`, a
+  `-dirty` suffix and SAM's default `unknown` all name a deploy from
+  something other than a release, so the live configuration is unknown. This
+  fails closed. A code-only line is always a function that exists at
+  `--from`, and every operated mechanism stamps the tag, so no first deploy
+  needs to pass.
+- **A release not in this tag's history.** That is a later release, another
+  branch, or a tag the checkout lacks. Deploying would replace newer code.
+
+A refusal stops the run like any other pre-flight refusal, and a dry run
+reports it the same way. The check compares only the function's own
+mechanism files. Separate deploy inputs (role, mapping or table scripts) leave
+no record on the function, so a skipped one of those is still the operator's
+to catch from the checklist.
 
 Then, one function at a time:
 
