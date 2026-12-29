@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **IAM roles and instance profiles that spawn's library creates for
+  another tool no longer carry spawn's ownership tags** (#1800).
+  `CreateOrGetInstanceProfile` added `spawn:managed=true` and
+  `spawn:created-by=spawn` to every role and profile it created. That
+  included calque's real-run role and profile, which pass
+  `spore-host:managed-by=calque`, and lagotto's before v0.73. Those
+  resources then had two owners, which blocks the shared rule that no tool
+  deletes what another tool claims (libs#87). Now:
+  - When the caller's tags set `spore-host:managed-by` to a tool other
+    than spawn, spawn adds none of `spawn:managed`, `spawn:created-by`,
+    `spawn:created-at` or `spawn:created`. It also drops a `spawn:managed`
+    or `spawn:created-by` the caller passed. Nothing reads the two
+    timestamps on a resource spawn doesn't own. With no caller tags, or
+    with `spore-host:managed-by=spawn`, the tags are unchanged.
+  - Updating the tags of an existing role or profile never added a
+    `spawn:*` key, and still doesn't.
+  - Roles and profiles that already carry both claims keep their tags:
+    spawn doesn't remove tags from what it doesn't own. Instead, on an IAM
+    role or instance profile, spawn ignores its legacy tags wherever
+    `spore-host:managed-by` names another tool:
+    - `spawn cleanup` lists such a resource and never removes it. Before,
+      it found them by `spawn:managed=true`, so with no instance running
+      in the region it could offer calque's real-run role and profile for
+      deletion.
+    - `spawn orphans` doesn't report it as an orphan.
+    - The per-task role sweep (`spawn cleanup --instance-roles`, the
+      reaper's `REAPER_INSTANCE_ROLES` and `spawn teardown`) keeps a
+      `spawn-instance-*` role whose role or profile is tagged that way.
+    - `spawn footprint`, `spawn teardown` and the account-idle sweep
+      already treated it as the other tool's.
+
 ## [0.185.0] - 2026-12-29
 
 ### Removed

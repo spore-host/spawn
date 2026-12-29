@@ -60,6 +60,17 @@ func TestDecideEachConditionIsRequired(t *testing.T) {
 		{"the shared spored profile", func(f *Facts) { f.Name = SharedProfileName }, KeepShared},
 		{"role tagged service", func(f *Facts) { f.RoleTags["spore-host:role"] = "service" }, KeepService},
 		{"profile tagged service", func(f *Facts) { f.ProfileTags["spore-host:role"] = "service" }, KeepService},
+		// spawn's library stamped spawn:managed=true on IAM it created for
+		// other tools before spawn#1800: the other tool's managed-by wins.
+		{"role dual-claimed by calque", func(f *Facts) {
+			f.RoleTags["spore-host:managed-by"], f.RoleTags["spawn:created-by"] = "calque", "spawn"
+		}, KeepOtherToolPrefix + "calque: calque's, not spawn's"},
+		{"profile dual-claimed by lagotto", func(f *Facts) { f.ProfileTags["spore-host:managed-by"] = "lagotto" },
+			KeepOtherToolPrefix + "lagotto: lagotto's, not spawn's"},
+		{"a calque-named dual-claimed role", func(f *Facts) {
+			f.Name = "calque-real-run-0011223344556677"
+			f.RoleTags["spore-host:managed-by"], f.ProfileTags["spore-host:managed-by"] = "calque", "calque"
+		}, KeepNotPerTask},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -73,6 +84,16 @@ func TestDecideEachConditionIsRequired(t *testing.T) {
 				t.Errorf("kept for %q, want %q", why, c.want)
 			}
 		})
+	}
+}
+
+// spawn's own managed-by, on the role and the profile, leaves a deletable
+// role deletable: only another tool's defers (spawn#1800).
+func TestDecideSpawnsOwnManagedByIsStillDeletable(t *testing.T) {
+	f := deletable()
+	f.RoleTags["spore-host:managed-by"], f.ProfileTags["spore-host:managed-by"] = "spawn", "spawn"
+	if ok, why := Decide(f, now); !ok {
+		t.Errorf("spawn's own role was kept: %s", why)
 	}
 }
 

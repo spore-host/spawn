@@ -22,6 +22,20 @@
 // caller's spawn:* value never replaces spawn's (the --tag help reserves the
 // prefix).
 //
+// # Another tool's IAM carries no spawn:* claim
+//
+// An IAM role or instance profile spawn's library creates for a caller whose
+// spore-host:managed-by names another tool (calque's real-run role and
+// profile, lagotto's before v0.73) gets none of spawn's legacy ownership tags,
+// spawn:managed and spawn:created-by, nor the spawn:created-at and
+// spawn:created stamps, which nothing reads on a resource spawn does not own
+// (spawn#1800). The caller's claim is then its only one (libs#87). Roles and
+// profiles created before that carry both claims. spawn ignores its legacy
+// tags on an IAM resource wherever spore-host:managed-by names another tool
+// ([OtherOwner]): `spawn cleanup`, `spawn orphans`, the per-task role sweep
+// and the footprint never take one for spawn's. spawn never removes the
+// legacy tags from such a resource either: it is the owning tool's to change.
+//
 // # No spore-host:role
 //
 // spawn never writes spore-host:role here. Its one value, "service", marks
@@ -111,4 +125,20 @@ func Converge(existing, desired map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+// OtherOwner reports the tool t's spore-host:managed-by names when it names
+// one other than spawn (spawn#1800). Where it does, a spawn legacy tag beside
+// it (spawn:managed=true, spawn:created-by) is no claim of spawn's: spawn's
+// library stamped it on IAM it created for that tool. A missing or empty
+// spore-host:managed-by names no other owner.
+//
+// It reads spore-host:managed-by alone. libs' tags.ClaimedByOther (libs#87)
+// also counts another tool's legacy tags.
+func OtherOwner(t map[string]string) (tags.Tool, bool) {
+	v := t[tags.ManagedBy]
+	if v == "" || v == string(tags.ToolSpawn) {
+		return "", false
+	}
+	return tags.Tool(v), true
 }

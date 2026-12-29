@@ -1630,9 +1630,20 @@ func sporedHybridRegistryStatementJSON() string {
 // buildIAMTags is the tag set of an IAM role or instance profile spawn
 // creates for a caller that supplied tags (IAMRoleConfig.Tags).
 //
-// The spawn:* keys are spawn's and always set. spawn:created-at is the
-// canonical creation-timestamp tag across all resource types (#258);
-// spawn:created is kept for back-compat with anything already keying on it.
+// On spawn's own (the caller's tags set no spore-host:managed-by, or set it
+// to spawn), the spawn:* keys are spawn's and always set: spawn:managed=true
+// and spawn:created-by=spawn, which the per-task role sweep and `spawn
+// cleanup` select on; spawn:created-at, the canonical creation-timestamp tag
+// across all resource types (#258); and spawn:created, kept for back-compat
+// with anything already keying on it.
+//
+// On another tool's (the caller's spore-host:managed-by names calque, say),
+// none of the four is set, and a spawn:managed or spawn:created-by in the
+// caller's tags is dropped (#1800). spawn's legacy pair beside the caller's
+// spore-host:managed-by would claim the resource for two tools (libs#87).
+// Nothing reads the two stamps on a resource spawn does not own: `spawn
+// resources` shows spawn:created-at only for what carries spawn:managed, and
+// the reaper reads spawn:created only on network resources.
 //
 // The spore.host keys (spore-host:managed-by=spawn, scope global, created,
 // schema, owner; #1652) are set only where the caller did not set them:
@@ -1649,15 +1660,23 @@ func (c *Client) iamTagMap(tags map[string]string) map[string]string {
 	for k, v := range tags {
 		out[k] = v
 	}
-	out["spawn:managed"] = "true"
-	out["spawn:created-by"] = "spawn"
-	out["spawn:created-at"] = time.Now().UTC().Format(time.RFC3339)
-	out["spawn:created"] = out["spawn:created-at"]
+	if _, other := sporetags.OtherOwner(tags); other {
+		delete(out, "spawn:managed")
+		delete(out, "spawn:created-by")
+	} else {
+		out["spawn:managed"] = "true"
+		out["spawn:created-by"] = "spawn"
+		out["spawn:created-at"] = time.Now().UTC().Format(time.RFC3339)
+		out["spawn:created"] = out["spawn:created-at"]
+	}
 	return sporetags.Fill(out, c.sporeTags(sporetags.ScopeGlobal))
 }
 
 // sporeKeys is the spore-host:* part of m: what converging an existing
-// resource's tags writes (sporetags.Converge only ever adds these).
+// resource's tags writes (sporetags.Converge only ever adds these). A
+// converge therefore never writes a spawn:* key, so it never adds spawn's
+// legacy claim to another tool's role or profile (#1800), and never removes
+// one either.
 func sporeKeys(m map[string]string) map[string]string {
 	out := make(map[string]string)
 	for k, v := range m {

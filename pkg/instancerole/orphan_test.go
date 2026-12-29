@@ -41,6 +41,8 @@ func TestDecideOrphanEachConditionIsRequired(t *testing.T) {
 		{"named by a schedule", func(f *OrphanFacts) { f.ReferencedBy = []string{"schedule s1"} }, KeepReferencedPrefix + "schedule s1", false},
 		{"not tagged spawn:managed=true", func(f *OrphanFacts) { delete(f.Tags, ManagedTagKey) }, KeepProfileUntagged, false},
 		{"spore.host's service", func(f *OrphanFacts) { f.Tags["spore-host:role"] = "service" }, KeepService, false},
+		{"dual-claimed by calque (spawn#1800)", func(f *OrphanFacts) { f.Tags["spore-host:managed-by"] = "calque" },
+			KeepOtherToolPrefix + "calque: calque's, not spawn's", false},
 		{"not the per-task prefix", func(f *OrphanFacts) { f.Name = "my-own-profile" }, KeepNotPerTask, false},
 		{"the shared spored profile", func(f *OrphanFacts) { f.Name = SharedProfileName }, KeepShared, false},
 		{"a pre-#1319 pool profile", func(f *OrphanFacts) {
