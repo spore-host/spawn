@@ -148,6 +148,14 @@ type Schedules struct {
 	Err     error
 }
 
+// Add writes an active schedule id whose defaults name defaultsRole: a
+// `spawn schedule create` landing in the scenario, as its record write.
+func (s *Schedules) Add(id, defaultsRole string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.add(id, params(defaultsRole), nil)
+}
+
 func (s *Schedules) add(id string, body []byte, adjust func(*scheduler.ScheduleRecord)) {
 	rec := scheduler.ScheduleRecord{
 		ScheduleID: id, Status: string(scheduler.ScheduleStatusActive), Region: Region,
@@ -206,12 +214,19 @@ func (f *EC2) DescribeInstances(context.Context, *ec2.DescribeInstancesInput, ..
 // Orphans are profiles whose same-name role is gone (spawn#1739), by name:
 // their tags. They hold no role, ListRoles does not list them, and
 // DeleteInstanceProfile removes them.
+//
+// ProfileTags are tags a role's same-name profile carries beside
+// spawn:managed=true, by name; TagInstanceProfile writes them there (or on
+// an orphan's own tags), unless TagErr is set, which it then returns. Each
+// TagInstanceProfile is recorded in Mutated.
 type IAM struct {
-	mu      sync.Mutex
-	Roles   map[string]time.Time // name -> created (and last used)
-	Orphans map[string]map[string]string
-	Deleted []string
-	Mutated []string
+	mu          sync.Mutex
+	Roles       map[string]time.Time // name -> created (and last used)
+	Orphans     map[string]map[string]string
+	ProfileTags map[string]map[string]string
+	TagErr      error
+	Deleted     []string
+	Mutated     []string
 }
 
 func tags() []iamtypes.Tag {
@@ -275,9 +290,45 @@ func (f *IAM) GetInstanceProfile(_ context.Context, in *iam.GetInstanceProfileIn
 		}
 		return nil, &iamtypes.NoSuchEntityException{Message: aws.String("no profile")}
 	}
+	ts := tags()
+	for k, v := range f.ProfileTags[aws.ToString(in.InstanceProfileName)] {
+		ts = append(ts, iamtypes.Tag{Key: aws.String(k), Value: aws.String(v)})
+	}
 	return &iam.GetInstanceProfileOutput{InstanceProfile: &iamtypes.InstanceProfile{
-		InstanceProfileName: in.InstanceProfileName, Tags: tags(), CreateDate: aws.Time(c),
+		InstanceProfileName: in.InstanceProfileName, Tags: ts, CreateDate: aws.Time(c),
 	}}, nil
+}
+
+// TagInstanceProfile adds in's tags to the profile: a role's same-name one
+// (ProfileTags) or an orphan. It is how pkg/aws.StampLastLaunch writes a
+// schedule's spawn:last-launch stamp (spawn#1802).
+func (f *IAM) TagInstanceProfile(_ context.Context, in *iam.TagInstanceProfileInput, _ ...func(*iam.Options)) (*iam.TagInstanceProfileOutput, error) {
+	n := aws.ToString(in.InstanceProfileName)
+	f.mutate("TagInstanceProfile", n)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.TagErr != nil {
+		return nil, f.TagErr
+	}
+	tagsOf := f.ProfileTags
+	if _, ok := f.Roles[n]; !ok {
+		if _, orphan := f.Orphans[n]; !orphan {
+			return nil, &iamtypes.NoSuchEntityException{Message: aws.String("no profile")}
+		}
+		tagsOf = f.Orphans
+	} else if tagsOf == nil {
+		f.ProfileTags = map[string]map[string]string{}
+		tagsOf = f.ProfileTags
+	}
+	dst := tagsOf[n]
+	if dst == nil {
+		dst = map[string]string{}
+		tagsOf[n] = dst
+	}
+	for _, t := range in.Tags {
+		dst[aws.ToString(t.Key)] = aws.ToString(t.Value)
+	}
+	return &iam.TagInstanceProfileOutput{}, nil
 }
 
 // ListInstanceProfilesForRole implements instancerole.API.

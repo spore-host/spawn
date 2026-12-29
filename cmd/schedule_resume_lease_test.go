@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -43,6 +44,12 @@ type scheduleAWS struct {
 	mu     sync.Mutex
 	seq    []string
 	record map[string]any // the record as DynamoDB's wire JSON; nil: none
+	// profiles are the compute account's instance profiles, by name: their
+	// tags. IAM's GetInstanceProfile and TagInstanceProfile answer from
+	// them (recorded with the profile's name), and tagDenied refuses every
+	// TagInstanceProfile as AccessDenied (spawn#1802).
+	profiles  map[string]map[string]string
+	tagDenied bool
 }
 
 func (f *scheduleAWS) add(s string) {
@@ -74,6 +81,8 @@ func (f *scheduleAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.add("dynamodb:UpdateItem")
 		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
 		_, _ = io.WriteString(w, `{}`)
+	case action == "GetInstanceProfile" || action == "TagInstanceProfile":
+		f.instanceProfile(w, action, body)
 	case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/schedules/"):
 		var in struct{ State string }
 		_ = json.Unmarshal(body, &in)
@@ -87,10 +96,77 @@ func (f *scheduleAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// instanceProfile answers IAM's GetInstanceProfile or TagInstanceProfile
+// (the query protocol's form body) from f.profiles, in IAM's XML.
+func (f *scheduleAWS) instanceProfile(w http.ResponseWriter, action string, body []byte) {
+	form, _ := url.ParseQuery(string(body))
+	name := form.Get("InstanceProfileName")
+	f.add("iam:" + action + " " + name)
+	reply := func(status int, v any) {
+		w.Header().Set("Content-Type", "text/xml")
+		w.WriteHeader(status)
+		_ = xml.NewEncoder(w).Encode(v)
+	}
+	iamErr := func(status int, code string) {
+		reply(status, iamXMLError{Type: "Sender", Code: code, Message: code + " in this fake", RequestID: "t"})
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	tags, ok := f.profiles[name]
+	switch {
+	case !ok:
+		iamErr(http.StatusNotFound, "NoSuchEntity")
+	case action == "TagInstanceProfile" && f.tagDenied:
+		iamErr(http.StatusForbidden, "AccessDenied")
+	case action == "TagInstanceProfile":
+		for i := 1; form.Has(fmt.Sprintf("Tags.member.%d.Key", i)); i++ {
+			tags[form.Get(fmt.Sprintf("Tags.member.%d.Key", i))] = form.Get(fmt.Sprintf("Tags.member.%d.Value", i))
+		}
+		reply(http.StatusOK, iamXMLTagProfile{RequestID: "t"})
+	default:
+		out := iamXMLGetProfile{Name: name, ID: "AIPATEST", Path: "/", Arn: "arn:aws:iam::123456789012:instance-profile/" + name,
+			CreateDate: "2026-01-01T00:00:00Z", RequestID: "t"}
+		for k, v := range tags {
+			out.Tags = append(out.Tags, iamXMLTag{Key: k, Value: v})
+		}
+		reply(http.StatusOK, out)
+	}
+}
+
+// IAM's query-protocol XML, for the answers instanceProfile gives.
+type (
+	iamXMLError struct {
+		XMLName   xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ ErrorResponse"`
+		Type      string   `xml:"Error>Type"`
+		Code      string   `xml:"Error>Code"`
+		Message   string   `xml:"Error>Message"`
+		RequestID string   `xml:"RequestId"`
+	}
+	iamXMLTagProfile struct {
+		XMLName   xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ TagInstanceProfileResponse"`
+		RequestID string   `xml:"ResponseMetadata>RequestId"`
+	}
+	iamXMLTag struct {
+		Key   string `xml:"Key"`
+		Value string `xml:"Value"`
+	}
+	iamXMLGetProfile struct {
+		XMLName    xml.Name    `xml:"https://iam.amazonaws.com/doc/2010-05-08/ GetInstanceProfileResponse"`
+		ID         string      `xml:"GetInstanceProfileResult>InstanceProfile>InstanceProfileId"`
+		Name       string      `xml:"GetInstanceProfileResult>InstanceProfile>InstanceProfileName"`
+		Path       string      `xml:"GetInstanceProfileResult>InstanceProfile>Path"`
+		Arn        string      `xml:"GetInstanceProfileResult>InstanceProfile>Arn"`
+		CreateDate string      `xml:"GetInstanceProfileResult>InstanceProfile>CreateDate"`
+		Tags       []iamXMLTag `xml:"GetInstanceProfileResult>InstanceProfile>Tags>member"`
+		RequestID  string      `xml:"ResponseMetadata>RequestId"`
+	}
+)
+
 // scheduleLeaseRun is one `spawn schedule resume` against scheduleAWS and a
 // lifecycle lease of lifecycletest fakes.
 type scheduleLeaseRun struct {
 	err    error
+	out    string // what the command wrote to stderr
 	seq    []string
 	tables map[string]*lifecycletest.Fake
 	log    string // the standard log, spawn's diagnostic log
@@ -125,7 +201,13 @@ func resumeScheduleWithLease(t *testing.T, rec *scheduler.ScheduleRecord) schedu
 // test's hands.
 func resumeScheduleWith(t *testing.T, rec *scheduler.ScheduleRecord, params scheduleParams) scheduleLeaseRun {
 	t.Helper()
-	f := &scheduleAWS{}
+	return resumeScheduleOn(t, &scheduleAWS{}, rec, params)
+}
+
+// resumeScheduleOn is resumeScheduleWith against f, whose instance profiles
+// the test sets.
+func resumeScheduleOn(t *testing.T, f *scheduleAWS, rec *scheduler.ScheduleRecord, params scheduleParams) scheduleLeaseRun {
+	t.Helper()
 	id := "sched-20261216-000000"
 	if rec != nil {
 		id = rec.ScheduleID
@@ -147,7 +229,7 @@ func resumeScheduleWith(t *testing.T, rec *scheduler.ScheduleRecord, params sche
 	run := scheduleLeaseEnv(t, f)
 	// Run outside cobra, so the command's context is the test's.
 	scheduleResumeCmd.SetContext(context.Background())
-	_ = captureStderr(t, func() { run.err = runScheduleResume(scheduleResumeCmd, []string{id}) })
+	run.out = captureStderr(t, func() { run.err = runScheduleResume(scheduleResumeCmd, []string{id}) })
 	return finishScheduleRun(run, f)
 }
 
@@ -375,6 +457,7 @@ type scheduleCreateRun struct {
 	seq     []string // each AWS operation, and each lease client ("lease <region>"), in order
 	lease   *scheduleLeaseRun
 	records []scheduler.ScheduleRecord
+	env     *testutil.TestEnv // the Substrate the create ran against
 }
 
 // awsOpRecorder passes each request to next, and records its operation: the
@@ -438,6 +521,15 @@ func awsWrite(op string) bool {
 // what it called and the schedule records it left.
 func createScheduleOnSubstrate(t *testing.T, paramsYAML string) scheduleCreateRun {
 	t.Helper()
+	return createScheduleOnSubstrateWith(t, paramsYAML, nil, nil)
+}
+
+// createScheduleOnSubstrateWith is createScheduleOnSubstrate with Substrate
+// seeded first, by seed with Substrate's config, and each request the
+// create makes passed through wrap, which may answer it itself. Either may
+// be nil.
+func createScheduleOnSubstrateWith(t *testing.T, paramsYAML string, seed func(awssdk.Config), wrap func(http.Handler) http.Handler) scheduleCreateRun {
+	t.Helper()
 	env := testutil.SubstrateServer(t)
 	ctx := context.Background()
 	if _, err := env.DynamoClient().CreateTable(ctx, &dynamodb.CreateTableInput{
@@ -448,11 +540,18 @@ func createScheduleOnSubstrate(t *testing.T, paramsYAML string) scheduleCreateRu
 	}); err != nil {
 		t.Fatalf("create table: %v", err)
 	}
+	if seed != nil {
+		seed(env.AWSConfig)
+	}
 	target, err := url.Parse(env.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec := &awsOpRecorder{next: httputil.NewSingleHostReverseProxy(target)}
+	var next http.Handler = httputil.NewSingleHostReverseProxy(target)
+	if wrap != nil {
+		next = wrap(next)
+	}
+	rec := &awsOpRecorder{next: next}
 	proxy := httptest.NewServer(rec)
 	t.Cleanup(proxy.Close)
 	lease := scheduleLeaseEnvAt(t, proxy.URL, rec.add)
@@ -473,6 +572,7 @@ func createScheduleOnSubstrate(t *testing.T, paramsYAML string) scheduleCreateRu
 	run.seq = append([]string(nil), rec.seq...)
 	rec.mu.Unlock()
 	run.lease = lease
+	run.env = env
 	scan, err := env.DynamoClient().Scan(ctx, &dynamodb.ScanInput{TableName: awssdk.String(scheduler.TableName)})
 	if err != nil {
 		t.Fatalf("scan %s: %v", scheduler.TableName, err)

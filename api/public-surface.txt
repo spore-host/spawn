@@ -879,6 +879,7 @@ func NewClient(ctx context.Context) (*Client, error)
 func NewClientFromConfig(cfg aws.Config) *Client
 func NewClientWithRegion(ctx context.Context, region string) (*Client, error)
 func NewDisplayPrice(price float64, origin truffleaws.PriceOrigin) DisplayPrice
+func NewLastLaunchStampIAM(cfg aws.Config) LastLaunchStampAPI
 func NewLaunchSettings(lc LaunchConfig, rootDeviceName string, amiMinGiB int32) LaunchSettings
 func NewSweepRoleIAM(cfg aws.Config) SweepRoleIAM
 func OtherToolsIAM(r ManagedResource) (libtags.Tool, bool)
@@ -899,6 +900,7 @@ func SporedBaselinePolicyDocument() string
 func SporedInstanceRolePolicyDocument() string
 func SporedRoleReservedError(source, role string) error
 func SpotPriceForInstance(ctx context.Context, api SpotPriceAPI, instanceID string) (SpotPrice, error)
+func StampLastLaunch(ctx context.Context, api LastLaunchStampAPI, names []string) (stamped []string, failed map[string]error)
 func SweepCrossAccountPolicyDocument(computeAccount string) (string, error)
 func SweepCrossAccountTrustDocument(orchestratorAccount string) (string, error)
 func SweepOrchestratorRoleARN(orchestratorAccount string) string
@@ -926,6 +928,8 @@ method BoundaryAdminAPI.DeletePolicyVersion (ctx context.Context, in *iam.Delete
 method BoundaryAdminAPI.GetPolicy (ctx context.Context, in *iam.GetPolicyInput, optFns ...func(*iam.Options)) (*iam.GetPolicyOutput, error)
 method BoundaryAdminAPI.GetPolicyVersion (ctx context.Context, in *iam.GetPolicyVersionInput, optFns ...func(*iam.Options)) (*iam.GetPolicyVersionOutput, error)
 method BoundaryAdminAPI.ListPolicyVersions (ctx context.Context, in *iam.ListPolicyVersionsInput, optFns ...func(*iam.Options)) (*iam.ListPolicyVersionsOutput, error)
+method LastLaunchStampAPI.GetInstanceProfile (ctx context.Context, in *iam.GetInstanceProfileInput, optFns ...func(*iam.Options)) (*iam.GetInstanceProfileOutput, error)
+method LastLaunchStampAPI.TagInstanceProfile (ctx context.Context, in *iam.TagInstanceProfileInput, optFns ...func(*iam.Options)) (*iam.TagInstanceProfileOutput, error)
 method SpotPriceAPI.DescribeInstances (ctx context.Context, in *ec2.DescribeInstancesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error)
 method SpotPriceAPI.DescribeSpotPriceHistory (ctx context.Context, in *ec2.DescribeSpotPriceHistoryInput, optFns ...func(*ec2.Options)) (*ec2.DescribeSpotPriceHistoryOutput, error)
 method SweepRoleIAM.CreatePolicy (ctx context.Context, in *iam.CreatePolicyInput, optFns ...func(*iam.Options)) (*iam.CreatePolicyOutput, error)
@@ -981,6 +985,7 @@ type ImageProvenance struct
 type ImageStatus struct
 type ImportWindowsISOInput struct
 type InstanceInfo struct
+type LastLaunchStampAPI interface
 type LaunchConfig struct
 type LaunchError struct
 type LaunchResult struct

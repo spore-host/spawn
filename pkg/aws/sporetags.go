@@ -5,10 +5,13 @@ package aws
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
@@ -158,25 +161,108 @@ func convergeProfileTags(ctx context.Context, api any, profile string, existing 
 // (isAlreadyExists), is a profile at IAM's 50-tag limit that did not take the
 // stamp, so it is warned about.
 func stampLastLaunch(ctx context.Context, api profileTagger, profile, launched string) {
-	var limit error
-	err := retryIAM(func() error {
-		_, e := api.TagInstanceProfile(ctx, &iam.TagInstanceProfileInput{InstanceProfileName: aws.String(profile),
-			Tags: iamtags.FromMap(map[string]string{instancerole.LastLaunchTagKey: launched})})
-		switch {
-		case isConcurrentModification(e):
-			return nil
-		case isLimitExceeded(e):
-			limit = e
-			return nil
-		}
-		return e
-	})
-	if err == nil {
-		err = limit
-	}
-	if err != nil {
+	if err := writeLastLaunch(ctx, api, profile, launched); err != nil {
 		warnStamp(profile, err)
 	}
+}
+
+// writeLastLaunch is stampLastLaunch's write, returning what it could not
+// write instead of warning: the one TagInstanceProfile that a launch and
+// StampLastLaunch share. It retries throttling as retryIAM does, in a loop
+// of its own rather than as a func value passed to retryIAM: the call graph
+// internal/iamcoverage builds joins every func value retryIAM is passed, so
+// `spawn schedule resume`, which reaches this write and no other IAM write,
+// would be listed as needing iam:CreateRole and the rest of a launch's IAM.
+func writeLastLaunch(ctx context.Context, api profileTagger, profile, launched string) error {
+	in := &iam.TagInstanceProfileInput{InstanceProfileName: aws.String(profile),
+		Tags: iamtags.FromMap(map[string]string{instancerole.LastLaunchTagKey: launched})}
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		_, err = api.TagInstanceProfile(ctx, in)
+		switch {
+		case err == nil || isConcurrentModification(err):
+			return nil
+		case isLimitExceeded(err) || !isThrottle(err):
+			return err
+		}
+		time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
+	}
+	return err
+}
+
+// LastLaunchStampAPI is the IAM slice StampLastLaunch uses: it reads each
+// profile's tags, then writes the stamp. *iam.Client satisfies it.
+type LastLaunchStampAPI interface {
+	GetInstanceProfile(ctx context.Context, in *iam.GetInstanceProfileInput, optFns ...func(*iam.Options)) (*iam.GetInstanceProfileOutput, error)
+	TagInstanceProfile(ctx context.Context, in *iam.TagInstanceProfileInput, optFns ...func(*iam.Options)) (*iam.TagInstanceProfileOutput, error)
+}
+
+// NewLastLaunchStampIAM is the IAM client StampLastLaunch takes, from cfg:
+// credentials for the account the profiles are in.
+func NewLastLaunchStampIAM(cfg aws.Config) LastLaunchStampAPI { return iam.NewFromConfig(cfg) }
+
+// StampLastLaunch writes instancerole.LastLaunchTagKey, the time now, on each
+// of names that is spawn's own per-task instance profile. It is the stamp a
+// launch writes on a profile it reuses (stampLastLaunch, spawn#1739), for a
+// caller that names profiles something will launch with later: `spawn
+// schedule create` and `spawn schedule resume` call it before they write the
+// schedule's record (spawn#1802). The instance-role sweep reads the
+// schedules once, before it deletes, so a schedule written after that read
+// does not keep its role. The stamp does: each role's re-check reads it
+// from the profile and keeps the pair for instancerole.Grace.
+//
+// Only spawn's own per-task profiles are stamped, the ones a launch stamps
+// and a sweep or teardown may delete:
+//   - a name outside instancerole.NamePrefix is passed over with no call
+//     (instancerole.IsCandidate). That covers spored-instance-profile and
+//     spawnd-role, which no sweep deletes;
+//   - a profile whose tags carry no spore.host ownership (ownedBySporeHost),
+//     or whose spore-host:managed-by names another tool
+//     (sporetags.OtherOwner, spawn#1800), is read and not written. Neither
+//     is spawn's, and the role sweep never deletes either.
+//
+// names may hold ARNs and repeats; each profile is stamped once. It never
+// fails its caller, which goes on without the stamp, as a launch does. It
+// returns the profiles it stamped, sorted, and why each of the others it
+// would have stamped was not: its read or its write failed, or it does not
+// exist.
+func StampLastLaunch(ctx context.Context, api LastLaunchStampAPI, names []string) (stamped []string, failed map[string]error) {
+	launched := instancerole.FormatLastLaunch(tagClock())
+	seen := map[string]bool{}
+	for _, raw := range names {
+		name := strings.TrimSpace(instancerole.ProfileNameFromARN(strings.TrimSpace(raw)))
+		if seen[name] || !instancerole.IsCandidate(name) {
+			continue
+		}
+		seen[name] = true
+		// The SDK's own retryer covers a throttled read; retryIAM is not used,
+		// for the reason writeLastLaunch gives.
+		got, err := api.GetInstanceProfile(ctx, &iam.GetInstanceProfileInput{InstanceProfileName: aws.String(name)})
+		switch {
+		case err != nil:
+			err = fmt.Errorf("iam:GetInstanceProfile: %w", err)
+		case got == nil || got.InstanceProfile == nil:
+			err = errors.New("iam:GetInstanceProfile: empty response")
+		default:
+			tags := got.InstanceProfile.Tags
+			if _, other := sporetags.OtherOwner(iamtags.ToMap(tags)); other || !ownedBySporeHost(tags) {
+				continue
+			}
+			if err = writeLastLaunch(ctx, api, name, launched); err != nil {
+				err = fmt.Errorf("iam:TagInstanceProfile: %w", err)
+			}
+		}
+		if err != nil {
+			if failed == nil {
+				failed = map[string]error{}
+			}
+			failed[name] = err
+			continue
+		}
+		stamped = append(stamped, name)
+	}
+	sort.Strings(stamped)
+	return stamped, failed
 }
 
 // stampWarned is set once warnStamp has printed.

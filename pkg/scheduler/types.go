@@ -55,6 +55,19 @@ type ScheduleRecord struct {
 	// field existed unmarshal cleanly; a resume reads their params instead.
 	// Nothing else reads it: scheduler-handler launches from the params.
 	LeaseRegions []string `dynamodbav:"lease_regions,omitempty"`
+	// InstanceProfiles are the instance profiles the schedule's params name:
+	// the defaults' iam_role and every row's (instancerole.ScheduleProfiles),
+	// sorted. `spawn schedule create` stamps spawn:last-launch on the
+	// spawn-instance-* ones among them before it writes this record, and
+	// stores them here so `spawn schedule resume` stamps them again from the
+	// record alone, before it sets the record active (spawn#1802). The stamp
+	// keeps each one's role from a role sweep that read the schedules just
+	// before the write. omitempty so records written before this field
+	// existed unmarshal cleanly; a resume stamps theirs only when it reads
+	// their params for their regions. Nothing else reads it: the role sweep
+	// reads the params (instancerole.ScheduleSource), and scheduler-handler
+	// launches from them.
+	InstanceProfiles []string `dynamodbav:"instance_profiles,omitempty"`
 
 	// Execution limits
 	Status         string    `dynamodbav:"status"` // "active" | "paused" | "cancelled"

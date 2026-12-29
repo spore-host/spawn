@@ -95,7 +95,13 @@ stopped) has the profile attached, the role and profile are at least 24 hours
 old, and the role is unused for 24 hours. A role an enabled schedule names
 (its params' iam_role) is kept until the schedule is paused, cancelled or
 runs out; the schedules are read from spawn's infra account (as 'spawn
-schedule' does), and if they cannot be read no role is deleted. The shared spored-instance-role is never touched. IAM is
+schedule' does), and if they cannot be read no role is deleted. A role is
+also kept while its profile's spawn:last-launch tag is under 24 hours old:
+each launch that creates or reuses the profile writes it, and so do 'spawn
+schedule create' and 'spawn schedule resume', on each spawn-instance-*
+profile their params name, before they write the schedule's record. A
+schedule created while a sweep runs, after it read the schedules, so keeps
+its role. The shared spored-instance-role is never touched. IAM is
 global, so this always checks every enabled region whatever --region says, and
 covers every principal's roles. The TTL reaper applies the same rule
 (REAPER_INSTANCE_ROLES). It also deletes spawn's spored managed policies

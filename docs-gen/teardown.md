@@ -25,7 +25,8 @@ role before its policies.
 
 A spawn-instance-* instance profile whose role is gone is deleted only when no
 launch has used it for 24 hours, by the spawn:last-launch tag each launch that
-creates or reuses it writes, and nothing else keeps it: no live instance holds
+creates or reuses it writes ('spawn schedule create' and 'resume' write it too,
+on each profile their params name), and nothing else keeps it: no live instance holds
 it and no schedule names it. Inside the 24 hours it is refused, left for now.
 One with no spawn:last-launch tag, which an older spawn left, is refused too:
 nothing shows that a launch is not reusing it. Right before the delete, its
