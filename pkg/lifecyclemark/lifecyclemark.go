@@ -332,7 +332,12 @@ const UserPolicy = "spore-host/spawn-user-lifecycle"
 
 // UserActions are what UserPolicy grants: RequiredActions (the mark, and
 // `spawn doctor`'s read-only probe, which uses three of them: DescribeTable,
-// ConditionCheckItem and UpdateItem) and VerdictReadActions, sorted.
+// ConditionCheckItem and UpdateItem) and VerdictReadActions, sorted. They are
+// also all `spawn teardown --plan --mode reap` needs to take the teardown
+// lease, heartbeat it and give it back (spawn#1796): it reads each scope's
+// item, records an absent one idle (creating its region's table, tagged, if
+// it has none), claims, steps, releases or finishes it, and removes an item
+// it recorded and could not claim.
 func UserActions() []string {
 	out := append(append([]string{}, RequiredActions...), VerdictReadActions...)
 	sort.Strings(out)
@@ -459,6 +464,17 @@ var std = newMarker()
 // AWS only through a client it built, never through a mark it did not ask
 // for (#968). A test that wants marks installs a Factory with Override.
 var errInTest = errors.New("lifecyclemark: no lease client in a test binary")
+
+// Tables is a lifecycle Options.DynamoDB over cfg's credentials: each
+// region's DynamoDB client, for a lease client a command builds itself over
+// the tables Mark writes (`spawn teardown --mode reap`'s, spawn#1796).
+func Tables(cfg aws.Config) func(region string) (lifecycle.API, error) {
+	return func(region string) (lifecycle.API, error) {
+		c := cfg.Copy()
+		c.Region = region
+		return dynamodb.NewFromConfig(c), nil
+	}
+}
 
 func defaultFactory(cfg aws.Config, region string) (lifecycle.API, error) {
 	if testing.Testing() {

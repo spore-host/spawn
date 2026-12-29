@@ -8,13 +8,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
-	"time"
+	"syscall"
 
 	"github.com/spf13/cobra"
 	"github.com/spore-host/libs/footprint"
 	"github.com/spore-host/libs/lifecycle"
-	"github.com/spore-host/libs/lifecycle/lifecycletest"
 
 	"github.com/spore-host/spawn/pkg/aws"
 	spawnconfig "github.com/spore-host/spawn/pkg/config"
@@ -25,15 +25,10 @@ import (
 )
 
 var (
-	teardownPlan    string
-	teardownMode    string
-	teardownYes     bool
-	teardownNoLease bool
+	teardownPlan string
+	teardownMode string
+	teardownYes  bool
 )
-
-// noLeaseFlag is the hidden override that lets reap mode run without the
-// shared-account teardown lease, which does not exist yet (spawn#1654).
-const noLeaseFlag = "i-understand-no-lease"
 
 var teardownCmd = &cobra.Command{
 	Use:   "teardown",
@@ -84,10 +79,26 @@ would have to keep. 'spawn footprint' lists those failures under
 "Incomplete", and -o json as "gaps". A report with no "gaps", from an older
 spawn, is refused too.
 
-This is the human-run path; the automatic idle teardown is spawn#1654. Reap
-mode needs the shared-account teardown lease that keeps one user's teardown
-from racing another user's setup, and that lease does not exist yet, so reap
-mode refuses to run. It never runs in spore.host's infra account.`,
+This is the human-run path; the reaper's account-idle sweep is the automatic
+one. Reap mode runs under the shared-account teardown lease, which keeps
+spawn's creators from starting while a teardown deletes. It takes the lease on
+every scope it may delete in: the global scope for IAM and other account-wide
+resources (its lease is in us-east-1), and each region for what is in it.
+While it holds them, a launch, setup or other create in one of those scopes
+waits for it, and is refused if the teardown still holds the lease after the
+wait. A creator whose identity cannot write the lease table is not held back:
+what protects its instances is the re-check right before each delete.
+
+Reap mode does not wait out the reaper's 24-hour grace: running it is the
+decision. It takes a scope that is IDLE, that no spawn creator has marked, or
+whose lease went stale (20 minutes without a heartbeat; the takeover is
+reported). It refuses, and deletes nothing, when a scope's lease is held by
+another teardown, when the scope is in use (a creator marked it within the
+hour, or holds it), when it is ACTIVE (only the reaper, which sees all of
+spawn's activity, records a scope idle again), or when its lease cannot be
+read. Each lease is renewed before every delete, and the run stops if one is
+lost. They are given back when the run ends, however it ends. Reap mode never
+runs in spore.host's infra account.`,
 	Example: `  spawn footprint --all-regions -o json > plan.json
   # What would go, re-checked against the account
   spawn teardown --plan plan.json
@@ -100,15 +111,16 @@ func init() {
 	teardownCmd.Flags().StringVar(&teardownPlan, "plan", "", "The 'spawn footprint -o json' report to carry out, or - for stdin (required)")
 	teardownCmd.Flags().StringVar(&teardownMode, "mode", string(footprint.ModeReport), "report (re-check, delete nothing) or reap (delete; needs --yes)")
 	teardownCmd.Flags().BoolVarP(&teardownYes, "yes", "y", false, "Confirm --mode reap")
-	teardownCmd.Flags().BoolVar(&teardownNoLease, noLeaseFlag, false, "Run --mode reap without the shared-account teardown lease")
-	_ = teardownCmd.Flags().MarkHidden(noLeaseFlag)
 	_ = teardownCmd.MarkFlagRequired("plan")
 	rootCmd.AddCommand(teardownCmd)
 }
 
 func runTeardown(cmd *cobra.Command, _ []string) error {
-	ctx := context.Background()
-	mode, err := teardownModeOf(teardownMode, teardownYes, teardownNoLease)
+	// An interrupt stops the run at its next step, and the leases are still
+	// given back (teardownLeaser.giveBack), on a context of their own.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	mode, err := teardownModeOf(teardownMode, teardownYes)
 	if err != nil {
 		return err
 	}
@@ -120,7 +132,7 @@ func runTeardown(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return fmt.Errorf("initialize AWS client: %w", err)
 	}
-	account, err := client.GetAccountID(ctx)
+	account, caller, err := client.GetCallerIdentityInfo(ctx)
 	if err != nil {
 		return fmt.Errorf("resolve this account (a plan is only carried out in the account it was made for): %w", err)
 	}
@@ -129,7 +141,15 @@ func runTeardown(cmd *cobra.Command, _ []string) error {
 		fmt.Fprintf(cmd.ErrOrStderr(), "note: %s\n", refNote)
 	}
 	deleter := teardown.New(client.Config(), teardown.Options{Account: account, RoleReferences: refs})
-	res, err := executeTeardown(ctx, rep, account, mode, deleter, localLease)
+	var leaser *teardownLeaser
+	if mode == footprint.ModeReap {
+		lc, err := newTeardownLeaseClient(client.Config(), caller)
+		if err != nil {
+			return fmt.Errorf("--mode reap refused, and nothing was deleted: the teardown lease's client: %w", err)
+		}
+		leaser = &teardownLeaser{c: lc, notes: cmd.ErrOrStderr()}
+	}
+	res, err := executeTeardown(ctx, rep, account, mode, deleter, leaser)
 	if res == nil {
 		return err
 	}
@@ -145,19 +165,15 @@ func runTeardown(cmd *cobra.Command, _ []string) error {
 	return teardownExitError(res, err)
 }
 
-// teardownModeOf checks the mode flags: report is the default, reap needs
-// --yes and, until the lease exists, the hidden no-lease override.
-func teardownModeOf(mode string, yes, noLease bool) (footprint.Mode, error) {
+// teardownModeOf checks the mode flags: report is the default, and reap needs
+// --yes.
+func teardownModeOf(mode string, yes bool) (footprint.Mode, error) {
 	switch footprint.Mode(mode) {
 	case footprint.ModeReport:
 		return footprint.ModeReport, nil
 	case footprint.ModeReap:
 		if !yes {
 			return "", errors.New("--mode reap deletes resources; add --yes to confirm (or run --mode report to see what it would delete)")
-		}
-		if !noLease {
-			return "", errors.New("--mode reap needs the shared-account teardown lease, which does not exist yet (spawn#1654), " +
-				"so one user's teardown could race another user's setup; nothing was deleted. --mode report shows what reap would delete")
 		}
 		return footprint.ModeReap, nil
 	}
@@ -256,13 +272,14 @@ func teardownRefsUnreadable(err error) string {
 		"or profiles is deleted (they are in spawn's infra account; set SPAWN_INFRA_PROFILE to its profile, or to \"\" if it is this account): %v", err)
 }
 
-// leaseFunc returns the teardown lease reap mode runs under.
-type leaseFunc func(ctx context.Context) (*lifecycle.Lease, error)
-
 // executeTeardown checks rep against the account it is carried out in, and
 // runs it: footprint.NewPlan with spawn's patterns, then footprint.Execute,
-// which records what is in use refused, with why (teardown.InUse).
-func executeTeardown(ctx context.Context, rep *footprint.Report, account string, mode footprint.Mode, deleter footprint.Deleter, lease leaseFunc) (*footprint.Result, error) {
+// which records what is in use refused, with why (teardown.InUse). Report
+// mode takes no lease, and leaser may be nil. Reap mode runs under the
+// teardown lease of every scope it may delete in (teardown_lease.go), taken
+// before anything is deleted and given back however the run ends; when one
+// cannot be taken it refuses, a *leaseRefusedError, with nothing deleted.
+func executeTeardown(ctx context.Context, rep *footprint.Report, account string, mode footprint.Mode, deleter footprint.Deleter, leaser *teardownLeaser) (res *footprint.Result, err error) {
 	switch {
 	case rep.Tool != fs.Tool:
 		return nil, fmt.Errorf("the plan is %s's footprint, not spawn's; run '%s teardown' instead", rep.Tool, rep.Tool)
@@ -276,36 +293,31 @@ func executeTeardown(ctx context.Context, rep *footprint.Report, account string,
 	if err != nil {
 		return nil, fmt.Errorf("order the plan: %w", err)
 	}
-	var l *lifecycle.Lease
-	if mode == footprint.ModeReap {
-		if l, err = lease(ctx); err != nil {
-			return nil, fmt.Errorf("take the teardown lease: %w", err)
-		}
+	if mode != footprint.ModeReap {
+		return footprint.Execute(ctx, plan, mode, deleter, nil)
 	}
-	return footprint.Execute(ctx, plan, mode, deleter, l)
-}
-
-// noLeaseScope is the scope of the stand-in lease.
-const noLeaseScope = "no-lease"
-
-// localLease is the stand-in for the shared-account teardown lease, which
-// does not exist yet (spawn#1654): a lifecycle table held in this process's
-// memory, so footprint.Execute's heartbeat runs and coordinates with no one.
-// It is only reached with the hidden --i-understand-no-lease, which says so.
-func localLease(ctx context.Context) (*lifecycle.Lease, error) {
-	f := lifecycletest.New()
-	c, err := lifecycle.New(lifecycle.Options{
-		DynamoDB: func(string) (lifecycle.API, error) { return f, nil },
-		Owner:    "spawn-teardown (no lease)",
-		Sleep:    func(context.Context, time.Duration) error { return nil },
-	})
+	scopes := teardownScopes(plan)
+	if len(scopes) == 0 {
+		// Nothing the guard lets through: every row is kept, refused or
+		// skipped as planned, unread, in either mode, so no lease is needed
+		// and none is taken. Execute's reap mode wants one, so the run is
+		// report's, which here deletes and reads exactly what reap would.
+		res, err := footprint.Execute(ctx, plan, footprint.ModeReport, deleter, nil)
+		if res != nil {
+			res.Mode = footprint.ModeReap
+		}
+		return res, err
+	}
+	leases, err := leaser.take(ctx, scopes)
 	if err != nil {
 		return nil, err
 	}
-	if _, _, err := c.Observe(ctx, fs.Tool, noLeaseScope, false); err != nil {
-		return nil, err
-	}
-	return c.Claim(ctx, fs.Tool, noLeaseScope, 0)
+	defer func() {
+		if gerr := leaser.giveBack(ctx, leases); gerr != nil {
+			err = errors.Join(err, gerr)
+		}
+	}()
+	return leases.execute(ctx, plan, deleter)
 }
 
 // renderTeardown prints what Execute did, one line per resource.
@@ -333,9 +345,10 @@ func renderTeardown(w io.Writer, res *footprint.Result) {
 	}
 }
 
-// teardownExitError is the command's error: each failed or stopped step's,
-// and a lost lease. A step refused as in use (teardown.InUse, a
-// footprint.RefusalError) has none: that is the teardown working as meant.
+// teardownExitError is the command's error: each failed or stopped step's, a
+// lost lease, and a lease that could not be given back. A step refused as in
+// use (teardown.InUse, a footprint.RefusalError) has none: that is the
+// teardown working as meant.
 func teardownExitError(res *footprint.Result, err error) error {
 	if err == nil {
 		return nil
@@ -346,15 +359,15 @@ func teardownExitError(res *footprint.Result, err error) error {
 			real = append(real, a.Err)
 		}
 	}
-	if len(real) == 0 && !errors.Is(err, lifecycle.ErrLeaseLost) {
+	if errors.Is(err, lifecycle.ErrLeaseLost) {
+		real = append(real, lifecycle.ErrLeaseLost)
+	}
+	var notGivenBack *leaseGiveBackError
+	if errors.As(err, &notGivenBack) {
+		real = append(real, notGivenBack)
+	}
+	if len(real) == 0 {
 		return nil
 	}
-	return fmt.Errorf("teardown: %w", errors.Join(append(real, leaseErr(err))...))
-}
-
-func leaseErr(err error) error {
-	if errors.Is(err, lifecycle.ErrLeaseLost) {
-		return lifecycle.ErrLeaseLost
-	}
-	return nil
+	return fmt.Errorf("teardown: %w", errors.Join(real...))
 }

@@ -46,10 +46,26 @@ would have to keep. 'spawn footprint' lists those failures under
 "Incomplete", and -o json as "gaps". A report with no "gaps", from an older
 spawn, is refused too.
 
-This is the human-run path; the automatic idle teardown is spawn#1654. Reap
-mode needs the shared-account teardown lease that keeps one user's teardown
-from racing another user's setup, and that lease does not exist yet, so reap
-mode refuses to run. It never runs in spore.host's infra account.
+This is the human-run path; the reaper's account-idle sweep is the automatic
+one. Reap mode runs under the shared-account teardown lease, which keeps
+spawn's creators from starting while a teardown deletes. It takes the lease on
+every scope it may delete in: the global scope for IAM and other account-wide
+resources (its lease is in us-east-1), and each region for what is in it.
+While it holds them, a launch, setup or other create in one of those scopes
+waits for it, and is refused if the teardown still holds the lease after the
+wait. A creator whose identity cannot write the lease table is not held back:
+what protects its instances is the re-check right before each delete.
+
+Reap mode does not wait out the reaper's 24-hour grace: running it is the
+decision. It takes a scope that is IDLE, that no spawn creator has marked, or
+whose lease went stale (20 minutes without a heartbeat; the takeover is
+reported). It refuses, and deletes nothing, when a scope's lease is held by
+another teardown, when the scope is in use (a creator marked it within the
+hour, or holds it), when it is ACTIVE (only the reaper, which sees all of
+spawn's activity, records a scope idle again), or when its lease cannot be
+read. Each lease is renewed before every delete, and the run stops if one is
+lost. They are given back when the run ends, however it ends. Reap mode never
+runs in spore.host's infra account.
 
 ```
 spawn teardown [flags]

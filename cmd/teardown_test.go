@@ -18,7 +18,6 @@ import (
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/spore-host/libs/footprint"
-	"github.com/spore-host/libs/lifecycle"
 	libtags "github.com/spore-host/libs/tags"
 
 	"github.com/spore-host/spawn/internal/sdkanswer"
@@ -71,21 +70,18 @@ func tdPlan(t *testing.T) *footprint.Report {
 	return got
 }
 
-func noLease(context.Context) (*lifecycle.Lease, error) {
-	panic("report mode must not take a lease")
-}
-
 // Report is the default and makes no delete call.
 func TestTeardownReportModeIsTheDefaultAndDeletesNothing(t *testing.T) {
 	if f := teardownCmd.Flags().Lookup("mode"); f == nil || f.DefValue != string(footprint.ModeReport) {
 		t.Fatalf("--mode default is not report: %+v", f)
 	}
-	mode, err := teardownModeOf(string(footprint.ModeReport), false, false)
+	mode, err := teardownModeOf(string(footprint.ModeReport), false)
 	if err != nil || mode != footprint.ModeReport {
 		t.Fatalf("report mode: %v %v", mode, err)
 	}
 	d := &recordingDeleter{}
-	res, err := executeTeardown(context.Background(), tdPlan(t), tdAcct, mode, d, noLease)
+	// No leaser: report mode takes no lease, so it must never reach one.
+	res, err := executeTeardown(context.Background(), tdPlan(t), tdAcct, mode, d, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,31 +98,24 @@ func TestTeardownReportModeIsTheDefaultAndDeletesNothing(t *testing.T) {
 	}
 }
 
-// Reap needs --yes, and, until the shared-account lease exists, the hidden
-// override.
-func TestTeardownReapNeedsYesAndTheNoLeaseOverride(t *testing.T) {
-	if _, err := teardownModeOf("reap", false, true); err == nil || !strings.Contains(err.Error(), "--yes") {
+// Reap needs --yes, and nothing else: the hidden --i-understand-no-lease is
+// gone with the stand-in lease it allowed (spawn#1796).
+func TestTeardownReapNeedsYes(t *testing.T) {
+	if _, err := teardownModeOf("reap", false); err == nil || !strings.Contains(err.Error(), "--yes") {
 		t.Errorf("reap without --yes: %v", err)
 	}
-	if _, err := teardownModeOf("reap", true, false); err == nil || !strings.Contains(err.Error(), "lease") {
-		t.Errorf("reap without the lease override: %v", err)
+	if m, err := teardownModeOf("reap", true); err != nil || m != footprint.ModeReap {
+		t.Errorf("reap with --yes: %v %v", m, err)
 	}
-	if m, err := teardownModeOf("reap", true, true); err != nil || m != footprint.ModeReap {
-		t.Errorf("reap with both: %v %v", m, err)
-	}
-	if _, err := teardownModeOf("delete", true, true); err == nil {
+	if _, err := teardownModeOf("delete", true); err == nil {
 		t.Error("an unknown mode was accepted")
-	}
-	f := teardownCmd.Flags().Lookup(noLeaseFlag)
-	if f == nil || !f.Hidden {
-		t.Errorf("--%s is not a hidden flag: %+v", noLeaseFlag, f)
 	}
 }
 
 // Reap mode runs under a lease and deletes dependents first.
 func TestTeardownReapRunsUnderALeaseInOrder(t *testing.T) {
 	d := &recordingDeleter{}
-	res, err := executeTeardown(context.Background(), tdPlan(t), tdAcct, footprint.ModeReap, d, localLease)
+	res, err := executeTeardown(context.Background(), tdPlan(t), tdAcct, footprint.ModeReap, d, newTDTables(t).leaser(t))
 	if err != nil {
 		t.Fatalf("reap: %v (%+v)", err, res)
 	}
@@ -141,19 +130,23 @@ func TestTeardownRefusesTheWrongPlan(t *testing.T) {
 	d := &recordingDeleter{}
 	lag := tdPlan(t)
 	lag.Tool = libtags.ToolLagotto
-	if _, err := executeTeardown(context.Background(), lag, tdAcct, footprint.ModeReport, d, noLease); err == nil {
+	if _, err := executeTeardown(context.Background(), lag, tdAcct, footprint.ModeReport, d, nil); err == nil {
 		t.Error("ran lagotto's footprint")
 	}
-	if _, err := executeTeardown(context.Background(), tdPlan(t), "999999999999", footprint.ModeReport, d, noLease); err == nil {
+	if _, err := executeTeardown(context.Background(), tdPlan(t), "999999999999", footprint.ModeReport, d, nil); err == nil {
 		t.Error("ran a plan in another account")
 	}
 	infra := tdPlan(t)
 	infra.Account = fs.InfraAccountID
-	if _, err := executeTeardown(context.Background(), infra, fs.InfraAccountID, footprint.ModeReap, d, localLease); err == nil {
+	tables := newTDTables(t)
+	if _, err := executeTeardown(context.Background(), infra, fs.InfraAccountID, footprint.ModeReap, d, tables.leaser(t)); err == nil {
 		t.Error("reaped in the infra account")
 	}
 	if len(d.deleted) != 0 {
 		t.Errorf("deleted %v", d.deleted)
+	}
+	if n := tables.writes(); n != 0 {
+		t.Errorf("the refused reap wrote the lease table %d time(s), want none", n)
 	}
 }
 
@@ -370,7 +363,7 @@ func TestTeardownKeepsWhatCameIntoUseSinceThePlan(t *testing.T) {
 				}
 			}
 			a := &tdAccount{eni: true, attached: 1}
-			res, err := executeTeardown(context.Background(), plan, tdAcct, mode, tdDeleter(t, a, "spawn-instance-abc"), localLease)
+			res, err := executeTeardown(context.Background(), plan, tdAcct, mode, tdDeleter(t, a, "spawn-instance-abc"), newTDTables(t).leaser(t))
 			if res == nil {
 				t.Fatalf("execute: %v", err)
 			}
@@ -420,7 +413,7 @@ func TestTeardownFailsWhenTheEgressProxyCannotBeRead(t *testing.T) {
 			rs[0].Name = deploy.ClientsGroupName("vpc-1")
 			plan := planFile(t, rs, nil)
 			a := &tdAccount{group: deploy.ClientsGroupName("vpc-1"), proxyErr: denied}
-			res, err := executeTeardown(context.Background(), plan, tdAcct, mode, tdDeleter(t, a), localLease)
+			res, err := executeTeardown(context.Background(), plan, tdAcct, mode, tdDeleter(t, a), newTDTables(t).leaser(t))
 			if res == nil {
 				t.Fatalf("execute: %v", err)
 			}
@@ -490,7 +483,7 @@ func TestTeardownFailsWhenARecheckCannotRead(t *testing.T) {
 					a.workersErr = denied
 				}
 				plan := planFile(t, append([]footprint.Resource(nil), c.rs...), nil)
-				res, err := executeTeardown(context.Background(), plan, tdAcct, mode, tdDeleter(t, a), localLease)
+				res, err := executeTeardown(context.Background(), plan, tdAcct, mode, tdDeleter(t, a), newTDTables(t).leaser(t))
 				if res == nil {
 					t.Fatalf("execute: %v", err)
 				}
@@ -566,7 +559,7 @@ func TestTeardownHelpsInUseListIsRefused(t *testing.T) {
 			}
 			plan := planFile(t, rs, map[string]fs.Facts{k.r.ARN: {InUse: k.inUse}})
 			a := &tdAccount{}
-			res, err := executeTeardown(context.Background(), plan, tdAcct, mode, tdDeleter(t, a), localLease)
+			res, err := executeTeardown(context.Background(), plan, tdAcct, mode, tdDeleter(t, a), newTDTables(t).leaser(t))
 			if res == nil {
 				t.Fatalf("%s: %v", item, err)
 			}

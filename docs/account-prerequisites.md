@@ -66,7 +66,10 @@ mark it. Then the only protection for what a launch starts is the teardown's
 check for live instances right before each delete. Doctor warns when your
 launches can't mark the lease, and names the policy to attach. It tries the
 mark's own write with a condition that can never hold, so nothing is written,
-and AdministratorAccess, an inline policy or a permission set counts too.
+and AdministratorAccess, an inline policy or a permission set counts too. The
+same policy is what `spawn teardown --plan --mode reap` needs to take the
+teardown lease before it deletes anything; without it, reap refuses and says
+the lease could not be read.
 
 `spawn launch --dry-run` makes the same account checks the launch depends on:
 credentials, region, the permissions boundary (unless `--instance-profile`
