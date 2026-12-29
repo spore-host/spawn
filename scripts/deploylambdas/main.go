@@ -18,6 +18,10 @@
 //	b. build: exactly the checklist's `go build` line, from the clean tag
 //	   checkout, zipped as `bootstrap` at the root.
 //	c. save the live code (get-function's Code.Location) and check its sha.
+//	   Then check the live spawn:version (#1754): refuse unless it is the
+//	   previous tag, this tag, or an earlier release in this tag's history
+//	   whose deploy mechanism files are this tag's, so no manual deploy of
+//	   the component was skipped. A missing or non-release stamp refuses.
 //	d. update-function-code, wait, and check the remote CodeSha256.
 //	e. diff the configuration against the snapshot: it must be empty.
 //	f. stamp spawn:version and read it back.

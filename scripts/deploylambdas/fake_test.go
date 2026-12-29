@@ -178,6 +178,12 @@ type fixture struct {
 	body  []byte
 	pub   []byte
 	log   bytes.Buffer
+	// The fake tag history for the live-version check (#1754): the release
+	// tags that are ancestors of v0.151.0, and per tag the files that differ
+	// from v0.151.0. gitCalls records every git call made.
+	ancestors map[string]bool
+	differs   map[string][]string
+	gitCalls  [][]string
 }
 
 // retiredRuntime is split so the repo's runtime census (make lambda-runtimes),
@@ -229,7 +235,9 @@ func newFixture(t *testing.T) *fixture {
 	body := []byte("#!/bin/sh\necho body\n")
 	return &fixture{
 		t: t, repo: repo, built: map[string]int{}, body: body, pub: body,
-		aws: &fakeLambda{fns: map[string]*fakeFn{"fn-a": newFakeFn("fn-a", "x86_64"), "fn-b": newFakeFn("fn-b", "arm64")}},
+		ancestors: map[string]bool{"v0.148.0": true, "v0.149.0": true, "v0.150.0": true},
+		differs:   map[string][]string{},
+		aws:       &fakeLambda{fns: map[string]*fakeFn{"fn-a": newFakeFn("fn-a", "x86_64"), "fn-b": newFakeFn("fn-b", "arm64")}},
 	}
 }
 
@@ -238,11 +246,11 @@ func (f *fixture) lambdas() []checklistLambda {
 		{ID: "lambda/a", Functions: []string{"fn-a"}, Status: "changed", DeployKind: "code-only",
 			Build: checklistBuild{GOOS: "linux", GOARCH: "amd64", Tags: []string{"lambda.norpc"},
 				Command: `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags lambda.norpc -ldflags "-X main.Version=${SPAWN_VERSION}" -o bootstrap .`},
-			Mechanisms: []checklistMechanism{{Path: "lambda/a/deploy.sh", Kind: "shell", Files: []string{"lambda/a/deploy.sh"}}}},
+			Mechanisms: []checklistMechanism{{Path: "lambda/a/deploy.sh", Kind: "shell", Command: "lambda/a/deploy.sh", Files: []string{"lambda/a/deploy.sh"}}}},
 		{ID: "lambda/b", Functions: []string{"fn-b"}, Status: "changed", DeployKind: "code-only",
 			Build: checklistBuild{GOOS: "linux", GOARCH: "arm64", Tags: []string{"lambda.norpc"},
 				Command: "GOOS=linux GOARCH=arm64 go build -tags lambda.norpc -o build/bootstrap ."},
-			Mechanisms: []checklistMechanism{{Path: "lambda/b/template.yaml", Kind: "sam", Files: []string{"lambda/b/Makefile", "lambda/b/template.yaml"}}}},
+			Mechanisms: []checklistMechanism{{Path: "lambda/b/template.yaml", Kind: "sam", Command: "make -C lambda/b deploy", Files: []string{"lambda/b/Makefile", "lambda/b/template.yaml"}}}},
 	}
 }
 
@@ -271,6 +279,7 @@ func (f *fixture) deployer(dryRun bool) *deployer {
 			return nil, fmt.Errorf("unexpected fetch %s", url)
 		},
 		git: func(_ context.Context, args ...string) (string, error) {
+			f.gitCalls = append(f.gitCalls, append([]string(nil), args...))
 			switch args[0] {
 			case "describe":
 				return "v0.151.0", nil
@@ -278,6 +287,30 @@ func (f *fixture) deployer(dryRun bool) *deployer {
 				return "", nil
 			case "rev-parse":
 				return "headsha", nil
+			case "merge-base":
+				// merge-base --is-ancestor <tag> v0.151.0
+				if len(args) == 4 && args[1] == "--is-ancestor" && args[3] == "v0.151.0" && f.ancestors[args[2]] {
+					return "", nil
+				}
+				return "", fmt.Errorf("git merge-base %v: exit status 1", args[1:])
+			case "diff":
+				// diff --name-only <tag> v0.151.0 -- <paths>: the paths asked
+				// about that differ, so a path not asked about is not reported.
+				if len(args) < 5 || args[1] != "--name-only" || args[3] != "v0.151.0" || args[4] != "--" {
+					return "", fmt.Errorf("unexpected git %v", args)
+				}
+				// No paths is the whole tree, as for git.
+				asked := map[string]bool{}
+				for _, p := range args[5:] {
+					asked[p] = true
+				}
+				var out []string
+				for _, p := range f.differs[args[2]] {
+					if asked[p] || len(asked) == 0 {
+						out = append(out, p)
+					}
+				}
+				return strings.Join(out, "\n"), nil
 			}
 			return "", fmt.Errorf("unexpected git %v", args)
 		},
