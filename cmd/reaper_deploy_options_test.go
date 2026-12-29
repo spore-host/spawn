@@ -56,7 +56,7 @@ func TestReaperDeployFlagsBecomeSettings(t *testing.T) {
 	fs := parseReaperDeploy(t, "--regions", "us-west-2,eu-west-1", "--spot-requests", "REAP",
 		"--net-resources", "off", "--elastic-ips", "reap", "--max-age", "14d", "--notify-url", "",
 		"--ttl-grace", "5m", "--empty-buckets", "reap", "--instance-roles", "report", "--pool-queues", "reap",
-		"--schedule-params", "reap")
+		"--schedule-params", "reap", "--calque-idle", "reap")
 	opts, err := reaperDeployOptions(fs, "1", "us-east-1", "0.136.0", strings.NewReader(""))
 	if err != nil {
 		t.Fatal(err)
@@ -74,6 +74,7 @@ func TestReaperDeployFlagsBecomeSettings(t *testing.T) {
 		reaperconfig.EnvInstanceRoles:  "report",
 		reaperconfig.EnvPoolQueues:     "reap",
 		reaperconfig.EnvScheduleParams: "reap",
+		reaperconfig.EnvCalqueIdle:     "reap",
 		reaperconfig.EnvNotifyURL:      "", // explicit empty: remove
 	}
 	for k, v := range want {
@@ -106,6 +107,9 @@ func TestReaperDeployRejectsBadValuesWithoutEchoingTheURL(t *testing.T) {
 		{"--instance-roles", "delete"},
 		{"--pool-queues", "delete"},
 		{"--schedule-params", "delete"},
+		// calque has no off of its own (#1761): --account-idle off turns it off.
+		{"--calque-idle", "off"},
+		{"--calque-idle", "delete"},
 		{"--ttl-grace", "2h"},
 		{"--empty-buckets", "delete"},
 		{"--max-age", "forever"},

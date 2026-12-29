@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`spawn reaper deploy --calque-idle report|reap`** (#1761). It sets
+  `REAPER_CALQUE_IDLE`, calque's part of the self-hosted reaper's
+  account-idle sweep. Before, `spawn reaper deploy` had no setting for it,
+  so a self-hosted reaper only ever reported calque's footprint.
+  - Without the flag, a deploy keeps what the function has. The reaper's
+    default is `report`.
+  - It takes `report` or `reap`, not `off`: calque has no off of its own.
+    `--account-idle off` turns the whole sweep off, calque's part with it.
+  - It is gated as `--account-idle` is. Only an explicit `--calque-idle
+    reap` writes `REAPER_CALQUE_IDLE_REAP_CONFIRMED`, and later deploys
+    carry it while the switch stays `reap`. A deploy refuses, before it
+    changes anything, to carry a `REAPER_CALQUE_IDLE=reap` that no deploy
+    confirmed (one set by hand), until it is given `--calque-idle reap` or
+    `--calque-idle report`. A live calque reap is printed with `!!!`.
+  - `pkg/reaperconfig` gains `EnvCalqueIdle`, `CalqueModes` and
+    `ParseCalqueMode`.
+- **Two reaper summary fields for calque's turn in the account-idle
+  sweep** (#1786). Both outcomes were logged but not counted, so a summary
+  could not tell them from a turn that never came due. Both leave calque's
+  resources for a later run, as before.
+  - `calque_idle_not_claimed`: calque's turn was due and its claim failed
+    (`tool=calque: not claimed: ...`). A refusal, because the item changed
+    since it was judged, is the lease's fence working. Any other failure,
+    such as a DynamoDB error, also counts once in `errors`, as a calque
+    grace that cannot be restarted already does.
+  - `calque_idle_released`: a claim was released before calque's plan ran,
+    because the re-read under the claim found calque active, or could not
+    read its footprint or list its workers.
+
 ### Fixed
 
 - **The CI Lambda deploy refuses a code-only update when a manual deploy of
@@ -30,6 +61,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The read is the `get-function` call the deploy already makes, so the CI
   role needs no new permission. See docs/infra-account.md, "Deploying
   code-only changes from CI".
+
+- **The self-hosted reaper plans its own removal only after a run that
+  leaves the global scope nothing to do** (#1761). Before, it planned it
+  in any run that reported every scope, whether that run finished the
+  global lease, released it or lost it. Now it is not planned, and the
+  reason is logged (`reaper-selfremoval: ... not planned: ...`) and counted
+  in `self_removal_blocked`:
+  - under `REAPER_ACCOUNT_IDLE=reap`, after a run that released the global
+    lease instead of finishing it (a row left for now, or calque leaving or
+    deleting anything), or lost it to a creator;
+  - in either mode, after a run in which calque deleted something, since
+    the global scope's grace restarts and a later run plans it again.
+
+  The removal is still report-only: `REAPER_SELF_REMOVAL=reap` still
+  reports, and nothing is created or deleted.
 
 ## [0.186.0] - 2026-12-29
 

@@ -1003,6 +1003,17 @@ type Summary struct {
 	CalqueIdleLeftForNow int `json:"calque_idle_left_for_now"`
 	CalqueIdleFailed     int `json:"calque_idle_failed"`
 	CalqueIdleFinished   int `json:"calque_idle_finished"`
+	// The two ends of calque's turn that leave its resources for a later
+	// run without running its plan (spawn#1786). NotClaimed counts the
+	// turns whose claim (ClaimIfUnchanged) failed: refused, because the
+	// item changed since its judgment (a creator's mark, a hold, another
+	// claim), or failed for any other reason (a DynamoDB error), which also
+	// counts once in Errors, as a grace that cannot be restarted does.
+	// Released counts the claims released before the plan ran because the
+	// re-read under the claim found calque active, or could not read its
+	// footprint or list its workers: calque's AccountIdleReleased.
+	CalqueIdleNotClaimed int `json:"calque_idle_not_claimed"`
+	CalqueIdleReleased   int `json:"calque_idle_released"`
 	// CalqueIdleStaleTakeovers is AccountIdleStaleTakeovers for calque's
 	// item.
 	CalqueIdleStaleTakeovers int `json:"calque_idle_stale_takeovers"`
@@ -1010,7 +1021,9 @@ type Summary struct {
 	// The self-hosted reaper's removal of itself (#1655), report mode:
 	// Planned counts plans logged, OneShots their jobs, Blocked the runs
 	// whose global scope was reported but whose plan was not made (another
-	// scope not reported, or the artifact bucket unreadable or repurposed).
+	// scope not reported; under reap, a global lease that was not finished;
+	// calque leaving or deleting anything in the run (spawn#1761); or the
+	// artifact bucket unreadable or repurposed).
 	SelfRemovalPlanned  int `json:"self_removal_planned"`
 	SelfRemovalOneShots int `json:"self_removal_one_shots"`
 	SelfRemovalBlocked  int `json:"self_removal_blocked"`

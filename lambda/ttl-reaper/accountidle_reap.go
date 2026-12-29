@@ -165,16 +165,21 @@ import (
 // not a dry run) it is claimed with ClaimIfUnchanged on exactly the item
 // judged, and the grace, so the stored idleSince must be past the grace too;
 // with no way to delete calque's footprint (no deleter) it is not claimed.
-// Under the claim the footprint and the workers are read once more, and
-// anything active in them, or a listing that failed, releases the claim.
-// Then the plan runs in reap mode (reapCalqueClaimed, below) and the lease
-// ends by the same rule as spawn's; a finish closes the us-east-1 table if
-// no tool's item is left in it. Otherwise (report) no lease is taken:
-// calque's rows, as this run read them, are logged, and its grace restarts
-// (restartCalqueGrace), on the item as read again then (lifecycle
-// ActivateIfUnchanged, which takes no lease): an item in use, changed or
-// gone since is left as it is. So an idle calque is reported once per
-// grace, as spawn is, and a report never leaves the item due: a reap
+// A claim that fails is counted (Summary.CalqueIdleNotClaimed, spawn#1786):
+// a refusal (the item changed since its judgment) is the fence working, and
+// any other failure is an error too (Summary.Errors), as a grace that
+// cannot be restarted is. Under the claim the footprint and the workers are
+// read once more, and anything active in them, or a listing that failed,
+// releases the claim (Summary.CalqueIdleReleased). Either leaves calque's
+// resources for a later run. Then the plan runs in reap mode
+// (reapCalqueClaimed, below) and the lease ends by the same rule as
+// spawn's; a finish closes the us-east-1 table if no tool's item is left in
+// it. Otherwise (report) no lease is taken: calque's rows, as this run read
+// them, are logged, and its grace restarts (restartCalqueGrace), on the
+// item as read again then (lifecycle ActivateIfUnchanged, which takes no
+// lease): an item in use, changed or gone since is left as it is. So an
+// idle calque is reported once per grace, as spawn is, and a report never
+// leaves the item due: a reap
 // switched on after it waits a grace from the report. A grace whose write
 // fails is an error (Summary.Errors), and the next run reports again;
 // nothing is left claimed.
@@ -288,9 +293,11 @@ import (
 // parseCalqueIdle maps REAPER_CALQUE_IDLE onto calque's mode: reap, or report
 // for anything else (unset, off, unrecognised). calque has no off of its own:
 // REAPER_ACCOUNT_IDLE=off turns the whole sweep off, calque's report with it.
+// `spawn reaper deploy` accepts exactly the values this recognises
+// (reaperconfig.ParseCalqueMode, #1761).
 func parseCalqueIdle(v string) string {
-	if m, ok := reaperconfig.ParseMode(v); ok && m == accountIdleReap {
-		return accountIdleReap
+	if m, ok := reaperconfig.ParseCalqueMode(v); ok {
+		return m
 	}
 	return accountIdleReport
 }
@@ -311,7 +318,7 @@ var (
 	spawnReapSwitch = reapSwitch{"REAPER_ACCOUNT_IDLE", reaperconfig.EnvAccountIdleReapConfirmed,
 		"`spawn reaper deploy --account-idle reap`, or `make deploy ACCOUNT_IDLE=reap`"}
 	calqueReapSwitch = reapSwitch{"REAPER_CALQUE_IDLE", reaperconfig.EnvCalqueIdleReapConfirmed,
-		"`make deploy CALQUE_IDLE=reap`"}
+		"`spawn reaper deploy --calque-idle reap`, or `make deploy CALQUE_IDLE=reap`"}
 )
 
 // confirmed is mode as the reaper runs it (reaperconfig.ConfirmedMode): a
@@ -682,12 +689,29 @@ func (r *reaper) reapCalque(ctx context.Context, acct account, grace time.Durati
 	}
 	lease, err := acct.lease.ClaimIfUnchanged(ctx, tool, lifecycle.ScopeGlobal, claimGrace, lifecycle.ExpectOf(observed, true))
 	if err != nil {
+		calqueNotClaimed(err, sum)
 		return left("not claimed: %v", err)
 	}
 	sum.CalqueIdleClaimed++
 	end, turn, deleted := r.reapCalqueClaimed(ctx, acct, lease, now, sum)
 	r.endLease(ctx, acct, string(tool), lifecycle.ScopeGlobal, lease, end, false, sum)
 	return turn, deleted
+}
+
+// calqueNotClaimed counts a claim of calque's item that failed
+// (spawn#1786), on calque's own turn or on spawn's global turn. A refusal
+// (lifecycle ErrNotClaimable: the item changed since its judgment, a
+// creator's mark, a hold, another claim) is the fence working, and is not
+// an error. Any other failure (a DynamoDB error) is one, as a grace that
+// cannot be restarted is (restartCalqueGrace): the Lambda keeps no state
+// between runs, so a claim that keeps failing is seen as Errors non-zero on
+// every run it fails. Either way nothing is claimed, and the turn is tried
+// again on the next run.
+func calqueNotClaimed(err error, sum *Summary) {
+	sum.CalqueIdleNotClaimed++
+	if !errors.Is(err, lifecycle.ErrNotClaimable) {
+		sum.Errors++
+	}
 }
 
 // reapCalqueClaimed runs calque's plan once its lease is claimed, and says
@@ -699,17 +723,23 @@ func (r *reaper) reapCalqueClaimed(ctx context.Context, acct account, lease *lif
 		log.Printf("account-idle: account=%s tool=calque: %s", acct.accountID, why)
 		return endRelease, "calque: " + why, 0
 	}
+	// released is a claim the re-read below releases before the plan runs
+	// (spawn#1786): calque active under it, or not read.
+	released := func(format string, a ...any) (leaseEnd, string, int) {
+		sum.CalqueIdleReleased++
+		return left(format, a...)
+	}
 	// Read again now that calque's lease is held: what started since the
 	// verdict releases it.
 	fp, err := acct.calqueFor(ctx, now)
 	if err != nil || fp == nil || fp.Report == nil {
-		return left("footprint not read after the claim: %v; released", err)
+		return released("footprint not read after the claim: %v; released", err)
 	}
 	if why := calqueActiveIn(fp); why != "" {
-		return left("active again after the claim (%s); released", why)
+		return released("active again after the claim (%s); released", why)
 	}
 	if why, _ := r.calqueWorkers(ctx, acct, fp); why != "" {
-		return left("active again after the claim (%s); released", why)
+		return released("active again after the claim (%s); released", why)
 	}
 	deleter, err := acct.calqueReaperFor(ctx, now)
 	if err != nil {
@@ -893,6 +923,7 @@ func (r *reaper) calqueScope(ctx context.Context, acct account, grace time.Durat
 	// idleSince, which every activation removes, must be past it too.
 	lease, err := acct.lease.ClaimIfUnchanged(ctx, tool, lifecycle.ScopeGlobal, grace, lifecycle.ExpectOf(observed, true))
 	if err != nil {
+		calqueNotClaimed(err, sum)
 		j.left = "calque: " + say("not claimed: %v", err)
 		return j
 	}

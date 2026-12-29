@@ -39,6 +39,15 @@ import (
 // scope's grace, so scopes reported in different runs would stay out of
 // phase for good.
 //
+// And only after a run that leaves the global scope nothing to do on a later
+// run (spawn#1761, selfRemovalLeaseBlocker): under REAPER_ACCOUNT_IDLE=reap,
+// a run that finished the global lease, not one that released it (anything
+// left for now, calque leaving or deleting anything) or lost it; under
+// report, where every report releases the lease, a run in which calque's
+// turn deleted nothing. A run in which calque deleted something restarts the
+// global grace in either mode, so that a later run plans the global scope
+// from a footprint read after the deletes.
+//
 // What: reaperdeploy.PlanSelfRemoval. One-shot Scheduler jobs, run as
 // spawn-reaper-teardown-invoke (made at deploy), delete the function at +2m,
 // empty the role at +4m and delete it at +5m (kept while another region's
@@ -193,6 +202,33 @@ func selfRemovalBlocker(js []scopeJudgment, reported, held map[string]bool) stri
 		}
 	}
 	return strings.Join(why, "; ")
+}
+
+// selfRemovalLeaseBlocker says why the global lease, as this run ends it,
+// keeps the self-removal from being planned ("" for nothing; spawn#1761):
+// the reaper plans its removal only after a run that leaves the global scope
+// nothing to do on a later run. end is how the global lease ends, and
+// calqueDeleted how many of calque's resources this run deleted.
+//
+// When spawn reaps, that is a run that finished the global lease: one that
+// released it (a row left for now, calque leaving or deleting anything) is
+// judged again a grace later, and one that lost it was taken by a creator;
+// either needs the reaper there. Report mode releases every lease it
+// reports, by design, so its end says nothing; but calque's reap may still
+// run under it, and a run in which calque deleted something restarts the
+// global grace in either mode, so that a later run plans the global scope
+// from a footprint read after those deletes (accountidle_reap.go).
+func selfRemovalLeaseBlocker(spawnReaps bool, end leaseEnd, calqueDeleted int) string {
+	switch {
+	case spawnReaps && end == endLost:
+		return "the global lease was lost mid-reap (a creator marked the scope active)"
+	case calqueDeleted > 0:
+		return fmt.Sprintf("calque deleted %d resource(s) in this run, so the global scope's grace restarts and a later run plans it "+
+			"from a footprint read after the deletes", calqueDeleted)
+	case spawnReaps && end != endFinish:
+		return "the global lease is released, not finished: what is left of the global scope is planned again a grace from now"
+	}
+	return ""
 }
 
 // removeSelf plans the self-hosted reaper's removal and logs it, under the

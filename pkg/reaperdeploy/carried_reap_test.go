@@ -172,9 +172,9 @@ func TestTheConfirmationFollowsTheSwitch(t *testing.T) {
 	}
 }
 
-// calque's confirmation follows calque's switch, which a deploy cannot set:
-// kept while REAPER_CALQUE_IDLE is reap (set by hand, with it), dropped when
-// it is not.
+// calque's confirmation follows calque's switch on a deploy that does not
+// set it: kept while REAPER_CALQUE_IDLE is reap (here set by hand, with it),
+// dropped when it is not.
 func TestTheCalqueConfirmationFollowsItsSwitch(t *testing.T) {
 	for _, tc := range []struct {
 		calque string
@@ -183,7 +183,7 @@ func TestTheCalqueConfirmationFollowsItsSwitch(t *testing.T) {
 		existing := map[string]string{
 			"REAPER_SCAN_SELF":                      "true",
 			"REAPER_REGIONS":                        "us-east-1",
-			calqueIdleEnv:                           tc.calque,
+			reaperconfig.EnvCalqueIdle:              tc.calque,
 			reaperconfig.EnvCalqueIdleReapConfirmed: "0.179.0",
 		}
 		lamF, _, err := redeploy(t, existing, Options{DefaultRegions: "us-east-1"})
@@ -227,5 +227,165 @@ func TestAnUnarmedReapIsFlaggedForTheArm(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(res.Actions, "\n"), "will delete, once `spawn reaper arm` arms the reaper,") {
 		t.Errorf("an unarmed reap should be flagged for the arm: %v", res.Actions)
+	}
+}
+
+// calque's switch is gated as spawn's is (#1761): a REAPER_CALQUE_IDLE=reap
+// that no deploy confirmed (set by hand) is not carried unasked, and another
+// setting, --account-idle included, is not an answer about it. The refusal
+// comes before anything is written, and names both switches when both are
+// carried unconfirmed.
+func TestDeployRefusesToCarryAnUnconfirmedCalqueReap(t *testing.T) {
+	existing := map[string]string{
+		"REAPER_SCAN_SELF":         "true",
+		"REAPER_DRY_RUN":           "false",
+		"REAPER_REGIONS":           "us-east-1",
+		reaperconfig.EnvCalqueIdle: "reap",
+	}
+	for _, settings := range []map[string]string{
+		nil,
+		{reaperconfig.EnvEmptyBuckets: "reap"},
+		{reaperconfig.EnvAccountIdle: "reap"},
+	} {
+		lamF, _, err := redeploy(t, existing, Options{DefaultRegions: "us-east-1", Settings: settings})
+		if err == nil {
+			t.Errorf("settings %v carried an unconfirmed calque reap", settings)
+			continue
+		}
+		for _, want := range []string{"REAPER_CALQUE_IDLE=reap", "--calque-idle reap", "--calque-idle report", "Nothing was changed"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("settings %v: the refusal should say %q: %v", settings, want, err)
+			}
+		}
+		if strings.Contains(err.Error(), "--account-idle") {
+			t.Errorf("settings %v: only calque's switch is carried unconfirmed: %v", settings, err)
+		}
+		if !slices.Equal(lamF.calls, []string{"GetFunction"}) || lamF.lastEnv != nil {
+			t.Errorf("settings %v: the refusal must come before any write: %v", settings, lamF.calls)
+		}
+	}
+
+	both := map[string]string{"REAPER_SCAN_SELF": "true", "REAPER_REGIONS": "us-east-1",
+		reaperconfig.EnvAccountIdle: "reap", reaperconfig.EnvCalqueIdle: "reap"}
+	_, _, err := redeploy(t, both, Options{DefaultRegions: "us-east-1"})
+	if err == nil {
+		t.Fatal("a deploy carrying both reaps unconfirmed must be refused")
+	}
+	for _, want := range []string{"REAPER_ACCOUNT_IDLE=reap", "--account-idle report", "REAPER_CALQUE_IDLE=reap", "--calque-idle report"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal should name both switches, %q missing: %v", want, err)
+		}
+	}
+}
+
+// --calque-idle is answered as --account-idle is (#1761): what the command
+// line says wins, only an explicit reap writes calque's confirmation (never
+// spawn's), and the next plain deploy carries a confirmed reap, still
+// flagged.
+func TestAnExplicitCalqueIdleSettingPassesTheGate(t *testing.T) {
+	existing := map[string]string{
+		"REAPER_SCAN_SELF":         "true",
+		"REAPER_DRY_RUN":           "false",
+		"REAPER_REGIONS":           "us-east-1",
+		reaperconfig.EnvCalqueIdle: "reap",
+	}
+	const flag = "!!! REAPER_CALQUE_IDLE=reap: the account-idle sweep DELETES calque's footprint"
+	for _, tc := range []struct {
+		setting, wantMode string
+		confirmed         bool
+	}{
+		{"reap", "reap", true},
+		{"REAP", "REAP", true},
+		{"report", "report", false},
+		{"", "", false}, // removed: the reaper's default, report
+	} {
+		lamF, res, err := redeploy(t, existing, Options{
+			DefaultRegions: "us-east-1",
+			Settings:       map[string]string{reaperconfig.EnvCalqueIdle: tc.setting},
+		})
+		if err != nil {
+			t.Fatalf("--calque-idle %q: %v", tc.setting, err)
+		}
+		if got := lamF.lastEnv[reaperconfig.EnvCalqueIdle]; got != tc.wantMode {
+			t.Errorf("--calque-idle %q: REAPER_CALQUE_IDLE = %q", tc.setting, got)
+		}
+		if _, ok := lamF.lastEnv[reaperconfig.EnvCalqueIdleReapConfirmed]; ok != tc.confirmed {
+			t.Errorf("--calque-idle %q: confirmation written = %v, want %v (%v)", tc.setting, ok, tc.confirmed, lamF.lastEnv)
+		}
+		if v, ok := lamF.lastEnv[reaperconfig.EnvAccountIdleReapConfirmed]; ok {
+			t.Errorf("--calque-idle %q confirmed spawn's switch too: %q", tc.setting, v)
+		}
+		if flagged := strings.Contains(strings.Join(res.Actions, "\n"), flag); flagged != tc.confirmed {
+			t.Errorf("--calque-idle %q: a live calque reap flagged = %v, want %v: %v", tc.setting, flagged, tc.confirmed, res.Actions)
+		}
+		if !tc.confirmed {
+			continue
+		}
+		next, res, err := redeploy(t, lamF.lastEnv, Options{DefaultRegions: "us-east-1"})
+		if err != nil {
+			t.Fatalf("a plain deploy after --calque-idle %q: %v", tc.setting, err)
+		}
+		if next.lastEnv[reaperconfig.EnvCalqueIdleReapConfirmed] != "0.136.0" {
+			t.Errorf("the confirmation should be carried: %v", next.lastEnv)
+		}
+		if !strings.Contains(strings.Join(res.Actions, "\n"), flag) {
+			t.Errorf("a carried calque reap should still be flagged: %v", res.Actions)
+		}
+	}
+
+	// And --account-idle reap never confirms calque's.
+	lamF, _, err := redeploy(t, map[string]string{"REAPER_SCAN_SELF": "true", "REAPER_REGIONS": "us-east-1"},
+		Options{DefaultRegions: "us-east-1", Settings: map[string]string{reaperconfig.EnvAccountIdle: "reap"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := lamF.lastEnv[reaperconfig.EnvCalqueIdleReapConfirmed]; ok {
+		t.Errorf("--account-idle reap confirmed calque's switch: %q", v)
+	}
+}
+
+// A calque reap deletes nothing until the reaper is armed, nor while the
+// account-idle sweep is off, and its flag says which it waits for.
+func TestAWaitingCalqueReapIsFlaggedForWhatItWaitsFor(t *testing.T) {
+	for _, tc := range []struct {
+		settings map[string]string
+		want     string
+	}{
+		{map[string]string{reaperconfig.EnvCalqueIdle: "reap"}, "will delete, once `spawn reaper arm` arms the reaper,"},
+		{map[string]string{reaperconfig.EnvCalqueIdle: "reap", reaperconfig.EnvAccountIdle: "off"}, "will delete, once --account-idle turns the sweep on,"},
+	} {
+		lamF := &fakeLambda{}
+		d := newTestDeployer(&fakeIAM{}, lamF, &fakeEvents{}, &fakeS3{})
+		res, err := d.Deploy(context.Background(), Options{
+			AccountID: "1", Region: "us-east-1", Version: "0.136.0", Artifact: "/tmp/x.zip",
+			DefaultRegions: "us-east-1", Settings: tc.settings,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lamF.lastEnv[reaperconfig.EnvCalqueIdleReapConfirmed] != "0.136.0" {
+			t.Errorf("%v: a fresh explicit calque reap is confirmed: %v", tc.settings, lamF.lastEnv)
+		}
+		if !strings.Contains(strings.Join(res.Actions, "\n"), "!!! REAPER_CALQUE_IDLE=reap: the account-idle sweep "+tc.want) {
+			t.Errorf("%v: want the calque reap flagged %q: %v", tc.settings, tc.want, res.Actions)
+		}
+	}
+}
+
+// What the reaper runs as calque's mode, read the way it reads it: an
+// unconfirmed reap, off and anything unrecognised are report.
+func TestCalqueIdleSettingsReadsAsTheReaperRuns(t *testing.T) {
+	for _, tc := range []struct{ mode, conf, want string }{
+		{"reap", "", reaperconfig.ModeReport},
+		{"reap", "false", reaperconfig.ModeReport},
+		{"reap", "0.180.0", reaperconfig.ModeReap},
+		{"off", "0.180.0", reaperconfig.ModeReport},
+		{"", "", reaperconfig.ModeReport},
+		{"reep", "0.180.0", reaperconfig.ModeReport},
+	} {
+		env := map[string]string{reaperconfig.EnvCalqueIdle: tc.mode, reaperconfig.EnvCalqueIdleReapConfirmed: tc.conf}
+		if got := calqueIdleSettings(env); got != tc.want {
+			t.Errorf("REAPER_CALQUE_IDLE=%q, confirmation %q: %q, want %q", tc.mode, tc.conf, got, tc.want)
+		}
 	}
 }

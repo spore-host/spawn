@@ -21,6 +21,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/scheduler"
 	"github.com/spore-host/libs/lifecycle"
 
+	fs "github.com/spore-host/spawn/pkg/footprintspawn"
 	"github.com/spore-host/spawn/pkg/reaperdeploy"
 )
 
@@ -587,6 +588,124 @@ func TestSelfHostedFrom(t *testing.T) {
 		set(c.fn, c.scanSelf, c.roles)
 		if s := selfHostedFrom(c.cfg, c.accts); s != nil {
 			t.Errorf("%s: self-hosted", name)
+		}
+	}
+}
+
+// selfReapWorld is selfWorld with reapWorld's plan and delete order, spawn's
+// sweep in mode and calque's in calqueIdle.
+func selfReapWorld(t *testing.T, mode, calqueIdle string) (*idleWorld, *selfAWS) {
+	t.Helper()
+	w, f := selfWorld(t)
+	w.setMode(mode)
+	w.r.calqueIdle = calqueIdle
+	w.report.Resources = reapPlan()
+	order := &[]string{}
+	w.deleter.order, w.calqueDeleter.order = order, order
+	return w, f
+}
+
+// The reaper plans its own removal only after a run that leaves the global
+// scope nothing to do on a later run (spawn#1761). Under reap that is a run
+// that finished the global lease: one that released it (calque deleted
+// something, on its own turn or on spawn's global one, or a row of spawn's
+// global plan is left for now) restarts the global grace, and one that lost
+// it was taken by a creator, so a later run judges the global scope again
+// and the reaper must be there to make it. Under report every report
+// releases the lease, by design, so its end blocks nothing, but calque's
+// reap runs under it too, and a run in which calque deleted something is
+// one whose global footprint is read again later. The removal stays a
+// report in every case (nothing is written).
+func TestSelfRemovalOnlyAfterARunThatLeavesTheGlobalScopeNothingToDo(t *testing.T) {
+	const calqueDeleted = "not planned: calque deleted 3 resource(s) in this run, so the global scope's grace restarts"
+	for name, tc := range map[string]struct {
+		mode, calqueIdle string
+		due              func(w *idleWorld) Summary
+		why              string // "" when the removal is planned
+	}{
+		"reap, the global lease finished": {accountIdleReap, accountIdleReap,
+			func(w *idleWorld) Summary { return w.due(reapScopes...) }, ""},
+		"reap, calque deleted on its own turn": {accountIdleReap, accountIdleReap, func(w *idleWorld) Summary {
+			w.calque = calquePlan(w)
+			w.markActive(reapScopes...)
+			w.calqueIdleOnce()
+			w.clock.add(graceIdle)
+			return w.run()
+		}, calqueDeleted},
+		"reap, calque deleted on spawn's global turn": {accountIdleReap, accountIdleReap, func(w *idleWorld) Summary {
+			w.calque = calquePlan(w)
+			return w.due(reapScopes...)
+		}, calqueDeleted},
+		"reap, a row of spawn's global plan left for now": {accountIdleReap, accountIdleReport, func(w *idleWorld) Summary {
+			w.deleter.setInUse(reapRole, "a spawn instance runs under it")
+			return w.due(reapScopes...)
+		}, "not planned: the global lease is released, not finished"},
+		"reap, the global lease lost mid-reap": {accountIdleReap, accountIdleReport, func(w *idleWorld) Summary {
+			cli := w.creator("spawn-cli")
+			w.deleter.onDelete = func(arn string) {
+				if arn == reapProfile {
+					w.clock.add(lifecycle.DefaultStaleAfter + time.Minute)
+					if err := cli.MarkActive(context.Background(), fs.Tool, lifecycle.ScopeGlobal); err != nil {
+						t.Errorf("the creator's MarkActive: %v", err)
+					}
+				}
+			}
+			return w.due(reapScopes...)
+		}, "not planned: the global lease was lost mid-reap"},
+		"report, calque deleted under its own reap": {accountIdleReport, accountIdleReap, func(w *idleWorld) Summary {
+			w.calque = calquePlan(w)
+			return w.due(reapScopes...)
+		}, calqueDeleted},
+		"report, calque reported, nothing deleted": {accountIdleReport, accountIdleReport, func(w *idleWorld) Summary {
+			w.calque = calquePlan(w)
+			return w.due(reapScopes...)
+		}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, f := selfReapWorld(t, tc.mode, tc.calqueIdle)
+			sum := tc.due(w)
+			logs := w.logs.String()
+			if len(f.writes) != 0 {
+				t.Fatalf("the reaper's own removal wrote %v", f.writes)
+			}
+			if tc.why == "" {
+				if sum.SelfRemovalPlanned != 1 || sum.SelfRemovalBlocked != 0 {
+					t.Errorf("%+v: want the removal planned\n%s", sum, logs)
+				}
+				return
+			}
+			if sum.SelfRemovalPlanned != 0 || sum.SelfRemovalBlocked != 1 || strings.Contains(logs, "reaper-selfremoval REPORT") {
+				t.Errorf("%+v: want the removal blocked, once\n%s", sum, logs)
+			}
+			wantLogs(t, logs, "reaper-selfremoval: account="+idleAcct+": "+tc.why)
+		})
+	}
+}
+
+// The rule where it lives: only a finished global lease plans the removal
+// under reap, and only a run in which calque deleted nothing, in either
+// mode. A finish with calque's deletes is not a state the sweep makes (they
+// release the lease), and is held all the same.
+func TestSelfRemovalLeaseBlocker(t *testing.T) {
+	for _, tc := range []struct {
+		spawnReaps    bool
+		end           leaseEnd
+		calqueDeleted int
+		blocked       bool
+	}{
+		{true, endFinish, 0, false},
+		{true, endRelease, 0, true},
+		{true, endLost, 0, true},
+		{true, endRelease, 2, true},
+		{true, endFinish, 1, true},
+		{false, endRelease, 0, false},
+		{false, endRelease, 3, true},
+		{false, endFinish, 0, false},
+	} {
+		why := selfRemovalLeaseBlocker(tc.spawnReaps, tc.end, tc.calqueDeleted)
+		if (why != "") != tc.blocked {
+			t.Errorf("spawn reaps %t, lease %s, calque deleted %d: blocker %q, want blocked %t",
+				tc.spawnReaps, tc.end, tc.calqueDeleted, why, tc.blocked)
 		}
 	}
 }

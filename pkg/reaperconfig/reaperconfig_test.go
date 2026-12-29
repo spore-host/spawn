@@ -110,3 +110,39 @@ func TestReapConfirmationsAreNotSettable(t *testing.T) {
 		}
 	}
 }
+
+// REAPER_CALQUE_IDLE is report or reap (#1761): calque has no off of its
+// own, so off is rejected rather than accepted as a value that turns
+// nothing off, and the reaper runs it, as anything else unrecognised, as
+// report.
+func TestCalqueIdleIsReportOrReap(t *testing.T) {
+	for in, want := range map[string]string{"report": ModeReport, " REAP ": ModeReap, "Report": ModeReport} {
+		if got, ok := ParseCalqueMode(in); !ok || got != want {
+			t.Errorf("ParseCalqueMode(%q) = %q, %v; want %q", in, got, ok, want)
+		}
+		if err := Validate(EnvCalqueIdle, in); err != nil {
+			t.Errorf("Validate(%s, %q) = %v", EnvCalqueIdle, in, err)
+		}
+	}
+	for _, in := range []string{"off", "OFF", "reep", "true", "delete"} {
+		if _, ok := ParseCalqueMode(in); ok {
+			t.Errorf("ParseCalqueMode(%q) accepted it", in)
+		}
+		err := Validate(EnvCalqueIdle, in)
+		if err == nil {
+			t.Errorf("Validate(%s, %q) accepted it", EnvCalqueIdle, in)
+			continue
+		}
+		if in == "off" && !strings.Contains(err.Error(), "REAPER_ACCOUNT_IDLE=off turns the whole sweep off") {
+			t.Errorf("rejecting off should say what turns calque off: %v", err)
+		}
+	}
+	if err := Validate(EnvCalqueIdle, ""); err != nil {
+		t.Errorf("an empty REAPER_CALQUE_IDLE removes it: %v", err)
+	}
+	for _, m := range CalqueModes() {
+		if _, ok := ParseMode(m); !ok || m == ModeOff {
+			t.Errorf("CalqueModes lists %q, which is not one of Modes without off", m)
+		}
+	}
+}
