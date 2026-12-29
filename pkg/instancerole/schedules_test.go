@@ -455,3 +455,27 @@ func TestScheduleTableNotFoundIsNoSchedules(t *testing.T) {
 		t.Errorf("Sweep refused references from a missing table: %v", err)
 	}
 }
+
+// ScheduleProfiles are what the sweep reads as a schedule's references, and
+// what `spawn schedule create` stamps and stores (spawn#1802): the defaults'
+// iam_role and every row's, each by the name IAM knows it by, sorted, once.
+// A value that is not a non-empty string names nothing.
+func TestScheduleProfiles(t *testing.T) {
+	got := ScheduleProfiles(
+		map[string]interface{}{"iam_role": "spawn-instance-b", "instance_type": "t3.micro"},
+		[]map[string]interface{}{
+			{"x": 0},
+			{"iam_role": "arn:aws:iam::111122223333:instance-profile/spawn-instance-a"},
+			{"iam_role": " spawn-instance-b "},
+			{"iam_role": ""},
+			{"iam_role": 7},
+			{"iam_role": SharedProfileName},
+		})
+	want := []string{"spawn-instance-a", "spawn-instance-b", SharedProfileName}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("ScheduleProfiles = %v, want %v", got, want)
+	}
+	if got := ScheduleProfiles(nil, nil); len(got) != 0 {
+		t.Errorf("ScheduleProfiles of no params = %v, want none", got)
+	}
+}

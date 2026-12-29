@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `spore-host:managed-by` names a tool other than spawn. `spawn cleanup`
   uses it to leave such a resource alone. This is backward-compatible: an
   addition only.
+- **`pkg/aws.StampLastLaunch`**, with its IAM interface
+  `LastLaunchStampAPI` and the constructor `NewLastLaunchStampIAM` (#1802).
+  `StampLastLaunch` writes `spawn:last-launch` on each `spawn-instance-*`
+  instance profile spawn owns among the names it is given: the stamp a
+  launch writes on a profile it reuses. `spawn schedule create` and
+  `spawn schedule resume` use it. This is backward-compatible: an addition
+  only.
 
 ### Fixed
 
@@ -35,6 +42,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the next time an administrator runs `spawn setup-account`.
   - Until then, reap prints one note for each table it could not remove
     and leaves the table. The result and the exit status don't change.
+- **A schedule created or resumed while an instance-role sweep runs keeps
+  its role** (#1802). The sweep reads the schedules once, then deletes.
+  Suppose a schedule was created in between, naming an old, idle
+  `spawn-instance-*` role whose profile had no recent `spawn:last-launch`.
+  The sweep could delete that role, and the schedule's first launch then
+  failed. Now:
+  - `spawn schedule create` stamps `spawn:last-launch` on each
+    `spawn-instance-*` instance profile its params name, as a launch that
+    reuses one does, before it writes the schedule's record. The sweep
+    reads each role's profile again right before it deletes, so it sees the
+    stamp and keeps the role for 24 hours. By then the next sweep reads the
+    record.
+  - `spawn schedule resume` does the same before it sets the record active,
+    with the compute credentials for the record's account. It stamps the
+    profiles the record names: `spawn schedule create` now stores them on
+    it. A record created before this release names none. Its profiles are
+    stamped only when the resume reads its params anyway, for a record that
+    also predates stored regions.
+  - Only spawn's own profiles are stamped. A profile whose
+    `spore-host:managed-by` names another tool, or that carries no
+    spore.host ownership tag, is not; nor are `spored-instance-profile` and
+    `spawnd-role`.
+  - The stamp is best-effort, as a launch's is. If your compute identity
+    may not call `iam:TagInstanceProfile` on the profile, spawn warns, and
+    the schedule is still created or resumed. `spawn schedule resume` now
+    calls `iam:GetInstanceProfile` and `iam:TagInstanceProfile`;
+    `spawn schedule create` already did.
 
 - **IAM roles and instance profiles that spawn's library creates for
   another tool no longer carry spawn's ownership tags** (#1800).

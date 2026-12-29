@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spore-host/spawn/pkg/aws"
 	spawnconfig "github.com/spore-host/spawn/pkg/config"
+	"github.com/spore-host/spawn/pkg/instancerole"
 	"github.com/spore-host/spawn/pkg/lifecyclemark"
 	"github.com/spore-host/spawn/pkg/platform"
 	"github.com/spore-host/spawn/pkg/scheduler"
@@ -276,6 +277,10 @@ func runScheduleCreate(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("scheduled sweep: %w", err)
 	}
+	// The instance profiles the uploaded params name, as the role sweep reads
+	// them for this schedule's references. They are stamped before the record
+	// is written, and stored on it for a resume (spawn#1802).
+	profiles := instancerole.ScheduleProfiles(seed.pf.Defaults, seed.pf.Params)
 	seededFile, err := os.CreateTemp("", "spawn-schedule-params-*.json")
 	if err != nil {
 		return fmt.Errorf("stage seeded params: %w", err)
@@ -344,11 +349,21 @@ func runScheduleCreate(cmd *cobra.Command, args []string) error {
 		Region:             scheduleRegion,
 		AWSAccountID:       computeAccountID,
 		LeaseRegions:       leaseRegions,
+		InstanceProfiles:   profiles,
 		Status:             string(scheduler.ScheduleStatusActive),
 		ExecutionCount:     0,
 		MaxExecutions:      scheduleMaxExec,
 		EndAfter:           endAfter,
 	}
+
+	// Leave no trace (spawn#1802): the instance-role sweep reads the
+	// schedules once, then deletes. A record written after that read is not
+	// among its references, so an old, idle spawn-instance-* role this
+	// schedule names could be deleted under it, and its first firing would
+	// fail. So each such profile is stamped spawn:last-launch first, in the
+	// compute account, as a launch that reuses it would be: the sweep's
+	// re-check of the role reads the stamp and keeps it.
+	stampScheduleProfiles(ctx, aws.NewLastLaunchStampIAM(computeCfg), profiles, "create")
 
 	// Create EventBridge schedule
 	fmt.Fprintf(os.Stderr, "\n⏰ Creating EventBridge schedule...\n")
@@ -594,7 +609,7 @@ func runScheduleResume(cmd *cobra.Command, args []string) error {
 	if err := refuseScheduleResume(rec); err != nil {
 		return err
 	}
-	markCfg, scopes, err := scheduleResumeLeaseScopes(ctx, schedulerClient, rec)
+	markCfg, scopes, profiles, err := scheduleResumeLeaseScopes(ctx, schedulerClient, rec)
 	if err != nil {
 		return err
 	}
@@ -602,6 +617,15 @@ func runScheduleResume(cmd *cobra.Command, args []string) error {
 		if err := lifecyclemark.Mark(ctx, markCfg, scopes...); err != nil {
 			return err
 		}
+		// Then, still before the record goes active, each spawn-instance-*
+		// profile the schedule's params name is stamped spawn:last-launch,
+		// with the same credentials, for the record's account (spawn#1802).
+		// A paused schedule names no role to the instance-role sweep, and a
+		// sweep that read the schedules just before this resume does not see
+		// it go active; the stamp is what that sweep's re-check of the role
+		// sees. Without credentials for the record's account, nothing is
+		// marked, and nothing is stamped either.
+		stampScheduleProfiles(ctx, aws.NewLastLaunchStampIAM(markCfg), profiles, "resume")
 	}
 	if err := schedulerClient.ResumeSchedule(ctx, scheduleID); err != nil {
 		return fmt.Errorf("failed to update schedule status: %w", err)
@@ -639,6 +663,8 @@ func scheduleLeaseScopes(regions []string) []string {
 // compute credentials, in rec's region, and only when they are for the
 // record's account (leaseAccountIs, the rule spawn#1675 set for a detached
 // resume). Otherwise nothing is marked, and spawn's diagnostic log says why.
+// It also returns the instance profiles the resume stamps with the same
+// config (scheduleResumeProfiles, spawn#1802).
 //
 // The regions are the record's own (LeaseRegions), so no other call is made
 // for them. A record written before create stored them has none, and its
@@ -654,28 +680,28 @@ func scheduleLeaseScopes(regions []string) []string {
 // A record without an account (written before #1026) is marked nowhere, and
 // its params are not read: scheduler-handler starts no sweep from one, so
 // nothing launches.
-func scheduleResumeLeaseScopes(ctx context.Context, sc *scheduler.Client, rec *scheduler.ScheduleRecord) (awssdk.Config, []string, error) {
+func scheduleResumeLeaseScopes(ctx context.Context, sc *scheduler.Client, rec *scheduler.ScheduleRecord) (awssdk.Config, []string, []string, error) {
 	if rec.AWSAccountID == "" {
-		return awssdk.Config{}, nil, nil
+		return awssdk.Config{}, nil, nil, nil
 	}
 	client, err := newComputeClient(ctx, rec.Region)
 	if err != nil {
 		log.Printf("lifecyclemark: not marking spawn active for resumed schedule %s: no compute credentials (%v). "+
 			"Its sweeps launch unmarked, not fenced from an idle teardown.", rec.ScheduleID, err)
-		return awssdk.Config{}, nil, nil
+		return awssdk.Config{}, nil, nil, nil
 	}
 	if ok, why := leaseAccountIs(ctx, client, rec.AWSAccountID); !ok {
 		log.Printf("lifecyclemark: not marking spawn active for resumed schedule %s: its sweeps launch in account %s, "+
 			"and %s. They launch there unmarked, not fenced from an idle teardown.", rec.ScheduleID, rec.AWSAccountID, why)
-		return awssdk.Config{}, nil, nil
+		return awssdk.Config{}, nil, nil, nil
 	}
 	if len(rec.LeaseRegions) > 0 {
-		return client.Config(), scheduleLeaseScopes(rec.LeaseRegions), nil
+		return client.Config(), scheduleLeaseScopes(rec.LeaseRegions), scheduleResumeProfiles(rec, nil), nil
 	}
 	pf, err := downloadScheduleParams(ctx, sc, rec)
 	if err != nil {
 		where := fmt.Sprintf("s3://%s/%s", rec.ParamsBucketName(scheduler.ParamsBucketTemplate), rec.S3ParamsKey)
-		return awssdk.Config{}, nil, fmt.Errorf("schedule %s was not resumed. Nothing was changed. "+
+		return awssdk.Config{}, nil, nil, fmt.Errorf("schedule %s was not resumed. Nothing was changed. "+
 			"It was created before spawn stored a schedule's regions on its record, so they have to be read from "+
 			"its params at %s, and that failed: %w. spawn marks each region a schedule launches in, in the lifecycle "+
 			"lease, before the schedule fires again, so it does not resume one whose regions it does not know. "+
@@ -683,7 +709,59 @@ func scheduleResumeLeaseScopes(ctx context.Context, sc *scheduler.Client, rec *s
 			"the same params, which stores its regions; or, if your infra credentials have s3:GetObject on %s, "+
 			"run the resume again", rec.ScheduleID, where, err, rec.ScheduleID, where)
 	}
-	return client.Config(), scheduleLeaseScopes(sweepRegions(pf, rec.Region)), nil
+	return client.Config(), scheduleLeaseScopes(sweepRegions(pf, rec.Region)), scheduleResumeProfiles(rec, pf), nil
+}
+
+// scheduleResumeProfiles are the instance profiles resuming rec stamps
+// (stampScheduleProfiles, spawn#1802): the ones its record stores
+// (InstanceProfiles). A record written before create stored them has none;
+// its profiles are then those its params pf name, when the resume read them
+// for its regions (pf is nil when it did not). A record that stores its
+// regions and no profiles gets no stamp: its params are not read for them
+// alone, a read no spore.host policy grants, and spawn's diagnostic log
+// says so. Such a schedule is resumed as it was before the stamp existed.
+func scheduleResumeProfiles(rec *scheduler.ScheduleRecord, pf *ParamFileFormat) []string {
+	switch {
+	case len(rec.InstanceProfiles) > 0:
+		return rec.InstanceProfiles
+	case pf != nil:
+		return instancerole.ScheduleProfiles(pf.Defaults, pf.Params)
+	}
+	log.Printf("schedule %s: not stamping %s on the instance profiles its params name: its record names none "+
+		"(a record from before `spawn schedule create` stored them, spawn#1802, names none)", rec.ScheduleID, instancerole.LastLaunchTagKey)
+	return nil
+}
+
+// stampScheduleProfiles is what `spawn schedule create` and `spawn schedule
+// resume` do just before they write the schedule's record (spawn#1802): they
+// stamp spawn:last-launch on each spawn-instance-* instance profile in
+// profiles, the ones the schedule's params name, with api, IAM in the
+// account the schedule launches in (aws.StampLastLaunch, the stamp a launch
+// writes on a profile it reuses). Only spawn's own are stamped, never
+// another tool's.
+//
+// The instance-role sweep reads the schedules once, then re-reads each role
+// and its profile right before it deletes. A record written after the first
+// read is not among its references; the stamp is on the profile, so the
+// re-read sees it and keeps the role for 24 hours.
+//
+// Best-effort, as a launch's stamp is: a profile it could not stamp (an
+// identity that may not iam:TagInstanceProfile it, say) is a warning, and
+// the command (op: "create" or "resume") goes on. The record keeps the role
+// from every sweep that reads it.
+func stampScheduleProfiles(ctx context.Context, api aws.LastLaunchStampAPI, profiles []string, op string) {
+	_, failed := aws.StampLastLaunch(ctx, api, profiles)
+	names := make([]string, 0, len(failed))
+	for n := range failed {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		fmt.Fprintf(os.Stderr, "⚠️  could not stamp %s on instance profile %s (%v). The %s goes on. Once the schedule's "+
+			"record is active it keeps the profile's role, but a role sweep that read the schedules before then could "+
+			"still delete the role if it has been idle for 24 hours, and the schedule's launches with it would fail (#1802)\n",
+			instancerole.LastLaunchTagKey, n, failed[n], op)
+	}
 }
 
 // downloadScheduleParams reads the schedule rec's uploaded params with sc

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -220,15 +221,30 @@ func (s *ScheduleSource) paramsProfiles(ctx context.Context, rec *scheduler.Sche
 	if err := yaml.NewDecoder(out.Body).Decode(&pf); err != nil {
 		return nil, fmt.Errorf("decode s3://%s/%s: %w", bucket, rec.S3ParamsKey, err)
 	}
+	return ScheduleProfiles(pf.Defaults, pf.Params), nil
+}
+
+// ScheduleProfiles are the instance profiles a schedule's params name, the
+// ones the role sweep reads as the schedule's references: the defaults'
+// iam_role and every row's, the only key the sweep orchestrator gives a
+// member its profile by. Each is the name IAM knows it by (an ARN's last
+// path element, trimmed), sorted, once. `spawn schedule create` and `spawn
+// schedule resume` stamp LastLaunchTagKey on the spawn-instance-* ones before
+// they write the schedule's record (spawn#1802), so a sweep that read the
+// schedules before that write still keeps their roles.
+func ScheduleProfiles(defaults map[string]interface{}, rows []map[string]interface{}) []string {
 	var names []string
 	add := func(m map[string]interface{}) {
-		if v, ok := m["iam_role"].(string); ok && normalizeProfileName(v) != "" {
-			names = append(names, v)
+		if v, ok := m["iam_role"].(string); ok {
+			if n := normalizeProfileName(v); n != "" {
+				names = append(names, n)
+			}
 		}
 	}
-	add(pf.Defaults)
-	for _, row := range pf.Params {
+	add(defaults)
+	for _, row := range rows {
 		add(row)
 	}
-	return names, nil
+	sort.Strings(names)
+	return slices.Compact(names)
 }
