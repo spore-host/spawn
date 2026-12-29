@@ -17,6 +17,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`spawn teardown --mode reap` no longer leaves behind an empty
+  lifecycle table it created** (#1804). When a region the plan deletes in
+  had no `spore-host-lifecycle` table, taking that region's teardown lease
+  created one, and the table stayed after the run, empty. Now:
+  - Once every lease is given back, reap removes each table it created, on
+    every exit, including a refusal, a failed step and an interrupt. The
+    global scope's table in us-east-1 is included.
+  - It keeps the table when an item is in it: another tool's, or a spawn
+    creator's that marked it during the run.
+  - It never removes a table that was there before the run, even an empty
+    one.
+  - The `spore-host/spawn-user-lifecycle` policy now also grants
+    `dynamodb:Scan` and `dynamodb:DeleteTable`, on the same resource as
+    before (`arn:aws:dynamodb:*:<account>:table/spore-host-lifecycle`).
+    The removal needs both. An account set up by an older spawn gets them
+    the next time an administrator runs `spawn setup-account`.
+  - Until then, reap prints one note for each table it could not remove
+    and leaves the table. The result and the exit status don't change.
+
 - **IAM roles and instance profiles that spawn's library creates for
   another tool no longer carry spawn's ownership tags** (#1800).
   `CreateOrGetInstanceProfile` added `spawn:managed=true` and

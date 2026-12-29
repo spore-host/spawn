@@ -101,7 +101,13 @@ when the scope is in use, or when its lease cannot be read. Each lease is
 renewed before every delete, and the run stops if one is lost: the reaper
 ends a lock or a claim when it sees spawn active there. They are given back
 when the run ends, however it ends: a lock is removed with the scope still
-ACTIVE. Reap mode never runs in spore.host's infra account.`,
+ACTIVE. Taking the lease of a scope no creator has marked creates its
+region's lifecycle table (spore-host-lifecycle) when the region has none.
+Once the leases are given back, reap removes each table it created, unless
+an item is in it (another tool's, or a creator's that marked meanwhile). It
+never removes one that was there before the run. When that removal is
+refused or fails, reap says so and leaves the table; the exit status is the
+same. Reap mode never runs in spore.host's infra account.`,
 	Example: `  spawn footprint --all-regions -o json > plan.json
   # What would go, re-checked against the account
   spawn teardown --plan plan.json
@@ -120,7 +126,8 @@ func init() {
 
 func runTeardown(cmd *cobra.Command, _ []string) error {
 	// An interrupt stops the run at its next step, and the leases are still
-	// given back (teardownLeaser.giveBack), on a context of their own.
+	// given back (teardownLeaser.giveBack), and the tables the run created
+	// closed (teardownLeaser.closeTables), on contexts of their own.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	mode, err := teardownModeOf(teardownMode, teardownYes)
@@ -146,11 +153,9 @@ func runTeardown(cmd *cobra.Command, _ []string) error {
 	deleter := teardown.New(client.Config(), teardown.Options{Account: account, RoleReferences: refs})
 	var leaser *teardownLeaser
 	if mode == footprint.ModeReap {
-		lc, err := newTeardownLeaseClient(client.Config(), caller)
-		if err != nil {
+		if leaser, err = newTeardownLeaser(client.Config(), caller, cmd.ErrOrStderr()); err != nil {
 			return fmt.Errorf("--mode reap refused, and nothing was deleted: the teardown lease's client: %w", err)
 		}
-		leaser = &teardownLeaser{c: lc, notes: cmd.ErrOrStderr()}
 	}
 	res, err := executeTeardown(ctx, rep, account, mode, deleter, leaser)
 	if res == nil {
@@ -282,6 +287,8 @@ func teardownRefsUnreadable(err error) string {
 // teardown lease of every scope it may delete in (teardown_lease.go), taken
 // before anything is deleted and given back however the run ends; when one
 // cannot be taken it refuses, a *leaseRefusedError, with nothing deleted.
+// After the give-back it closes each lifecycle table the run created, when
+// nothing is in it; a close that fails is a note, never an error.
 func executeTeardown(ctx context.Context, rep *footprint.Report, account string, mode footprint.Mode, deleter footprint.Deleter, leaser *teardownLeaser) (res *footprint.Result, err error) {
 	switch {
 	case rep.Tool != fs.Tool:
@@ -311,6 +318,10 @@ func executeTeardown(ctx context.Context, rep *footprint.Report, account string,
 		}
 		return res, err
 	}
+	// Registered first, so it runs last: once every lease is given back,
+	// whether take refused or the run ended, each lifecycle table this run
+	// created is closed if nothing is in it. It only ever notes.
+	defer leaser.closeTables(ctx)
 	leases, err := leaser.take(ctx, scopes)
 	if err != nil {
 		return nil, err

@@ -605,6 +605,51 @@ func TestProbeCallsOnlyARefusalARefusal(t *testing.T) {
 	}
 }
 
+// TableAbsent is true only when DescribeTable answers ResourceNotFound
+// (spawn#1804): a table in any state is there, so a teardown never counts one
+// it did not create as its own, and a DescribeTable that fails otherwise is
+// its error, never an absence.
+func TestTableAbsentOnlyWhenDescribeTableFindsNone(t *testing.T) {
+	ctx := context.Background()
+	table := func(t *testing.T, status types.TableStatus) *lifecycletest.Fake {
+		t.Helper()
+		f := lifecycletest.New()
+		if err := lifecycleClient(t, f).MarkActive(ctx, Tool, "us-east-1"); err != nil {
+			t.Fatal(err)
+		}
+		if status != "" {
+			f.SetStatus(lifecycle.TableName, status, 100)
+		}
+		return f
+	}
+	denied := &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "AccessDeniedException"}
+	refused := lifecycletest.New()
+	refused.Err = func(op string, _ any) error {
+		if op == "DescribeTable" {
+			return denied
+		}
+		return nil
+	}
+	for _, tc := range []struct {
+		name   string
+		f      *lifecycletest.Fake
+		absent bool
+		err    error
+	}{
+		{"no table", lifecycletest.New(), true, nil},
+		{"ACTIVE", table(t, ""), false, nil},
+		{"CREATING", table(t, types.TableStatusCreating), false, nil},
+		{"UPDATING", table(t, types.TableStatusUpdating), false, nil},
+		{"DELETING", table(t, types.TableStatusDeleting), false, nil},
+		{"DescribeTable refused", refused, false, denied},
+	} {
+		absent, err := TableAbsent(ctx, tc.f)
+		if absent != tc.absent || !errors.Is(err, tc.err) {
+			t.Errorf("%s: absent %v, %v; want %v, %v", tc.name, absent, err, tc.absent, tc.err)
+		}
+	}
+}
+
 func TestGlobalReachable(t *testing.T) {
 	for region, want := range map[string]bool{
 		"us-east-1": true, "eu-west-2": true, "ap-southeast-4": true, "il-central-1": true, "mx-central-1": true,
@@ -618,11 +663,12 @@ func TestGlobalReachable(t *testing.T) {
 	}
 }
 
-// UserPolicy grants what the mark needs and what the verdict read needs, and
-// nothing else (spawn#1666).
-func TestUserActionsAreTheMarkAndTheVerdictRead(t *testing.T) {
+// UserPolicy grants what the mark needs, what the verdict read needs and what
+// a teardown's close of the table it created needs, and nothing else
+// (spawn#1666, spawn#1804).
+func TestUserActionsAreTheMarkTheVerdictReadAndTheTableClose(t *testing.T) {
 	got := UserActions()
-	want := append(append([]string{}, RequiredActions...), VerdictReadActions...)
+	want := append(append(append([]string{}, RequiredActions...), VerdictReadActions...), TableCloseActions...)
 	if len(got) != len(want) {
 		t.Fatalf("UserActions %v, want %v", got, want)
 	}

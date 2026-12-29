@@ -71,6 +71,17 @@ same policy is what `spawn teardown --plan --mode reap` needs to take the
 teardown lease before it deletes anything; without it, reap refuses and says
 the lease could not be read.
 
+Reap also uses the policy to remove a lifecycle table it created. When a
+region it deletes in has no `spore-host-lifecycle` table yet, taking that
+region's lease creates one. Once every lease is given back, reap removes the
+table again, unless an item is in it: another tool's, or a spawn creator's
+that marked it meanwhile. Reap never removes a table that was there before it
+ran. Removing the table takes `dynamodb:Scan` and `dynamodb:DeleteTable` on
+it. The policy has granted both since #1804; in an account set up by an
+older spawn, an administrator runs `spawn setup-account` again, which
+replaces the policy's document with this spawn's. Until then, reap prints a
+note that it left the table, and its result and exit status don't change.
+
 `spawn launch --dry-run` makes the same account checks the launch depends on:
 credentials, region, the permissions boundary (unless `--instance-profile`
 means no role is touched), VPC Block Public Access, and the subnet and

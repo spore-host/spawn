@@ -332,10 +332,12 @@ func TestLeaseRequiredActionsAreWhatMarkCalls(t *testing.T) {
 // DynamoDB actions the user-side lease callers reach: the mark every creator
 // makes, `spawn doctor`'s probe, the verdict read of
 // `spawn reaper teardown --if-idle-for` ((*lifecycle.Client).Get, through
-// pkg/reaperdeploy.LeaseReader), and the teardown lease
+// pkg/reaperdeploy.LeaseReader), the teardown lease
 // `spawn teardown --plan --mode reap` takes, heartbeats and gives back
-// (spawn#1796). A caller that gains an action the policy lacks fails here,
-// and so does a policy action no caller still needs.
+// (spawn#1796), and its close of each lifecycle table it created, once the
+// leases are given back (spawn#1804). A caller that gains an action the
+// policy lacks fails here, and so does a policy action no caller still
+// needs.
 func TestUserLifecyclePolicyGrantsWhatTheLeaseCallersCall(t *testing.T) {
 	prog, err := Load(LoadConfig{Dir: repoRoot, GOOS: "linux", GOARCH: "amd64", Patterns: []string{"."}, Root: repoRoot})
 	if err != nil {
@@ -349,6 +351,7 @@ func TestUserLifecyclePolicyGrantsWhatTheLeaseCallersCall(t *testing.T) {
 		"(*github.com/spore-host/spawn/cmd.teardownLeaser).take",
 		"(*github.com/spore-host/spawn/cmd.teardownLeaser).giveBack",
 		"(*github.com/spore-host/spawn/cmd.teardownLeases).execute",
+		"(*github.com/spore-host/spawn/cmd.teardownLeaser).closeTables",
 	} {
 		f, err := prog.Func(name)
 		if err != nil {
