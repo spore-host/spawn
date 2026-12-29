@@ -70,6 +70,10 @@ func TestCleanupInstanceRolesFailsClosedOnUnreadableSchedules(t *testing.T) {
 		"access denied": func(s *instanceroletest.Scenario) {
 			s.Schedules.Err = errors.New("AccessDeniedException: not authorized to perform dynamodb:Scan")
 		},
+		// #1795: only DynamoDB's typed not-found is a missing table.
+		"not found, as text": func(s *instanceroletest.Scenario) {
+			s.Schedules.Err = errors.New("ResourceNotFoundException: Requested resource not found")
+		},
 		"missing params object": func(s *instanceroletest.Scenario) {
 			for k := range s.Schedules.Objects {
 				if strings.Contains(k, "sched-defaults") {
@@ -89,5 +93,25 @@ func TestCleanupInstanceRolesFailsClosedOnUnreadableSchedules(t *testing.T) {
 				t.Errorf("deleted roles without the schedules: %q", s.IAM.Mutated)
 			}
 		})
+	}
+}
+
+// Gate (#1795): a schedules table that does not exist names no role, so the
+// CLI sweeps, as the reaper does on the same scenario
+// (TestInstanceRoleSweepRunsWithoutASchedulesTable): it deletes what nothing
+// else keeps, keeps the role an instance holds, and notes why no schedule
+// keeps a role, with the setting to check if the schedules are elsewhere.
+func TestCleanupInstanceRolesRunsWithoutASchedulesTable(t *testing.T) {
+	s := instanceroletest.New()
+	s.Schedules.Err = instanceroletest.NoScheduleTable()
+	out, err := runScenarioRolesCleanup(t, s, false)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if got, want := instanceroletest.Joined(s.IAM.DeletedSorted()), instanceroletest.Joined(instanceroletest.WantDeletedWithoutSchedules); got != want {
+		t.Errorf("cleanup deleted %s, want %s\n%s", got, want, out)
+	}
+	if n := strings.Count(out, "the table does not exist, so no schedule names a role"); n != 1 || !strings.Contains(out, "SPAWN_INFRA_PROFILE") {
+		t.Errorf("want one note that the table does not exist, naming SPAWN_INFRA_PROFILE (got %d):\n%s", n, out)
 	}
 }

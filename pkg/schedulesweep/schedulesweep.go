@@ -45,9 +45,19 @@
 // object whose tags cannot be read, that carries no Component tag, or whose
 // tags or id fit neither pattern is kept: when in doubt, nothing is deleted.
 //
-// It fails closed. If the table cannot be read completely (any Scan page
-// fails, or any record does not decode), Sweep returns an error and deletes
-// nothing anywhere. If one bucket cannot be listed, nothing in it is deleted.
+// It fails closed. If the buckets cannot be listed, or the table cannot be
+// read completely (any Scan page fails, or any record does not decode), Sweep
+// returns an error and deletes nothing anywhere. If one bucket cannot be
+// listed, nothing in it is deleted.
+//
+// Two answers are not failures (#1795). With no params object listed (no
+// spawn-schedules-* bucket, as in an account that never ran `spawn schedule
+// create`), there is nothing to decide and the table is not read. And a table
+// that does not exist (instancerole.ErrNoScheduleTable) holds no record, so
+// no record names any object: Result.NoTable says so, and each object is
+// decided on its age and tags as for one no record names. A schedule being
+// created at that moment is not exposed: its params were uploaded just now,
+// and Grace keeps them.
 //
 // Kept free of pkg/aws and pkg/staging so the TTL reaper (a nested module)
 // can import it cheaply; the tag values are pinned to pkg/staging's by a test.
@@ -278,6 +288,10 @@ type Result struct {
 	Foreign []string
 	Objects []Decision
 	Errors  []BucketError
+	// NoTable: the schedules table does not exist
+	// (instancerole.ErrNoScheduleTable), so no record names any object. Not
+	// an error (#1795); a caller says so once.
+	NoTable bool
 }
 
 // Count returns (scanned, deleted, wouldDelete, skipped, failed) over the
@@ -315,7 +329,9 @@ var ErrTableUnreadable = errors.New("the schedules table could not be read compl
 // changed, and the result says exactly what Delete would do.
 //
 // A ListBuckets error, or a table that cannot be read completely (wrapped in
-// ErrTableUnreadable), is returned and nothing is deleted.
+// ErrTableUnreadable), is returned and nothing is deleted. With no params
+// object listed the table is not read; a table that does not exist is
+// Result.NoTable, not an error (#1795).
 func Sweep(ctx context.Context, c Clients, opts Options) (Result, error) {
 	var res Result
 	if opts.Account == "" {
@@ -352,10 +368,28 @@ func Sweep(ctx context.Context, c Clients, opts Options) (Result, error) {
 		all = append(all, listed{b.name, region, objs})
 	}
 
+	// Nothing listed, so nothing to decide (#1795): an account with no
+	// spawn-schedules-* bucket, or only empty or foreign ones, does not read
+	// the table. A ListBuckets failure has returned above, and a bucket that
+	// could not be listed is in res.Errors, so neither reaches here as
+	// "nothing listed" unreported.
+	listedAny := false
+	for _, l := range all {
+		listedAny = listedAny || len(l.objs) > 0
+	}
+	if !listedAny {
+		return res, nil
+	}
+
 	// After the listing: a record written by the time of this read is seen,
-	// so an object listed above whose schedule exists is never orphaned.
+	// so an object listed above whose schedule exists is never orphaned. A
+	// table that does not exist holds no record: every object is decided as
+	// one no record names, which still keeps any younger than Grace.
 	records, err := instancerole.ScanSchedules(ctx, c.DB, c.Table)
-	if err != nil {
+	switch {
+	case errors.Is(err, instancerole.ErrNoScheduleTable):
+		res.NoTable = true
+	case err != nil:
 		return res, fmt.Errorf("%w: %w", ErrTableUnreadable, err)
 	}
 	ids := map[string]bool{}

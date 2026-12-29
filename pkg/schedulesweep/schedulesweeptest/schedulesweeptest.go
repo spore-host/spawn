@@ -72,6 +72,23 @@ var WantDeleted = []string{
 	SharedBucket + "/" + Key(Orphan),
 }
 
+// WantDeletedWithoutTable is WantDeleted when the schedules table does not
+// exist (DB.Err is NoTable(), #1795): no record names Live or LiveByKey
+// either, so they go too. Everything kept for its age, tags or bucket is
+// still kept. Sorted.
+var WantDeletedWithoutTable = []string{
+	AccountBucket + "/" + Key(OrphanOther),
+	SharedBucket + "/" + Key(Orphan),
+	SharedBucket + "/" + Key(Live),
+	SharedBucket + "/" + Key(LiveByKey),
+}
+
+// NoTable is the error DynamoDB gives a Scan of a table that does not exist:
+// the SDK's typed ResourceNotFoundException, with AWS's message.
+func NoTable() error {
+	return &ddbtypes.ResourceNotFoundException{Message: aws.String("Requested resource not found")}
+}
+
 // WantScanned is how many params objects a sweep counts (every
 // schedules/<id>/params.yaml in the two schedules buckets).
 const WantScanned = 9
@@ -158,6 +175,10 @@ type S3 struct {
 	WrongRegion []string
 	// TagErr, when set, is returned by GetObjectTagging for every object.
 	TagErr error
+	// ListErr, when set, fails ListBuckets. ListObjectsErr fails
+	// ListObjectsV2 of the buckets it names.
+	ListErr        error
+	ListObjectsErr map[string]error
 }
 
 // RegionS3 is S3 seen through one region's client.
@@ -185,6 +206,9 @@ func (f *RegionS3) check(bucket, owner *string) error {
 func (f *RegionS3) ListBuckets(_ context.Context, in *s3.ListBucketsInput, _ ...func(*s3.Options)) (*s3.ListBucketsOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.ListErr != nil {
+		return nil, f.ListErr
+	}
 	out := &s3.ListBucketsOutput{}
 	var names []string
 	for n := range f.Buckets {
@@ -204,6 +228,9 @@ func (f *RegionS3) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input, _
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.check(in.Bucket, in.ExpectedBucketOwner); err != nil {
+		return nil, err
+	}
+	if err := f.ListObjectsErr[aws.ToString(in.Bucket)]; err != nil {
 		return nil, err
 	}
 	out := &s3.ListObjectsV2Output{}

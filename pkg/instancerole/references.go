@@ -23,7 +23,9 @@ import (
 // use, collected from its ReferenceSources right before the sweep. A role
 // named there is kept (KeepReferencedPrefix). And the collection fails closed:
 // if any source cannot be read completely, CollectReferences returns an error,
-// and Sweep refuses to run without References, so no role is deleted.
+// and Sweep refuses to run without References, so no role is deleted. A
+// schedules table that does not exist is not unreadable (ErrNoScheduleTable,
+// #1795): it holds no schedule, and so names no role.
 //
 // The deferred launchers spawn has, and which of them need a source:
 //
@@ -50,7 +52,8 @@ type ReferenceSource interface {
 	Describe() string
 	// ProfileReferences maps each profile name to what names it ("schedule
 	// <id>"). An error means the answer is incomplete, and nothing may be
-	// deleted.
+	// deleted, unless it wraps ErrNoScheduleTable: the source's table does
+	// not exist, so it names nothing.
 	ProfileReferences(ctx context.Context) (map[string][]string, error)
 }
 
@@ -61,6 +64,7 @@ type References struct {
 	by        map[string][]string
 	collected bool
 	sources   []string
+	absent    []string
 }
 
 // For returns what references the profile name, sorted; nil if nothing does.
@@ -70,6 +74,11 @@ func (r References) For(name string) []string {
 
 // Sources are the sources the references were collected from.
 func (r References) Sources() []string { return r.sources }
+
+// Absent are the sources, of Sources, whose table does not exist
+// (ErrNoScheduleTable), so they name no role. A caller says so once, as a
+// note rather than an error (#1795).
+func (r References) Absent() []string { return r.absent }
 
 // ReferencesError is CollectReferences' failure: Source could not be read.
 type ReferencesError struct {
@@ -89,7 +98,9 @@ var ErrReferencesNotCollected = errors.New("the deferred-launch references (sche
 
 // CollectReferences reads every source. It fails, and the caller must delete
 // nothing, if there are no sources (a discovery that found nothing has broken)
-// or any source fails.
+// or any source fails. A source whose table does not exist
+// (ErrNoScheduleTable) has not failed: it names nothing, and is listed in
+// Absent.
 func CollectReferences(ctx context.Context, sources ...ReferenceSource) (References, error) {
 	if len(sources) == 0 {
 		return References{}, errors.New("no deferred-launch reference sources configured, so no role can be shown to be unreferenced")
@@ -100,7 +111,11 @@ func CollectReferences(ctx context.Context, sources ...ReferenceSource) (Referen
 			return References{}, errors.New("a nil deferred-launch reference source")
 		}
 		got, err := src.ProfileReferences(ctx)
-		if err != nil {
+		switch {
+		case errors.Is(err, ErrNoScheduleTable):
+			refs.absent = append(refs.absent, src.Describe())
+			got = nil
+		case err != nil:
 			return References{}, &ReferencesError{Source: src.Describe(), Err: err}
 		}
 		for name, by := range got {

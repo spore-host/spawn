@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A self-hosted reaper in an account with no `spawn-schedules` table
+  runs its instance-role and schedule-params sweeps again** (#1795). In an
+  account that has never run `spawn schedule create`, the table doesn't
+  exist. The reaper read DynamoDB's `ResourceNotFoundException` as an
+  unreadable table, so it skipped both sweeps on every run and counted
+  `Errors:2` each time. The account's `spawn-instance-*` roles were never
+  deleted, even with `REAPER_INSTANCE_ROLES=reap`. Now:
+  - A table that doesn't exist holds no schedule, so it names no role and
+    no params object. Both sweeps run. Each logs one line saying the table
+    doesn't exist, and neither counts it in `errors` or as unreadable. Only
+    the typed `ResourceNotFoundException` on the scan's first page means
+    this. Any other failure still blocks both sweeps, as before:
+    AccessDenied, throttling, a network error, or a not-found on a later
+    page (a partial scan).
+  - The schedule-params sweep doesn't read the table when there are no
+    params to decide: no `spawn-schedules-*` bucket, or only empty ones. If
+    the buckets can't be listed, it still deletes nothing.
+  - `spawn cleanup --instance-roles`, `spawn cleanup --schedule-params` and
+    `spawn teardown` read the schedules the same way. They print a note
+    where they used to refuse.
+  - A role a schedule names is not exposed by this. `spawn schedule create`
+    doesn't create the table. It writes the schedule's record last, and if
+    that write fails it deletes the EventBridge schedule and the params. So
+    no schedule exists while the table is missing. A schedule created after
+    the reaper reads the table is the same case as one created after it
+    reads an empty table. For params, the 30-day margin still keeps those a
+    create has just uploaded.
+  - No IAM, template or environment change. A reaper gets the fix with its
+    next deploy.
+
 ### Security
 
 - **The release's docs dispatch uses a GitHub App token, not a PAT**

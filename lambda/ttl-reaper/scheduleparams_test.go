@@ -119,6 +119,10 @@ func TestScheduleParamsUnreadableTableDeletesNothing(t *testing.T) {
 		{"throttled", errors.New("throttled"), false, 1},
 		{"a later page", errors.New("throttled"), true, 1},
 		{"denied", &smithy.GenericAPIError{Code: "AccessDeniedException"}, false, 0},
+		// #1795: only DynamoDB's typed not-found on the first page is a
+		// missing table; on a later page it is a partial scan.
+		{"not found on a later page", schedulesweeptest.NoTable(), true, 1},
+		{"not found, as text", errors.New("ResourceNotFoundException: Requested resource not found"), false, 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r, s := paramsReaper(scheduleParamsReap, false)
@@ -135,5 +139,74 @@ func TestScheduleParamsUnreadableTableDeletesNothing(t *testing.T) {
 				t.Errorf("no log line says nothing was deleted:\n%s", out)
 			}
 		})
+	}
+}
+
+// Gate (#1795): a schedules table that does not exist holds no record, so no
+// record names any params object. The sweep runs, deletes what the shared
+// scenario says it deletes with no table, logs one line saying why, and
+// counts nothing as unreadable or as an error.
+func TestScheduleParamsSweepRunsWithoutASchedulesTable(t *testing.T) {
+	r, s := paramsReaper(scheduleParamsReap, false)
+	s.DB.Err = schedulesweeptest.NoTable()
+	var sum Summary
+	out := captureLogs(func() { sum, _ = r.run(context.Background()) })
+	if got := sortedCopy(s.S3.Deleted); strings.Join(got, ",") != strings.Join(schedulesweeptest.WantDeletedWithoutTable, ",") {
+		t.Errorf("reap deleted %v, want %v\n%s", got, schedulesweeptest.WantDeletedWithoutTable, out)
+	}
+	if sum.ScheduleParamsUnreadable != 0 || sum.Errors != 0 {
+		t.Errorf("unreadable/errors = %d/%d, want 0/0\n%s", sum.ScheduleParamsUnreadable, sum.Errors, out)
+	}
+	if n := strings.Count(out, "does not exist in us-east-1, so no schedule names a params object"); n != 1 {
+		t.Errorf("%d log lines say the table does not exist, want 1:\n%s", n, out)
+	}
+}
+
+// Gate (#1795): with no spawn-schedules-* bucket there is nothing to sweep, so
+// the table is not read: neither a missing nor an unreadable one costs the run
+// an error.
+func TestScheduleParamsWithNoBucketsReadsNoTable(t *testing.T) {
+	for name, dbErr := range map[string]error{
+		"no table":     schedulesweeptest.NoTable(),
+		"denied table": &smithy.GenericAPIError{Code: "AccessDeniedException"},
+		"throttled":    errors.New("throttled"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, s := paramsReaper(scheduleParamsReap, false)
+			s.S3.Buckets = map[string]string{}
+			s.DB.Err = dbErr
+			var sum Summary
+			out := captureLogs(func() { sum, _ = r.run(context.Background()) })
+			if s.DB.Scans != 0 {
+				t.Errorf("read the table %d time(s) with no bucket to sweep", s.DB.Scans)
+			}
+			if sum.ScheduleParamsUnreadable != 0 || sum.Errors != 0 || sum.ScheduleParamsScanned != 0 {
+				t.Errorf("unreadable/errors/scanned = %d/%d/%d, want 0/0/0\n%s",
+					sum.ScheduleParamsUnreadable, sum.Errors, sum.ScheduleParamsScanned, out)
+			}
+			if strings.Contains(out, "schedule-params:") {
+				t.Errorf("logged about a sweep with nothing to sweep:\n%s", out)
+			}
+		})
+	}
+}
+
+// Gate (#1795): a bucket listing that fails still blocks the sweep. Nothing is
+// deleted, the table is not read, and the run is counted unreadable (and in
+// Errors: the failure is operational).
+func TestScheduleParamsFailedBucketListingDeletesNothing(t *testing.T) {
+	r, s := paramsReaper(scheduleParamsReap, false)
+	s.S3.ListErr = errors.New("SlowDown")
+	s.DB.Err = schedulesweeptest.NoTable()
+	var sum Summary
+	out := captureLogs(func() { sum, _ = r.run(context.Background()) })
+	if len(s.S3.Deleted) != 0 || s.DB.Scans != 0 {
+		t.Errorf("deleted %v after %d scan(s) without the bucket list", s.S3.Deleted, s.DB.Scans)
+	}
+	if sum.ScheduleParamsUnreadable != 1 || sum.Errors != 1 {
+		t.Errorf("unreadable/errors = %d/%d, want 1/1\n%s", sum.ScheduleParamsUnreadable, sum.Errors, out)
+	}
+	if !strings.Contains(out, "could not list the schedules buckets") {
+		t.Errorf("no log line says the buckets could not be listed:\n%s", out)
 	}
 }

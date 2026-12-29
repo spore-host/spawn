@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net"
 	"regexp"
 	"strings"
 	"testing"
@@ -113,6 +114,13 @@ func TestInstanceRoleSweepFailsClosedOnUnreadableSchedules(t *testing.T) {
 		{"throttled", func(s *instanceroletest.Scenario) {
 			s.Schedules.Err = errors.New("ProvisionedThroughputExceededException")
 		}, true},
+		// #1795: only DynamoDB's typed not-found is a missing table.
+		{"not found, as text", func(s *instanceroletest.Scenario) {
+			s.Schedules.Err = errors.New("ResourceNotFoundException: Requested resource not found")
+		}, true},
+		{"network", func(s *instanceroletest.Scenario) {
+			s.Schedules.Err = &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+		}, true},
 		{"missing params object", func(s *instanceroletest.Scenario) {
 			for k := range s.Schedules.Objects {
 				if strings.Contains(k, "sched-row") {
@@ -154,5 +162,30 @@ func TestInstanceRoleSweepWithoutReferenceSourcesDeletesNothing(t *testing.T) {
 	captureLogs(func() { sum, _ = r.run(context.Background()) })
 	if len(s.IAM.Deleted) != 0 || sum.InstanceRolesReferencesUnreadable != 1 {
 		t.Errorf("deleted %q with no reference sources (unreadable=%d)", s.IAM.Deleted, sum.InstanceRolesReferencesUnreadable)
+	}
+}
+
+// Gate (#1795): a schedules table that does not exist is not unreadable: it
+// holds no schedule, so no schedule names a role. The sweep runs (a self-hosted
+// reaper in an account that never ran `spawn schedule create` used to skip it
+// every run, with Errors:2), deletes what nothing else keeps, still keeps the
+// role an instance holds, logs one line saying why no role is referenced, and
+// counts nothing as unreadable or as an error.
+func TestInstanceRoleSweepRunsWithoutASchedulesTable(t *testing.T) {
+	r, s := scenarioReaper(instanceRolesReap)
+	s.Schedules.Err = instanceroletest.NoScheduleTable()
+	var sum Summary
+	out := captureLogs(func() { sum, _ = r.run(context.Background()) })
+	if got, want := instanceroletest.Joined(s.IAM.DeletedSorted()), instanceroletest.Joined(instanceroletest.WantDeletedWithoutSchedules); got != want {
+		t.Errorf("reap deleted %s, want %s\n%s", got, want, out)
+	}
+	if sum.InstanceRolesReferencesUnreadable != 0 || sum.Errors != 0 {
+		t.Errorf("references_unreadable/errors = %d/%d, want 0/0\n%s", sum.InstanceRolesReferencesUnreadable, sum.Errors, out)
+	}
+	if n := strings.Count(out, "the table does not exist, so no schedule names a role"); n != 1 {
+		t.Errorf("%d log lines say the table does not exist, want 1:\n%s", n, out)
+	}
+	if strings.Contains(out, "instance-roles: acct: not swept") {
+		t.Errorf("a log line says the sweep did not run:\n%s", out)
 	}
 }

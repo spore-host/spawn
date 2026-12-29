@@ -69,15 +69,51 @@ func TestCleanupScheduleParams(t *testing.T) {
 	}
 }
 
-// An unreadable schedules table: the command fails and deletes nothing.
-func TestCleanupScheduleParamsRefusesWithoutTheTable(t *testing.T) {
-	s := schedulesweeptest.New()
-	s.DB.Err = errors.New("ResourceNotFoundException")
-	out, err := runScheduleParamsCleanup(t, s, false)
-	if err == nil || !strings.Contains(err.Error(), "no schedule params were deleted") {
-		t.Errorf("err = %v, want a refusal\n%s", err, out)
+// An unreadable schedules table: the command fails and deletes nothing. Only
+// DynamoDB's typed not-found on the first page is a missing table (#1795):
+// the words alone, AccessDenied, or a not-found part-way through the scan are
+// not.
+func TestCleanupScheduleParamsRefusesOnAnUnreadableTable(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		err   error
+		later bool
+	}{
+		{"not found, as text", errors.New("ResourceNotFoundException"), false},
+		{"access denied", errors.New("AccessDeniedException: not authorized to perform dynamodb:Scan"), false},
+		{"not found on a later page", schedulesweeptest.NoTable(), true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := schedulesweeptest.New()
+			s.DB.Err, s.DB.ErrAfterFirstPage = c.err, c.later
+			out, err := runScheduleParamsCleanup(t, s, false)
+			if err == nil || !strings.Contains(err.Error(), "no schedule params were deleted") {
+				t.Errorf("err = %v, want a refusal\n%s", err, out)
+			}
+			if len(s.S3.Deleted) != 0 {
+				t.Errorf("deleted %v with the table unreadable", s.S3.Deleted)
+			}
+		})
 	}
-	if len(s.S3.Deleted) != 0 {
-		t.Errorf("deleted %v with the table unreadable", s.S3.Deleted)
+}
+
+// Gate (#1795): a schedules table that does not exist holds no record, so the
+// CLI sweeps, deleting what the reaper deletes on the same scenario
+// (TestScheduleParamsSweepRunsWithoutASchedulesTable), and notes once that
+// the table is not there.
+func TestCleanupScheduleParamsRunsWithoutASchedulesTable(t *testing.T) {
+	s := schedulesweeptest.New()
+	s.DB.Err = schedulesweeptest.NoTable()
+	out, err := runScheduleParamsCleanup(t, s, false)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	got := append([]string(nil), s.S3.Deleted...)
+	sort.Strings(got)
+	if strings.Join(got, ",") != strings.Join(schedulesweeptest.WantDeletedWithoutTable, ",") {
+		t.Errorf("deleted %v, want %v\n%s", got, schedulesweeptest.WantDeletedWithoutTable, out)
+	}
+	if n := strings.Count(out, "does not exist in us-east-1, so no schedule names a params object"); n != 1 {
+		t.Errorf("%d notes that the table does not exist, want 1:\n%s", n, out)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,6 +16,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	dynamodbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	awsscheduler "github.com/aws/aws-sdk-go-v2/service/scheduler"
+	schedulertypes "github.com/aws/aws-sdk-go-v2/service/scheduler/types"
+	"github.com/aws/smithy-go"
 	"github.com/spore-host/spawn/pkg/scheduler"
 	"github.com/spore-host/spawn/pkg/staging"
 	"github.com/spore-host/spawn/pkg/testutil"
@@ -223,10 +228,11 @@ func TestDisablingAScheduleReleasesItsRole(t *testing.T) {
 	}
 }
 
-// Gate (#1378): an enabled schedule whose params object is missing, or a
-// schedules table that is not there, makes the whole collection fail, so no
-// role is deleted; the error names the schedule. A paused schedule's missing
-// params do not matter: nothing would launch from them.
+// Gate (#1378): an enabled schedule whose params object is missing makes the
+// whole collection fail, so no role is deleted; the error names the schedule.
+// A paused schedule's missing params do not matter: nothing would launch from
+// them. (A schedules table that is not there is not a failure: #1795,
+// TestMissingScheduleTableIsNoSchedules.)
 func TestScheduleReferencesFailClosedOnSubstrate(t *testing.T) {
 	t.Run("missing params object", func(t *testing.T) {
 		e := newSchedEnv(t, true)
@@ -249,14 +255,110 @@ func TestScheduleReferencesFailClosedOnSubstrate(t *testing.T) {
 			t.Errorf("paused schedule with no params: deleted %q, err %v; want the idle role deleted", deleted, err)
 		}
 	})
-	t.Run("no schedules table", func(t *testing.T) {
-		e := newSchedEnv(t, false)
-		_, _, err := e.sweep("spawn-instance-idle")
-		var re *ReferencesError
-		if !errors.As(err, &re) {
-			t.Errorf("a missing schedules table gave %v, want a ReferencesError", err)
+}
+
+// Gate (#1795): on real DynamoDB, a schedules table that does not exist is
+// read in full and names nothing: the collection succeeds, says the table is
+// absent, and the sweep deletes an idle role, as an empty table lets it.
+// Before, every account that had never run `spawn schedule create` kept its
+// roles forever.
+func TestMissingScheduleTableIsNoSchedules(t *testing.T) {
+	e := newSchedEnv(t, false)
+	refs, err := CollectReferences(context.Background(), e.source)
+	if err != nil {
+		t.Fatalf("a missing schedules table gave %v, want no schedules", err)
+	}
+	if got, want := strings.Join(refs.Absent(), ","), e.source.Describe(); got != want {
+		t.Errorf("Absent() = %q, want %q", got, want)
+	}
+	if got := strings.Join(refs.Sources(), ","); got != e.source.Describe() {
+		t.Errorf("Sources() = %q, want the schedules counted as read", got)
+	}
+	_, deleted, err := e.sweep("spawn-instance-idle")
+	if err != nil || strings.Join(deleted, ",") != "spawn-instance-idle" {
+		t.Errorf("deleted %q, err %v; want the idle role deleted", deleted, err)
+	}
+}
+
+// Gate (#1795): the race. A "not found" read can only be wrong if a schedule
+// naming a role exists while its table does not, and none can. On real
+// DynamoDB and EventBridge Scheduler: `spawn schedule create`'s write of the
+// record into a missing table fails with the same typed not-found the sweep
+// reads, and CreateSchedule then removes the EventBridge schedule and the
+// params it made, so nothing is left that could fire (scheduler-handler
+// launches only from a record). A read of the missing table at that moment
+// is the truth: no schedule names the role. Once the table exists and the
+// schedule is created, the next read keeps the role.
+func TestNoScheduleNamesARoleWhileItsTableIsMissing(t *testing.T) {
+	const role = "spawn-instance-weekly"
+	ctx := context.Background()
+	e := newSchedEnv(t, false)
+	sched := scheduler.NewClient(e.env.AWSConfig,
+		"arn:aws:lambda:us-east-1:"+schedAccount+":function:scheduler-handler",
+		"arn:aws:iam::"+schedAccount+":role/scheduler-role", schedAccount)
+	eb := awsscheduler.NewFromConfig(e.env.AWSConfig)
+	s3c := s3.NewFromConfig(e.env.AWSConfig)
+
+	create := func(id string) (*scheduler.ScheduleRecord, error) {
+		b, err := json.Marshal(params(role))
+		if err != nil {
+			t.Fatal(err)
 		}
-	})
+		p := filepath.Join(t.TempDir(), "params.json")
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		bucket, key, _, _, err := e.stage.UploadScheduleParams(ctx, p, id, "us-east-1")
+		if err != nil {
+			t.Fatalf("upload params: %v", err)
+		}
+		rec := &scheduler.ScheduleRecord{
+			ScheduleID: id, UserID: schedAccount, ScheduleName: id,
+			ScheduleExpression: "cron(0 2 ? * 1 *)", ScheduleType: string(scheduler.ScheduleTypeRecurring), Timezone: "UTC",
+			Region: "us-east-1", AWSAccountID: "111122223333", Status: string(scheduler.ScheduleStatusActive),
+			S3ParamsBucket: bucket, S3ParamsKey: key,
+		}
+		_, err = sched.CreateSchedule(ctx, rec)
+		return rec, err
+	}
+
+	// No table: the create fails on the record, and leaves nothing behind.
+	rec, err := create("sched-20261229-010101")
+	var nf *dynamodbtypes.ResourceNotFoundException
+	if !errors.As(err, &nf) {
+		t.Fatalf("CreateSchedule with no table: %v, want DynamoDB's ResourceNotFoundException", err)
+	}
+	_, err = eb.GetSchedule(ctx, &awsscheduler.GetScheduleInput{Name: aws.String(rec.ScheduleID)})
+	var ebnf *schedulertypes.ResourceNotFoundException
+	if !errors.As(err, &ebnf) {
+		t.Errorf("the failed create left its EventBridge schedule (GetSchedule: %v): it could fire", err)
+	}
+	if _, err := s3c.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(rec.S3ParamsBucket), Key: aws.String(rec.S3ParamsKey)}); err == nil {
+		t.Errorf("the failed create left its params s3://%s/%s", rec.S3ParamsBucket, rec.S3ParamsKey)
+	}
+	refs, err := CollectReferences(ctx, e.source)
+	if err != nil || len(refs.Absent()) != 1 || refs.For(role) != nil {
+		t.Fatalf("read after the failed create: refs for %s %v, absent %v, err %v; want the table absent and no reference",
+			role, refs.For(role), refs.Absent(), err)
+	}
+
+	// The table is created (scripts/setup-schedules-dynamodb.sh), then the
+	// schedule: the next read sees it, and keeps the role.
+	if _, err := e.db.CreateTable(ctx, &dynamodb.CreateTableInput{
+		TableName:            aws.String(scheduler.TableName),
+		BillingMode:          dynamodbtypes.BillingModePayPerRequest,
+		AttributeDefinitions: []dynamodbtypes.AttributeDefinition{{AttributeName: aws.String("schedule_id"), AttributeType: dynamodbtypes.ScalarAttributeTypeS}},
+		KeySchema:            []dynamodbtypes.KeySchemaElement{{AttributeName: aws.String("schedule_id"), KeyType: dynamodbtypes.KeyTypeHash}},
+	}); err != nil {
+		t.Fatalf("create schedules table: %v", err)
+	}
+	if _, err := create("sched-20261229-020202"); err != nil {
+		t.Fatalf("CreateSchedule with the table: %v", err)
+	}
+	kept, deleted, err := e.sweep(role)
+	if err != nil || len(deleted) != 0 || kept[role] != "referenced by schedule sched-20261229-020202" {
+		t.Errorf("after the table and schedule exist: deleted %q, kept %v, err %v; want %s kept as referenced", deleted, kept, err, role)
+	}
 }
 
 // scripted is a ScheduleScanner returning pages, then failing with err.
@@ -283,7 +385,11 @@ func (s *scripted) Scan(_ context.Context, in *dynamodb.ScanInput, _ ...func(*dy
 }
 
 // Gate (#1378): AccessDenied on the table, or a failure on a later page, is a
-// failed collection, never the schedules read so far.
+// failed collection, never the schedules read so far. So is a not-found
+// that is not the first page's typed ResourceNotFoundException (#1795): the
+// table gone part-way through a scan is a partial read, and the words alone,
+// in a string or a generic API error, are not DynamoDB saying the table does
+// not exist.
 func TestScheduleReferencesFailClosedOnScanErrors(t *testing.T) {
 	paused, err := attributevalue.MarshalMap(scheduler.ScheduleRecord{ScheduleID: "sched-p", Status: "paused"})
 	if err != nil {
@@ -293,19 +399,59 @@ func TestScheduleReferencesFailClosedOnScanErrors(t *testing.T) {
 		return &ScheduleSource{DB: s, Table: scheduler.TableName, Now: time.Now,
 			Params: func(string) ScheduleParamsGetter { t.Fatal("read params of a paused schedule"); return nil }}
 	}
+	notFound := &dynamodbtypes.ResourceNotFoundException{Message: aws.String("Requested resource not found")}
 	for name, s := range map[string]*scripted{
-		"access denied":   {err: errors.New("AccessDeniedException: not authorized to perform dynamodb:Scan")},
-		"second page":     {pages: [][]map[string]dynamodbtypes.AttributeValue{{paused}}, err: errors.New("ProvisionedThroughputExceededException")},
-		"undecodable row": {pages: [][]map[string]dynamodbtypes.AttributeValue{{{"schedule_id": &dynamodbtypes.AttributeValueMemberN{Value: "1"}, "created_at": &dynamodbtypes.AttributeValueMemberBOOL{Value: true}}}}},
+		"access denied":           {err: errors.New("AccessDeniedException: not authorized to perform dynamodb:Scan")},
+		"access denied (typed)":   {err: &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "not authorized to perform dynamodb:Scan"}},
+		"second page":             {pages: [][]map[string]dynamodbtypes.AttributeValue{{paused}}, err: errors.New("ProvisionedThroughputExceededException")},
+		"undecodable row":         {pages: [][]map[string]dynamodbtypes.AttributeValue{{{"schedule_id": &dynamodbtypes.AttributeValueMemberN{Value: "1"}, "created_at": &dynamodbtypes.AttributeValueMemberBOOL{Value: true}}}}},
+		"not found on page two":   {pages: [][]map[string]dynamodbtypes.AttributeValue{{paused}}, err: notFound},
+		"not found, as text":      {err: errors.New("ResourceNotFoundException: Requested resource not found")},
+		"not found, generic code": {err: &smithy.GenericAPIError{Code: "ResourceNotFoundException", Message: "Requested resource not found"}},
+		"network":                 {err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := CollectReferences(context.Background(), src(s)); err == nil {
-				t.Errorf("%s: collected references anyway", name)
+			_, err := CollectReferences(context.Background(), src(s))
+			var re *ReferencesError
+			if !errors.As(err, &re) {
+				t.Errorf("%s: collected references anyway (err %v)", name, err)
+			}
+			if errors.Is(err, ErrNoScheduleTable) {
+				t.Errorf("%s: read as a missing table: %v", name, err)
 			}
 		})
 	}
 	ok := &scripted{pages: [][]map[string]dynamodbtypes.AttributeValue{{paused}, {paused}}}
 	if _, err := CollectReferences(context.Background(), src(ok)); err != nil || ok.calls != 2 {
 		t.Errorf("two clean pages: err %v after %d scans, want nil after 2", err, ok.calls)
+	}
+}
+
+// Gate (#1795): DynamoDB's typed ResourceNotFoundException on the first page,
+// before any record was read, is a table that does not exist. ScanSchedules
+// says so (ErrNoScheduleTable, still an error to a caller that does not ask),
+// and CollectReferences counts the source as read, naming nothing, and lists
+// it in Absent.
+func TestScheduleTableNotFoundIsNoSchedules(t *testing.T) {
+	notFound := &dynamodbtypes.ResourceNotFoundException{Message: aws.String("Requested resource not found")}
+	s := &scripted{err: notFound}
+	if recs, err := ScanSchedules(context.Background(), s, scheduler.TableName); !errors.Is(err, ErrNoScheduleTable) || recs != nil {
+		t.Fatalf("ScanSchedules = %v, %v; want ErrNoScheduleTable and no records", recs, err)
+	}
+	src := &ScheduleSource{DB: &scripted{err: notFound}, Table: scheduler.TableName, Now: time.Now,
+		Params: func(string) ScheduleParamsGetter { t.Fatal("read params with no table"); return nil }}
+	refs, err := CollectReferences(context.Background(), src)
+	if err != nil {
+		t.Fatalf("a missing table failed the collection: %v", err)
+	}
+	if got := strings.Join(refs.Absent(), ","); got != src.Describe() {
+		t.Errorf("Absent() = %q, want %q", got, src.Describe())
+	}
+	if refs.For("spawn-instance-x") != nil {
+		t.Errorf("a missing table names %v", refs.For("spawn-instance-x"))
+	}
+	// Collected, so Sweep runs on it rather than refusing.
+	if _, err := Sweep(context.Background(), &fakeIAM{roles: map[string]*fakeRole{}}, map[string]bool{}, refs, time.Now(), false); err != nil {
+		t.Errorf("Sweep refused references from a missing table: %v", err)
 	}
 }

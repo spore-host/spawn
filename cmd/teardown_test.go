@@ -26,6 +26,7 @@ import (
 	"github.com/spore-host/spawn/pkg/egressproxy/deploy"
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
 	"github.com/spore-host/spawn/pkg/instancerole"
+	"github.com/spore-host/spawn/pkg/instancerole/instanceroletest"
 	"github.com/spore-host/spawn/pkg/poolqueue"
 	"github.com/spore-host/spawn/pkg/teardown"
 )
@@ -593,5 +594,47 @@ func TestTeardownHelpsInUseListIsRefused(t *testing.T) {
 		if !named[item] {
 			t.Errorf("the help no longer names %q among what is in use", item)
 		}
+	}
+}
+
+// Gate (#1795): `spawn teardown` reads the schedules through the source
+// `spawn cleanup --instance-roles` and the reaper use. A schedules table that
+// does not exist leaves the references collected and naming nothing, with a
+// note, so pkg/teardown's re-decision of a per-task role (instancerole.Inspect)
+// may delete it. Any other failure, the words "not found" alone included,
+// leaves them uncollected, and Inspect refuses every per-task role.
+func TestTeardownRoleReferencesWithoutASchedulesTable(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		name       string
+		err        error
+		wantNote   string
+		wantDelete bool
+		wantReason string
+		wantRefuse bool
+	}{
+		{name: "table present", wantReason: "referenced by schedule sched-defaults"},
+		{name: "no table", err: instanceroletest.NoScheduleTable(), wantNote: "the table does not exist, so no schedule names a spawn-instance-* role", wantDelete: true},
+		{name: "access denied", err: errors.New("AccessDeniedException: not authorized to perform dynamodb:Scan"), wantNote: "could not be read", wantRefuse: true},
+		{name: "not found, as text", err: errors.New("ResourceNotFoundException: Requested resource not found"), wantNote: "could not be read", wantRefuse: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := instanceroletest.New()
+			s.Schedules.Err = c.err
+			refs, note := collectTeardownRoleReferences(ctx, s.Source())
+			if (c.wantNote == "") != (note == "") || !strings.Contains(note, c.wantNote) {
+				t.Errorf("note %q, want one containing %q", note, c.wantNote)
+			}
+			d, _, err := instancerole.Inspect(ctx, s.IAM, instanceroletest.RoleDefaults, map[string]bool{}, refs, s.Now, instancerole.Options{})
+			if c.wantRefuse {
+				if !errors.Is(err, instancerole.ErrReferencesNotCollected) {
+					t.Errorf("Inspect err %v, want ErrReferencesNotCollected", err)
+				}
+				return
+			}
+			if err != nil || d.Delete != c.wantDelete || (c.wantReason != "" && d.Reason != c.wantReason) {
+				t.Errorf("Inspect = delete %v %q, err %v; want delete %v %q", d.Delete, d.Reason, err, c.wantDelete, c.wantReason)
+			}
+		})
 	}
 }
