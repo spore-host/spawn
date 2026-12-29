@@ -32,7 +32,10 @@ import (
 // with instancerole.NewScheduleSource, the same source `spawn cleanup
 // --instance-roles` uses). If they cannot be read completely, no role in any
 // account is deleted that run, and the account is counted in
-// instance_roles_references_unreadable.
+// instance_roles_references_unreadable. A schedules table that does not exist
+// is not unreadable (#1795): it holds no schedule, so no schedule names a
+// role. The sweep runs, logging that once for the account, and nothing is
+// counted.
 const (
 	instanceRolesOff    = reaperconfig.ModeOff
 	instanceRolesReport = reaperconfig.ModeReport
@@ -129,6 +132,9 @@ func (r *reaper) reapInstanceRolesAccount(ctx context.Context, acct account, now
 			sum.Errors++
 		}
 		return
+	}
+	for _, src := range refs.Absent() {
+		log.Printf("instance-roles: %s: read %s: the table does not exist, so no schedule names a role", acct.label, src)
 	}
 
 	res, err := instancerole.Sweep(ctx, acct.iamFor(), inUse, refs, now, reap)

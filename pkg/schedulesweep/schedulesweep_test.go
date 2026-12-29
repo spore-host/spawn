@@ -17,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
+	"github.com/aws/smithy-go"
 	"github.com/spore-host/spawn/pkg/scheduler"
 	"github.com/spore-host/spawn/pkg/schedulesweep"
 	"github.com/spore-host/spawn/pkg/schedulesweep/schedulesweeptest"
@@ -153,23 +154,150 @@ func TestSweepScenario(t *testing.T) {
 }
 
 // Fail closed: a table that cannot be read completely, on the first page or
-// a later one, deletes nothing at all.
+// a later one, deletes nothing at all. That includes a not-found that is not
+// the first page's typed ResourceNotFoundException (#1795): the table gone
+// part-way through is a partial scan, and the words alone are not DynamoDB
+// saying there is no table.
 func TestUnreadableTableDeletesNothing(t *testing.T) {
-	for _, later := range []bool{false, true} {
+	for _, c := range []struct {
+		name  string
+		err   error
+		later bool
+	}{
+		{"throttled", errors.New("ProvisionedThroughputExceededException"), false},
+		{"throttled on a later page", errors.New("ProvisionedThroughputExceededException"), true},
+		{"access denied", &smithy.GenericAPIError{Code: "AccessDeniedException"}, false},
+		{"not found on a later page", schedulesweeptest.NoTable(), true},
+		{"not found, as text", errors.New("ResourceNotFoundException: Requested resource not found"), false},
+		{"not found, generic code", &smithy.GenericAPIError{Code: "ResourceNotFoundException"}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := schedulesweeptest.New()
+			s.DB.Err, s.DB.ErrAfterFirstPage = c.err, c.later
+			res, err := schedulesweep.Sweep(context.Background(), s.Clients(),
+				schedulesweep.Options{Account: schedulesweeptest.Account, Now: s.Now, Delete: true})
+			if !errors.Is(err, schedulesweep.ErrTableUnreadable) || res.NoTable {
+				t.Errorf("err = %v, NoTable %v; want ErrTableUnreadable", err, res.NoTable)
+			}
+			if len(s.S3.Deleted) != 0 {
+				t.Errorf("deleted %v with the table unreadable", s.S3.Deleted)
+			}
+			if c.later && s.DB.Scans < 2 {
+				t.Errorf("the scan never reached the failing page (%d scans)", s.DB.Scans)
+			}
+		})
+	}
+}
+
+// Gate (#1795): a schedules table that does not exist (the first page's
+// typed ResourceNotFoundException) holds no record. The sweep runs and says
+// so: what a record named before goes too, if old and tagged as params, and
+// everything kept for its age, tags or bucket is still kept.
+func TestMissingTableSweepsAsNoRecords(t *testing.T) {
+	s := schedulesweeptest.New()
+	s.DB.Err = schedulesweeptest.NoTable()
+	res, err := schedulesweep.Sweep(context.Background(), s.Clients(),
+		schedulesweep.Options{Account: schedulesweeptest.Account, Now: s.Now, Delete: true})
+	if err != nil || !res.NoTable {
+		t.Fatalf("err = %v, NoTable %v; want no error and NoTable", err, res.NoTable)
+	}
+	got := append([]string(nil), s.S3.Deleted...)
+	sort.Strings(got)
+	if strings.Join(got, ",") != strings.Join(schedulesweeptest.WantDeletedWithoutTable, ",") {
+		t.Errorf("deleted %v, want %v", got, schedulesweeptest.WantDeletedWithoutTable)
+	}
+	if d, _ := decisionFor(res, schedulesweeptest.Young); d.Reason != schedulesweep.KeepYoung {
+		t.Errorf("young params kept for %q, want %q", d.Reason, schedulesweep.KeepYoung)
+	}
+}
+
+// Gate (#1795): with no params object listed there is nothing to decide, so
+// the table is not read at all: an account with no spawn-schedules-* bucket
+// (the reaper's own, when it has never run `spawn schedule create`), one with
+// only a bucket spawn does not name, or one with only empty buckets. A table
+// that would fail is never asked.
+func TestNoParamsReadsNoTable(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		buckets map[string]string
+	}{
+		{"no buckets", map[string]string{}},
+		{"only a foreign bucket", map[string]string{schedulesweeptest.ForeignBucket: schedulesweeptest.Region}},
+		{"empty buckets", map[string]string{schedulesweeptest.SharedBucket: schedulesweeptest.Region}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := schedulesweeptest.New()
+			s.S3.Buckets = c.buckets
+			if c.name != "only a foreign bucket" {
+				s.S3.Objects = map[string]*schedulesweeptest.Object{}
+			}
+			s.DB.Err = &smithy.GenericAPIError{Code: "AccessDeniedException"}
+			res, err := schedulesweep.Sweep(context.Background(), s.Clients(),
+				schedulesweep.Options{Account: schedulesweeptest.Account, Now: s.Now, Delete: true})
+			if err != nil {
+				t.Fatalf("err = %v, want nothing to sweep", err)
+			}
+			if s.DB.Scans != 0 {
+				t.Errorf("read the table %d time(s) with nothing to decide", s.DB.Scans)
+			}
+			if len(s.S3.Deleted) != 0 || len(res.Objects) != 0 || res.NoTable {
+				t.Errorf("deleted %v, decided %d, NoTable %v; want nothing", s.S3.Deleted, len(res.Objects), res.NoTable)
+			}
+		})
+	}
+}
+
+// Gate (#1795): the shortcut above never hides a listing that failed. A
+// ListBuckets error is returned before the table is read, and nothing is
+// deleted. A bucket whose objects cannot be listed is reported in Errors and
+// nothing in it is deleted, whether or not another bucket is swept.
+func TestFailedBucketListingDeletesNothing(t *testing.T) {
+	t.Run("ListBuckets", func(t *testing.T) {
 		s := schedulesweeptest.New()
-		s.DB.Err, s.DB.ErrAfterFirstPage = errors.New("ProvisionedThroughputExceededException"), later
+		s.S3.ListErr = &smithy.GenericAPIError{Code: "SlowDown"}
+		s.DB.Err = schedulesweeptest.NoTable()
 		_, err := schedulesweep.Sweep(context.Background(), s.Clients(),
 			schedulesweep.Options{Account: schedulesweeptest.Account, Now: s.Now, Delete: true})
-		if !errors.Is(err, schedulesweep.ErrTableUnreadable) {
-			t.Errorf("later page %v: err = %v, want ErrTableUnreadable", later, err)
+		if err == nil || errors.Is(err, schedulesweep.ErrTableUnreadable) {
+			t.Errorf("err = %v, want the listing's failure", err)
 		}
-		if len(s.S3.Deleted) != 0 {
-			t.Errorf("later page %v: deleted %v with the table unreadable", later, s.S3.Deleted)
+		if len(s.S3.Deleted) != 0 || s.DB.Scans != 0 {
+			t.Errorf("deleted %v after %d scan(s) without the bucket list", s.S3.Deleted, s.DB.Scans)
 		}
-		if later && s.DB.Scans < 2 {
-			t.Errorf("the scan never reached the failing page (%d scans)", s.DB.Scans)
+	})
+	t.Run("one bucket's objects", func(t *testing.T) {
+		s := schedulesweeptest.New()
+		s.S3.ListObjectsErr = map[string]error{schedulesweeptest.SharedBucket: &smithy.GenericAPIError{Code: "SlowDown"}}
+		res, err := schedulesweep.Sweep(context.Background(), s.Clients(),
+			schedulesweep.Options{Account: schedulesweeptest.Account, Now: s.Now, Delete: true})
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
+		if len(res.Errors) != 1 || res.Errors[0].Bucket != schedulesweeptest.SharedBucket {
+			t.Errorf("Errors = %+v, want the shared bucket", res.Errors)
+		}
+		for _, k := range s.S3.Deleted {
+			if strings.HasPrefix(k, schedulesweeptest.SharedBucket+"/") {
+				t.Errorf("deleted %s from a bucket that could not be listed", k)
+			}
+		}
+		if _, _, _, _, failed := res.Count(); failed != 1 {
+			t.Errorf("failed = %d, want the unlisted bucket counted", failed)
+		}
+	})
+	t.Run("the only bucket's objects", func(t *testing.T) {
+		s := schedulesweeptest.New()
+		s.S3.Buckets = map[string]string{schedulesweeptest.SharedBucket: schedulesweeptest.Region}
+		s.S3.ListObjectsErr = map[string]error{schedulesweeptest.SharedBucket: &smithy.GenericAPIError{Code: "SlowDown"}}
+		res, err := schedulesweep.Sweep(context.Background(), s.Clients(),
+			schedulesweep.Options{Account: schedulesweeptest.Account, Now: s.Now, Delete: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Errors) != 1 || len(s.S3.Deleted) != 0 {
+			t.Errorf("Errors %+v, deleted %v; want the bucket reported and nothing deleted", res.Errors, s.S3.Deleted)
+		}
+	})
 }
 
 // An object whose tags cannot be read is kept, and counted as failed.
@@ -221,20 +349,26 @@ func newSubEnv(t *testing.T, withTable bool) *subEnv {
 		bucket: "spawn-schedules-us-east-1",
 	}
 	if withTable {
-		if _, err := e.db.CreateTable(ctx, &dynamodb.CreateTableInput{
-			TableName:            aws.String(scheduler.TableName),
-			AttributeDefinitions: []ddbtypes.AttributeDefinition{{AttributeName: aws.String("schedule_id"), AttributeType: ddbtypes.ScalarAttributeTypeS}},
-			KeySchema:            []ddbtypes.KeySchemaElement{{AttributeName: aws.String("schedule_id"), KeyType: ddbtypes.KeyTypeHash}},
-			BillingMode:          ddbtypes.BillingModePayPerRequest,
-		}); err != nil {
-			t.Fatalf("CreateTable: %v", err)
-		}
+		e.createTable()
 	}
 	e.clients = schedulesweep.Clients{
 		DB: e.db, Table: scheduler.TableName,
 		S3: func(string) schedulesweep.S3API { return e.s3 },
 	}
 	return e
+}
+
+// createTable creates the schedules table, as scripts/setup-schedules-dynamodb.sh does.
+func (e *subEnv) createTable() {
+	e.t.Helper()
+	if _, err := e.db.CreateTable(context.Background(), &dynamodb.CreateTableInput{
+		TableName:            aws.String(scheduler.TableName),
+		AttributeDefinitions: []ddbtypes.AttributeDefinition{{AttributeName: aws.String("schedule_id"), AttributeType: ddbtypes.ScalarAttributeTypeS}},
+		KeySchema:            []ddbtypes.KeySchemaElement{{AttributeName: aws.String("schedule_id"), KeyType: ddbtypes.KeyTypeHash}},
+		BillingMode:          ddbtypes.BillingModePayPerRequest,
+	}); err != nil {
+		e.t.Fatalf("CreateTable: %v", err)
+	}
 }
 
 // upload puts params (or a queue config) through pkg/staging, then applies
@@ -410,16 +544,47 @@ func TestSubstrateYoungOrphanIsKept(t *testing.T) {
 	}
 }
 
-// Gate (#1398): with no readable table, nothing is deleted.
-func TestSubstrateMissingTableDeletesNothing(t *testing.T) {
-	e := newSubEnv(t, false)
-	id := "sched-20260801-010101"
-	e.upload(id, false)
-	_, err := e.sweep(time.Now().Add(schedulesweep.Grace+24*time.Hour), true)
-	if !errors.Is(err, schedulesweep.ErrTableUnreadable) {
-		t.Errorf("err = %v, want ErrTableUnreadable", err)
-	}
-	if !e.exists(id) {
-		t.Error("deleted params with the table unreadable")
-	}
+// Gate (#1795, which replaces #1398's "a missing table deletes nothing"): on
+// real S3 and DynamoDB, a schedules table that does not exist holds no
+// record. The sweep is not refused: it says so (NoTable) and decides each
+// object as one no record names, so an old orphan goes. A schedule being
+// created at that moment is not exposed: its params, uploaded before its
+// record, are kept by the margin, and once its table and record exist the
+// record keeps them at any age.
+func TestSubstrateMissingTableIsNoRecords(t *testing.T) {
+	later := time.Now().Add(schedulesweep.Grace + 24*time.Hour)
+	t.Run("an old orphan goes", func(t *testing.T) {
+		e := newSubEnv(t, false)
+		id := "sched-20260801-010101"
+		e.upload(id, false)
+		res, err := e.sweep(later, true)
+		if err != nil || !res.NoTable {
+			t.Fatalf("NoTable %v, err %v; want NoTable and no error", res.NoTable, err)
+		}
+		if e.exists(id) {
+			d, _ := decisionFor(res, id)
+			t.Errorf("kept an orphan no table can name: %+v", d)
+		}
+	})
+	t.Run("a schedule being created is kept", func(t *testing.T) {
+		e := newSubEnv(t, false)
+		id := scheduler.GenerateScheduleID()
+		e.upload(id, false)
+		res, err := e.sweep(time.Now(), true)
+		if err != nil || !res.NoTable {
+			t.Fatalf("NoTable %v, err %v; want NoTable and no error", res.NoTable, err)
+		}
+		if d, _ := decisionFor(res, id); !e.exists(id) || d.Reason != schedulesweep.KeepYoung {
+			t.Errorf("params uploaded just now, no table yet: %+v; want kept as %q", d, schedulesweep.KeepYoung)
+		}
+		e.createTable()
+		e.putRecord(id)
+		res, err = e.sweep(later, true)
+		if err != nil || res.NoTable {
+			t.Fatalf("with the table: NoTable %v, err %v", res.NoTable, err)
+		}
+		if d, _ := decisionFor(res, id); !e.exists(id) || d.Reason != schedulesweep.KeepLive {
+			t.Errorf("params a record names: %+v; want kept as %q", d, schedulesweep.KeepLive)
+		}
+	})
 }

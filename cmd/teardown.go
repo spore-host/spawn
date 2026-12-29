@@ -230,13 +230,29 @@ func planComplete(body []byte) error {
 // references stay uncollected, and no per-task role or profile is deleted.
 func teardownRoleReferences(ctx context.Context) (instancerole.References, string) {
 	infraCfg, err := spawnconfig.LoadInfraAWSConfig(ctx, scheduler.TableRegion)
-	if err == nil {
-		var refs instancerole.References
-		if refs, err = instancerole.CollectReferences(ctx, instancerole.NewScheduleSource(infraCfg)); err == nil {
-			return refs, ""
-		}
+	if err != nil {
+		return instancerole.References{}, teardownRefsUnreadable(err)
 	}
-	return instancerole.References{}, fmt.Sprintf("the schedules that may name spawn-instance-* roles could not be read, so none of those roles "+
+	return collectTeardownRoleReferences(ctx, instancerole.NewScheduleSource(infraCfg))
+}
+
+// collectTeardownRoleReferences is teardownRoleReferences' read of src. A
+// schedules table that does not exist is read, and names no role (#1795):
+// the note says so.
+func collectTeardownRoleReferences(ctx context.Context, src instancerole.ReferenceSource) (instancerole.References, string) {
+	refs, err := instancerole.CollectReferences(ctx, src)
+	if err != nil {
+		return instancerole.References{}, teardownRefsUnreadable(err)
+	}
+	if abs := refs.Absent(); len(abs) > 0 {
+		return refs, fmt.Sprintf("read %s: the table does not exist, so no schedule names a spawn-instance-* role "+
+			"(if your schedules are in another account, set SPAWN_INFRA_PROFILE to its profile)", strings.Join(abs, ", "))
+	}
+	return refs, ""
+}
+
+func teardownRefsUnreadable(err error) string {
+	return fmt.Sprintf("the schedules that may name spawn-instance-* roles could not be read, so none of those roles "+
 		"or profiles is deleted (they are in spawn's infra account; set SPAWN_INFRA_PROFILE to its profile, or to \"\" if it is this account): %v", err)
 }
 

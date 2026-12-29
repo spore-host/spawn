@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/spore-host/spawn/pkg/reaperconfig"
+	"github.com/spore-host/spawn/pkg/scheduler"
 	"github.com/spore-host/spawn/pkg/schedulesweep"
 )
 
@@ -22,8 +23,11 @@ import (
 // in the reaper's OWN account, the infra account `spawn schedule create`
 // writes to, the same place the role sweep reads them from (#1378). So it
 // runs on the base credentials, and the member accounts' role is unchanged.
-// If the table cannot be read completely, nothing is deleted that run and the
-// run is counted in schedule_params_unreadable.
+// If the buckets cannot be listed or the table cannot be read completely,
+// nothing is deleted that run and the run is counted in
+// schedule_params_unreadable. Neither an account with no params to sweep (the
+// table is then not read) nor a table that does not exist (#1795) is that:
+// the second is logged once, and no record names any object.
 const (
 	scheduleParamsOff    = reaperconfig.ModeOff
 	scheduleParamsReport = reaperconfig.ModeReport
@@ -89,6 +93,10 @@ func (r *reaper) reapScheduleParams(ctx context.Context, now time.Time, sum *Sum
 		}
 		unreadable(what, err)
 		return
+	}
+	if res.NoTable {
+		log.Printf("schedule-params: the schedules table %s does not exist in %s, so no schedule names a params object",
+			r.schedParams.Table, scheduler.TableRegion)
 	}
 	for _, b := range res.Foreign {
 		log.Printf("schedule-params: kept bucket %s: not a name spawn gives a schedules bucket", b)

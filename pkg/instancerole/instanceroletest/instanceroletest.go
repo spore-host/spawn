@@ -60,7 +60,18 @@ var (
 		RoleDefaults: "referenced by schedule sched-defaults",
 		RoleRow:      "referenced by schedule sched-row",
 	}
+	// WantDeletedWithoutSchedules is WantDeleted when the schedules table
+	// does not exist (Schedules.Err is NoScheduleTable(), #1795): no schedule
+	// names any role, so the two WantReferenced keeps go too. RoleBusy, which
+	// an instance holds, is still kept. Sorted.
+	WantDeletedWithoutSchedules = []string{RoleDefaults, RoleEnded, RoleIdle, RolePaused, RoleRow}
 )
+
+// NoScheduleTable is the error DynamoDB gives a Scan of a table that does not
+// exist: the SDK's typed ResourceNotFoundException, with AWS's message.
+func NoScheduleTable() error {
+	return &dynamodbtypes.ResourceNotFoundException{Message: aws.String("Requested resource not found")}
+}
 
 // Scenario is the account.
 type Scenario struct {

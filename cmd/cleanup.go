@@ -698,6 +698,11 @@ func runCleanupInstanceRoles(ctx context.Context, cmd *cobra.Command, iamc insta
 	if err != nil {
 		return fmt.Errorf("no IAM role was deleted: %w", err)
 	}
+	for _, src := range refs.Absent() {
+		// Not an error (#1795): a table that is not there holds no schedule.
+		fmt.Fprintf(cmd.ErrOrStderr(), "note: read %s: the table does not exist, so no schedule names a role "+
+			"(if your schedules are in another account, set SPAWN_INFRA_PROFILE to its profile)\n", src)
+	}
 	// The CLI also sweeps pre-v0.147 spawn-pool-worker-<hash> pool roles
 	// (#1319), which the reaper's grants do not reach.
 	opts := instancerole.Options{LegacyPoolWorkers: true}
@@ -990,6 +995,11 @@ func runCleanupScheduleParams(ctx context.Context, cmd *cobra.Command, account s
 	preview, err := sweep(false)
 	if err != nil {
 		return err
+	}
+	if preview.NoTable {
+		// Not an error (#1795): a table that is not there holds no record.
+		fmt.Fprintf(errOut, "note: the schedules table %s does not exist in %s, so no schedule names a params object\n",
+			c.Table, scheduler.TableRegion)
 	}
 	report(preview)
 	would := 0

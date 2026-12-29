@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	dynamodbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/spore-host/spawn/pkg/scheduler"
 	"gopkg.in/yaml.v3"
@@ -47,10 +48,15 @@ type ScheduleParamsGetter interface {
 // itself names no profile.
 //
 // It fails, so nothing is deleted, on anything it cannot read completely: a
-// Scan error on any page (AccessDenied, a missing table, throttling), a record
-// it cannot decode, and, for a schedule that counts, a params object that is
-// missing, unreadable or undecodable. The schedule's ID is in the error, so an
-// operator can fix or cancel it.
+// Scan error on any page (AccessDenied, throttling, a table gone part-way
+// through), a record it cannot decode, and, for a schedule that counts, a
+// params object that is missing, unreadable or undecodable. The schedule's ID
+// is in the error, so an operator can fix or cancel it.
+//
+// A table that does not exist is not one of those (#1795): it holds no
+// schedule, so it names no profile. ProfileReferences returns ScanSchedules'
+// ErrNoScheduleTable for it, which CollectReferences counts as a source read
+// in full that names nothing (References.Absent).
 type ScheduleSource struct {
 	// DB scans Table. Table must be in the account and region the CLI writes
 	// schedules to (scheduler.TableRegion).
@@ -134,13 +140,32 @@ func (s *ScheduleSource) ProfileReferences(ctx context.Context) (map[string][]st
 	return refs, nil
 }
 
+// ErrNoScheduleTable is wrapped by ScanSchedules' error when the schedules
+// table does not exist (#1795): DynamoDB answered the first page of the Scan
+// with ResourceNotFoundException, before any record was read. That is
+// conclusive, not unreadable: no schedule is in a table that is not there.
+// `spawn schedule create` never creates the table (scripts/
+// setup-schedules-dynamodb.sh does) and writes a schedule's record last,
+// undoing its EventBridge schedule and params when that write fails
+// (scheduler.Client.CreateSchedule), and scheduler-handler launches only from
+// a record. So while the table is absent no schedule exists to launch with
+// anything, and the answer is the one an empty table gives.
+//
+// It is an error, not an empty answer, so that a caller that does not know
+// it fails closed. The two that do, CollectReferences and
+// pkg/schedulesweep, read it as "no schedules".
+var ErrNoScheduleTable = errors.New("the schedules table does not exist, so it holds no schedule")
+
 // ScanSchedules reads every record in table, sorted by schedule ID, with a
 // consistent read (a schedule written just before the call must be seen). It
 // fails on anything it cannot read completely: a Scan error on any page
-// (AccessDenied, a missing table, throttling), or a record it cannot decode
-// or that names no schedule ID. Callers that delete on the strength of what
-// is absent from the answer (pkg/schedulesweep) or present in it (the role
-// sweep) must treat an error as "nothing may be deleted".
+// (AccessDenied, throttling, a table gone after the first page), or a record
+// it cannot decode or that names no schedule ID. Callers that delete on the
+// strength of what is absent from the answer (pkg/schedulesweep) or present
+// in it (the role sweep) must treat an error as "nothing may be deleted",
+// except ErrNoScheduleTable: the table does not exist, and so holds no
+// schedule. Only a typed *types.ResourceNotFoundException on the first page
+// is that; the same words in any other error are not.
 func ScanSchedules(ctx context.Context, db ScheduleScanner, table string) ([]scheduler.ScheduleRecord, error) {
 	if db == nil || table == "" {
 		return nil, errors.New("schedule table is not configured")
@@ -150,8 +175,12 @@ func ScanSchedules(ctx context.Context, db ScheduleScanner, table string) ([]sch
 		TableName:      aws.String(table),
 		ConsistentRead: aws.Bool(true),
 	})
-	for p.HasMorePages() {
+	for first := true; p.HasMorePages(); first = false {
 		page, err := p.NextPage(ctx)
+		var nf *dynamodbtypes.ResourceNotFoundException
+		if first && errors.As(err, &nf) {
+			return nil, fmt.Errorf("%w: scan %s: %w", ErrNoScheduleTable, table, err)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("scan %s: %w", table, err)
 		}
