@@ -118,7 +118,7 @@ func (tt *tdTables) leaserNotes(t *testing.T) (*teardownLeaser, *bytes.Buffer) {
 		t.Fatal(err)
 	}
 	notes := &bytes.Buffer{}
-	return &teardownLeaser{c: c, notes: notes, now: tt.clock.Now}, notes
+	return &teardownLeaser{c: c, tables: o.DynamoDB, notes: notes, now: tt.clock.Now}, notes
 }
 
 // item reads spawn's item in scope.
@@ -420,7 +420,8 @@ func TestTeardownReapLocksAnActiveScopeWhoseMarksHaveExpired(t *testing.T) {
 }
 
 // A scope no creator has marked (no item, no table) is recorded IDLE, claimed,
-// deleted under, and finished: the run leaves no item behind, as it found none.
+// deleted under, and finished: the run leaves no item behind, as it found none,
+// and no table either (spawn#1804).
 func TestTeardownReapFinishesAScopeNoCreatorMarked(t *testing.T) {
 	tables := newTDTables(t)
 	d := &leaseDeleter{t: t, tables: tables}
@@ -435,6 +436,9 @@ func TestTeardownReapFinishesAScopeNoCreatorMarked(t *testing.T) {
 		if it, ok := tables.item(t, s); ok {
 			t.Errorf("%s: %+v left behind, want no item", s, it)
 		}
+	}
+	if st := tables.fake("us-east-1").Status(lifecycle.TableName); st != "" {
+		t.Errorf("us-east-1's lifecycle table, which the run created, is %s: want it closed", st)
 	}
 }
 

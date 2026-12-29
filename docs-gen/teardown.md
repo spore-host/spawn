@@ -68,7 +68,13 @@ when the scope is in use, or when its lease cannot be read. Each lease is
 renewed before every delete, and the run stops if one is lost: the reaper
 ends a lock or a claim when it sees spawn active there. They are given back
 when the run ends, however it ends: a lock is removed with the scope still
-ACTIVE. Reap mode never runs in spore.host's infra account.
+ACTIVE. Taking the lease of a scope no creator has marked creates its
+region's lifecycle table (spore-host-lifecycle) when the region has none.
+Once the leases are given back, reap removes each table it created, unless
+an item is in it (another tool's, or a creator's that marked meanwhile). It
+never removes one that was there before the run. When that removal is
+refused or fails, reap says so and leaves the table; the exit status is the
+same. Reap mode never runs in spore.host's infra account.
 
 ```
 spawn teardown [flags]

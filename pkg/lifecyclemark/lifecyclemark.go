@@ -324,6 +324,14 @@ const TableARNPattern = "arn:aws:dynamodb:*:*:table/" + lifecycle.TableName
 // (pkg/reaperdeploy.LeaseReader).
 var VerdictReadActions = []string{"dynamodb:GetItem"}
 
+// TableCloseActions are what `spawn teardown --plan --mode reap` needs on the
+// lifecycle table beyond RequiredActions and VerdictReadActions to close a
+// table it created (spawn#1804): lifecycle CloseTableIfEmpty's strongly
+// consistent Scan for any tool's item, and its DeleteTable. Its other calls
+// (the closing sentinel's PutItem, GetItem and DeleteItem, and a
+// DescribeTable) are in those two lists already.
+var TableCloseActions = []string{"dynamodb:Scan", "dynamodb:DeleteTable"}
+
 // UserPolicy is the customer-managed policy, at its IAM path, that
 // `spawn setup-account` creates to grant a CLI user UserActions on the
 // lifecycle table (spawn#1666). An administrator attaches it to the groups or
@@ -332,14 +340,16 @@ const UserPolicy = "spore-host/spawn-user-lifecycle"
 
 // UserActions are what UserPolicy grants: RequiredActions (the mark, and
 // `spawn doctor`'s read-only probe, which uses three of them: DescribeTable,
-// ConditionCheckItem and UpdateItem) and VerdictReadActions, sorted. They are
-// also all `spawn teardown --plan --mode reap` needs to take the teardown
-// lease, heartbeat it and give it back (spawn#1796): it reads each scope's
-// item, records an absent one idle (creating its region's table, tagged, if
-// it has none), claims, steps, releases or finishes it, and removes an item
-// it recorded and could not claim.
+// ConditionCheckItem and UpdateItem), VerdictReadActions and
+// TableCloseActions, sorted. They are also all `spawn teardown --plan --mode
+// reap` needs to take the teardown lease, heartbeat it and give it back
+// (spawn#1796): it reads each scope's item, records an absent one idle
+// (creating its region's table, tagged, if it has none), claims, steps,
+// releases or finishes it, and removes an item it recorded and could not
+// claim. Once every lease is given back, it closes each table it created, if
+// no tool's item is in it (spawn#1804).
 func UserActions() []string {
-	out := append(append([]string{}, RequiredActions...), VerdictReadActions...)
+	out := append(append(append([]string{}, RequiredActions...), VerdictReadActions...), TableCloseActions...)
 	sort.Strings(out)
 	return out
 }
@@ -474,6 +484,24 @@ func Tables(cfg aws.Config) func(region string) (lifecycle.API, error) {
 		c.Region = region
 		return dynamodb.NewFromConfig(c), nil
 	}
+}
+
+// TableAbsent reports whether api's region has no lifecycle table: its
+// DescribeTable answered ResourceNotFound. A table in any state (ACTIVE,
+// CREATING, UPDATING, DELETING) is there, so false; a DescribeTable that
+// failed any other way returns its error. `spawn teardown --mode reap` asks
+// right before it records an absent scope idle, the write that creates the
+// table when there is none, so it closes only a table it made (spawn#1804).
+func TableAbsent(ctx context.Context, api lifecycle.API) (bool, error) {
+	_, err := api.DescribeTable(ctx, &dynamodb.DescribeTableInput{TableName: aws.String(lifecycle.TableName)})
+	var nf *ddbtypes.ResourceNotFoundException
+	switch {
+	case errors.As(err, &nf):
+		return true, nil
+	case err != nil:
+		return false, err
+	}
+	return false, nil
 }
 
 func defaultFactory(cfg aws.Config, region string) (lifecycle.API, error) {

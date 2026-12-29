@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/spore-host/libs/footprint"
 	"github.com/spore-host/libs/lifecycle"
+	"github.com/spore-host/libs/permission"
 
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
 	"github.com/spore-host/spawn/pkg/leasejudge"
@@ -84,7 +85,8 @@ import (
 //     once, as lagotto's `teardown --plan` and libs/lastmile's residue claim
 //     do. That records nothing a backstop acts on: the reaper judges only a
 //     scope a creator has marked (Epoch > 0), and the item is removed again
-//     when the run ends.
+//     when the run ends. So is a table the record created, when no item is
+//     left in it (see Closing a table it created).
 //
 // A read or a write that fails (IAM, the network) refuses: unreadable. So
 // does a lock or a claim refused because the item changed since it was read
@@ -107,6 +109,38 @@ import (
 // marked, which the reaper never judges, so never records idle again. A
 // lease lost during the run (taken over once stale, or removed by the
 // reaper's active Observe) belongs to whoever took it, and is left to them.
+//
+// # Closing a table it created
+//
+// Recording an absent scope idle creates its region's lifecycle table when
+// the region has none (the global scope's table is in
+// lifecyclemark.ControlRegion). So, right before that record, reap asks
+// whether the table is there (lifecyclemark.TableAbsent, a DescribeTable).
+// A table there in any state, or a DescribeTable that fails, counts as one
+// this run did not create, and is never closed: a table that existed before
+// the run stays, empty or not (spawn#1804). A table found absent is this
+// run's. Once every lease is given back, on every exit that took one (a
+// refusal on a later scope, a failed step, a stop, an interrupt), each of
+// this run's tables is closed with lifecycle CloseTableIfEmpty, on a context
+// that outlives the run's, bounded as a give-back is. A region's scope and
+// the global scope share ControlRegion's table, which is closed once, after
+// both are given back.
+//
+// CloseTableIfEmpty first writes the closing sentinel, so no creator adds an
+// item while it looks, and deletes the table only when no tool's item is in
+// it. So the table is kept when another tool's item is in it, when a spawn
+// creator marked a scope there during the run or as the lease was given back
+// (one that waited on this run's lease), and when a lease could not be given
+// back. A creator that raced the idle record into a table it created itself
+// keeps that table the same way.
+//
+// A close that fails, or that IAM refuses, is one note on stderr. The table
+// is left, and the run's result and exit status are as they were.
+// CloseTableIfEmpty removes its sentinel again when it fails after writing
+// it. An account whose spore-host/spawn-user-lifecycle policy predates the
+// close (dynamodb:Scan and dynamodb:DeleteTable,
+// lifecyclemark.TableCloseActions) is refused until an administrator runs
+// `spawn setup-account` again, which brings the policy up to date.
 
 // teardownLeaseOwnerBase is how this command names itself in the leases it
 // takes, before the caller's identity.
@@ -123,12 +157,18 @@ const teardownLeaseWait = 2 * time.Minute
 // for the stale bound.
 const teardownLeaseEndTimeout = 30 * time.Second
 
-// newTeardownLeaseClient is the lifecycle client reap mode takes its leases
-// with, over cfg (the caller's credentials): each region's table, and the
-// global scope in lifecyclemark.ControlRegion, where spawn's creators mark it
-// and the reaper claims it. caller is the caller's ARN, or "".
-func newTeardownLeaseClient(cfg aws.Config, caller string) (*lifecycle.Client, error) {
-	return lifecycle.New(teardownLeaseOptions(lifecyclemark.Tables(cfg), caller))
+// newTeardownLeaser is reap mode's leaser over cfg (the caller's
+// credentials): a lifecycle client over each region's table, with the global
+// scope in lifecyclemark.ControlRegion, where spawn's creators mark it and
+// the reaper claims it, and the same tables to ask whether a region has one.
+// caller is the caller's ARN, or "". Its notes go to notes.
+func newTeardownLeaser(cfg aws.Config, caller string, notes io.Writer) (*teardownLeaser, error) {
+	tables := lifecyclemark.Tables(cfg)
+	c, err := lifecycle.New(teardownLeaseOptions(tables, caller))
+	if err != nil {
+		return nil, err
+	}
+	return &teardownLeaser{c: c, tables: tables, notes: notes}, nil
 }
 
 // teardownLeaseOptions are the lease client's options over tables, a
@@ -293,13 +333,23 @@ func (e *leaseGiveBackError) Unwrap() []error { return e.Errs }
 
 // teardownLeaser takes reap mode's leases with its lifecycle client, and
 // writes what the caller should know of them (a stale lease taken over, a
-// lease it could not give back) to notes.
+// lease it could not give back, a table it created and could not close) to
+// notes.
 type teardownLeaser struct {
-	c     *lifecycle.Client
-	notes io.Writer
+	c *lifecycle.Client
+	// tables are c's DynamoDB clients, by region (its Options.DynamoDB),
+	// which say whether a region has a lifecycle table before an idle record
+	// would create one. With none, no table counts as this run's, and none
+	// is closed.
+	tables func(region string) (lifecycle.API, error)
+	notes  io.Writer
 	// now is the clock refusals measure ages by: lifecycle's own judges
 	// with the client's.
 	now func() time.Time
+	// made are the regions whose lifecycle table this run found absent
+	// right before recording a scope there idle: closeTables closes each
+	// once every lease is given back (see Closing a table it created).
+	made map[string]bool
 }
 
 func (lz *teardownLeaser) clock() time.Time {
@@ -462,6 +512,9 @@ func (lz *teardownLeaser) claim(ctx context.Context, j leaseJudgment) (*heldLeas
 	}
 	recorded := false
 	if !j.exists {
+		// The record creates the region's table if it has none: one it
+		// creates is this run's to close.
+		lz.countTableIfAbsent(ctx, j.scope)
 		_, err := c.SetIdleIfUnchanged(ctx, fs.Tool, j.scope, e)
 		switch {
 		case errors.Is(err, lifecycle.ErrChanged), errors.Is(err, lifecycle.ErrInUse):
@@ -562,6 +615,65 @@ func giveBackLease(ctx context.Context, h *heldLease) error {
 		return nil
 	}
 	return fmt.Errorf("%s: %w", h.scope, err)
+}
+
+// countTableIfAbsent counts scope's table as this run's when its region has
+// no lifecycle table now, right before the idle record that creates one. A
+// table there in any state, or a DescribeTable that fails, is not this run's
+// (see Closing a table it created).
+func (lz *teardownLeaser) countTableIfAbsent(ctx context.Context, scope string) {
+	if lz.tables == nil {
+		return
+	}
+	region, err := lz.c.RegionFor(scope)
+	if err != nil || lz.made[region] {
+		return
+	}
+	api, err := lz.tables(region)
+	if err != nil {
+		return
+	}
+	if absent, err := lifecyclemark.TableAbsent(ctx, api); err == nil && absent {
+		if lz.made == nil {
+			lz.made = map[string]bool{}
+		}
+		lz.made[region] = true
+	}
+}
+
+// closeTables closes each lifecycle table this run created (made), regions
+// sorted, with lifecycle CloseTableIfEmpty, which deletes one only when no
+// tool's item is in it. It runs once every lease is given back, each close on
+// a context that outlives ctx's cancellation, bounded as a give-back is. A
+// close refused or failed is one note, and the table is left: nothing here
+// changes the run's result or its exit status.
+func (lz *teardownLeaser) closeTables(ctx context.Context) {
+	if lz == nil || len(lz.made) == 0 {
+		return
+	}
+	regions := make([]string, 0, len(lz.made))
+	for r := range lz.made {
+		regions = append(regions, r)
+	}
+	sort.Strings(regions)
+	lz.made = nil
+	for _, region := range regions {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), teardownLeaseEndTimeout)
+		_, err := lz.c.CloseTableIfEmpty(cctx, region)
+		cancel()
+		switch {
+		case err == nil:
+			// Closed, or kept because an item is in it, or another
+			// closer's: none of it is litter of this run's.
+		case permission.Denied(permission.Classify(err)):
+			lz.notef("the lifecycle table %s in %s, which this teardown created to hold its lease, is left: closing it was refused "+
+				"(it takes %s on the table, which %s grants once an administrator runs 'spawn setup-account' with this spawn): %v",
+				lifecycle.TableName, region, strings.Join(lifecyclemark.TableCloseActions, " and "), lifecyclemark.UserPolicy, err)
+		default:
+			lz.notef("the lifecycle table %s in %s, which this teardown created to hold its lease, is left: closing it failed: %v",
+				lifecycle.TableName, region, err)
+		}
+	}
 }
 
 // primary is the lease footprint.Execute heartbeats itself: the global

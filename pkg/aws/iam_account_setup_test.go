@@ -32,8 +32,10 @@ func TestUserLifecyclePolicyIsLifecyclemarksUserPolicy(t *testing.T) {
 }
 
 // spawn#1666 names the actions: the seven the mark calls, and GetItem for
-// `spawn reaper teardown --if-idle-for`. Written out, so a change to either
-// list is a visible change to what spore.host provisions for every user.
+// `spawn reaper teardown --if-idle-for`; spawn#1804 adds Scan and DeleteTable,
+// for `spawn teardown --mode reap`'s close of a lifecycle table it created.
+// Written out, so a change to any list is a visible change to what
+// spore.host provisions for every user.
 func TestUserLifecycleDocumentGrantsExactlyTheLeaseActions(t *testing.T) {
 	var doc struct {
 		Version   string
@@ -53,8 +55,8 @@ func TestUserLifecycleDocumentGrantsExactlyTheLeaseActions(t *testing.T) {
 	}
 	s := doc.Statement[0]
 	want := []string{
-		"dynamodb:ConditionCheckItem", "dynamodb:CreateTable", "dynamodb:DeleteItem", "dynamodb:DescribeTable",
-		"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:TagResource", "dynamodb:UpdateItem",
+		"dynamodb:ConditionCheckItem", "dynamodb:CreateTable", "dynamodb:DeleteItem", "dynamodb:DeleteTable", "dynamodb:DescribeTable",
+		"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Scan", "dynamodb:TagResource", "dynamodb:UpdateItem",
 	}
 	got := append([]string(nil), s.Action...)
 	sort.Strings(got)
@@ -128,6 +130,36 @@ func TestEnsureUserLifecyclePolicyUpdatesADriftedOne(t *testing.T) {
 	}
 	if !samePolicyDocument(p.Docs["v2"], spawnUserLifecycleDocument(testAccount)) {
 		t.Errorf("v2 is not this spawn's document")
+	}
+}
+
+// An account set up by a spawn before the table close (spawn#1804) has the
+// policy without dynamodb:Scan and dynamodb:DeleteTable. Its next
+// `spawn setup-account` writes this spawn's document as the new default
+// version, so its users' teardowns may close the tables they create.
+func TestEnsureUserLifecyclePolicyAddsTheTableCloseToAnOlderOne(t *testing.T) {
+	f := testutil.NewIAMAccount(testAccount)
+	arn := SpawnUserLifecyclePolicyARN(testAccount)
+	p := f.AddPolicy(arn, 1, userLifecycleTags())
+	// The document spawn v0.185.0 wrote, as IAM returns it.
+	p.Docs["v1"] = `{"Version":"2012-10-17","Statement":[{"Sid":"SporeHostLifecycleLease","Effect":"Allow",` +
+		`"Action":["dynamodb:ConditionCheckItem","dynamodb:CreateTable","dynamodb:DeleteItem","dynamodb:DescribeTable",` +
+		`"dynamodb:GetItem","dynamodb:PutItem","dynamodb:TagResource","dynamodb:UpdateItem"],` +
+		`"Resource":"arn:aws:dynamodb:*:` + testAccount + `:table/spore-host-lifecycle"}]}`
+	res, err := EnsureSpawnUserLifecyclePolicy(context.Background(), f, testAccount, nop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Updated || res.Unchanged || p.Default != "v2" {
+		t.Fatalf("result %+v, default %s; want the older document replaced by v2", res, p.Default)
+	}
+	for _, a := range []string{`"dynamodb:Scan"`, `"dynamodb:DeleteTable"`} {
+		if !strings.Contains(p.Docs["v2"], a) {
+			t.Errorf("v2 does not grant %s:\n%s", a, p.Docs["v2"])
+		}
+	}
+	if res, err := EnsureSpawnUserLifecyclePolicy(context.Background(), f, testAccount, nop); err != nil || !res.Unchanged {
+		t.Errorf("the run after: %+v, %v; want unchanged", res, err)
 	}
 }
 
