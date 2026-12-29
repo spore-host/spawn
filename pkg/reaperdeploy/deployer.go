@@ -247,32 +247,46 @@ func MergeEnv(existing map[string]string, opts Options) map[string]string {
 	}
 	// A confirmation follows its switch (reaperconfig.ConfirmedMode): written
 	// by a deploy that set reap explicitly, kept while reap is carried,
-	// dropped when the switch is not reap. calque's switch has no flag here,
-	// so its confirmation is only ever kept or dropped.
-	if mode, _ := reaperconfig.ParseMode(env[reaperconfig.EnvAccountIdle]); mode != reaperconfig.ModeReap {
-		delete(env, reaperconfig.EnvAccountIdleReapConfirmed)
-	} else if explicitReap(opts.Settings) {
-		confirmed := strings.TrimSpace(opts.Version)
-		if !reaperconfig.ReapConfirmed(confirmed) {
-			confirmed = "true"
+	// dropped when the switch is not reap.
+	for _, sw := range reapSwitches {
+		if mode, _ := reaperconfig.ParseMode(env[sw.env]); mode != reaperconfig.ModeReap {
+			delete(env, sw.confirmEnv)
+		} else if sw.explicitReap(opts.Settings) {
+			confirmed := strings.TrimSpace(opts.Version)
+			if !reaperconfig.ReapConfirmed(confirmed) {
+				confirmed = "true"
+			}
+			env[sw.confirmEnv] = confirmed
 		}
-		env[reaperconfig.EnvAccountIdleReapConfirmed] = confirmed
-	}
-	if mode, _ := reaperconfig.ParseMode(env[calqueIdleEnv]); mode != reaperconfig.ModeReap {
-		delete(env, reaperconfig.EnvCalqueIdleReapConfirmed)
 	}
 	return env
 }
 
-// calqueIdleEnv is the reaper's calque switch (REAPER_CALQUE_IDLE), which
-// `spawn reaper deploy` cannot set: a self-hosted reaper reports calque
-// unless it is set, and confirmed, by hand.
-const calqueIdleEnv = "REAPER_CALQUE_IDLE"
+// reapSwitch is a switch whose reap deletes (spawn#1657): its variable, the
+// variable that confirms its reap (reaperconfig.ConfirmedMode), the flag
+// that sets it, and why a reap carried unconfirmed is refused.
+type reapSwitch struct {
+	env, confirmEnv, flag, carried string
+}
 
-// explicitReap reports whether this deploy sets the account-idle sweep to
-// reap.
-func explicitReap(settings map[string]string) bool {
-	v, ok := settings[reaperconfig.EnvAccountIdle]
+// reapSwitches are the account-idle sweep's two: spawn's and, since #1761,
+// calque's. Both are gated alike: only a deploy that sets one to reap writes
+// its confirmation, a later deploy carries it while the switch stays reap
+// and drops it otherwise, and a reap no deploy confirmed is not carried
+// unasked (refuseCarriedReap).
+var reapSwitches = []reapSwitch{
+	{reaperconfig.EnvAccountIdle, reaperconfig.EnvAccountIdleReapConfirmed, "account-idle",
+		"from this release reap DELETES spawn's footprint in a scope idle past the grace (spawn#1657); before it, " +
+			"reap only reported, so this deploy will not carry it over unasked"},
+	{reaperconfig.EnvCalqueIdle, reaperconfig.EnvCalqueIdleReapConfirmed, "calque-idle",
+		"no deploy confirmed it (" + reaperconfig.EnvCalqueIdleReapConfirmed + " is unset or confirms nothing), so the reaper runs it " +
+			"as report; a confirmed reap DELETES calque's footprint once calque has been idle past the grace " +
+			"(calque#229), so this deploy will not confirm it unasked"},
+}
+
+// explicitReap reports whether this deploy sets the switch to reap.
+func (sw reapSwitch) explicitReap(settings map[string]string) bool {
+	v, ok := settings[sw.env]
 	if !ok {
 		return false
 	}
@@ -280,11 +294,11 @@ func explicitReap(settings map[string]string) bool {
 	return mode == reaperconfig.ModeReap
 }
 
-// refuseCarriedReap is the release gate on the account-idle sweep's reap
-// (spawn#1657). It reads the function before a deploy writes anything, and
-// refuses when the function has REAPER_ACCOUNT_IDLE=reap that no deploy
-// confirmed (reaperconfig.EnvAccountIdleReapConfirmed) and this deploy does
-// not set the sweep itself. The reaper runs such a reap as report anyway
+// refuseCarriedReap is the release gate on the account-idle sweep's reaps
+// (spawn#1657, #1761). It reads the function before a deploy writes
+// anything, and refuses when the function has a reap switch (reapSwitches)
+// at reap that no deploy confirmed and this deploy does not set the switch
+// itself. The reaper runs such a reap as report anyway
 // (reaperconfig.ConfirmedMode); this says so before the deploy rather than in
 // its logs. It returns the function's environment, nil for none.
 func (d *Deployer) refuseCarriedReap(ctx context.Context, opts Options) (map[string]string, error) {
@@ -300,19 +314,24 @@ func (d *Deployer) refuseCarriedReap(ctx context.Context, opts Options) (map[str
 	if cur := out.Configuration; cur != nil && cur.Environment != nil {
 		env = cur.Environment.Variables
 	}
-	if _, set := opts.Settings[reaperconfig.EnvAccountIdle]; set {
+	var why, pass []string
+	for _, sw := range reapSwitches {
+		if _, set := opts.Settings[sw.env]; set {
+			continue
+		}
+		if mode, _ := reaperconfig.ParseMode(env[sw.env]); mode != reaperconfig.ModeReap {
+			continue
+		}
+		if reaperconfig.ReapConfirmed(env[sw.confirmEnv]) {
+			continue
+		}
+		why = append(why, fmt.Sprintf("%s=reap is set on %s, and %s", sw.env, FunctionName, sw.carried))
+		pass = append(pass, fmt.Sprintf("Pass --%s reap to deploy it deleting, or --%s report to keep it reporting", sw.flag, sw.flag))
+	}
+	if len(why) == 0 {
 		return env, nil
 	}
-	if mode, _ := reaperconfig.ParseMode(env[reaperconfig.EnvAccountIdle]); mode != reaperconfig.ModeReap {
-		return env, nil
-	}
-	if reaperconfig.ReapConfirmed(env[reaperconfig.EnvAccountIdleReapConfirmed]) {
-		return env, nil
-	}
-	return nil, fmt.Errorf("reaperdeploy: refused: %s=reap is set on %s, and from this release reap DELETES "+
-		"spawn's footprint in a scope idle past the grace (spawn#1657); before it, reap only reported, so this "+
-		"deploy will not carry it over unasked. Nothing was changed. Pass --account-idle reap to deploy it "+
-		"deleting, or --account-idle report to keep it reporting", reaperconfig.EnvAccountIdle, FunctionName)
+	return nil, fmt.Errorf("reaperdeploy: refused: %s. Nothing was changed. %s", strings.Join(why, ". "), strings.Join(pass, ". "))
 }
 
 // ForcedEnv is what every deploy writes regardless of the existing
@@ -545,14 +564,26 @@ func (d *Deployer) Deploy(ctx context.Context, opts Options) (*Result, error) {
 	res.DryRun = dryRun
 	res.Actions = append(res.Actions, actionWord(fnCreated, "function", FunctionName))
 	res.Actions = append(res.Actions, settingActions(opts.Settings)...)
-	if mode, _ := accountIdleSettings(MergeEnv(existingEnv, opts)); mode == reaperconfig.ModeReap {
-		live := "DELETES"
-		if dryRun {
-			live = "will delete, once `spawn reaper arm` arms the reaper,"
-		}
+	merged := MergeEnv(existingEnv, opts)
+	live := "DELETES"
+	if dryRun {
+		live = "will delete, once `spawn reaper arm` arms the reaper,"
+	}
+	sweep, _ := accountIdleSettings(merged)
+	if sweep == reaperconfig.ModeReap {
 		res.Actions = append(res.Actions, fmt.Sprintf("!!! %s=reap: the account-idle sweep %s spawn's footprint "+
 			"in a scope idle past the grace (never volumes, AMIs, snapshots, results, or the boundary, permanent "+
 			"or service resources); --account-idle report keeps it reporting", reaperconfig.EnvAccountIdle, live))
+	}
+	if calqueIdleSettings(merged) == reaperconfig.ModeReap {
+		if sweep == reaperconfig.ModeOff {
+			// calque reaps only while the sweep runs (the reaper's calqueReaps).
+			live = "will delete, once --account-idle turns the sweep on,"
+		}
+		res.Actions = append(res.Actions, fmt.Sprintf("!!! %s=reap: the account-idle sweep %s calque's footprint "+
+			"once calque has been idle past the grace (its queues, worker roles and instance profiles, and "+
+			"calque-nfs-sg; never its instances, AMIs, snapshots or S3 objects); --calque-idle report keeps it reporting",
+			reaperconfig.EnvCalqueIdle, live))
 	}
 
 	if opts.Schedule == "" {
@@ -1306,6 +1337,18 @@ func New(cfg awssdk.Config) *Deployer {
 
 		Scheduler: scheduler.NewFromConfig(cfg),
 	}
+}
+
+// calqueIdleSettings reads calque's switch (REAPER_CALQUE_IDLE) from a
+// reaper's environment the way the reaper does: report for anything but
+// reap (reaperconfig.ParseCalqueMode), and for a reap that is not confirmed
+// (reaperconfig.ConfirmedMode).
+func calqueIdleSettings(env map[string]string) string {
+	mode, ok := reaperconfig.ParseCalqueMode(env[reaperconfig.EnvCalqueIdle])
+	if !ok {
+		mode = reaperconfig.ModeReport
+	}
+	return reaperconfig.ConfirmedMode(mode, env[reaperconfig.EnvCalqueIdleReapConfirmed])
 }
 
 // accountIdleSettings reads the account-idle sweep's settings from a reaper's

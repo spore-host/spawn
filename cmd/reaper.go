@@ -36,6 +36,7 @@ var (
 	reaperSchedParams  string
 	reaperLaunchCfgs   string
 	reaperAccountIdle  string
+	reaperCalqueIdle   string
 	reaperIdleGrace    string
 	reaperSelfRemoval  string
 	reaperTTLGrace     string
@@ -200,6 +201,8 @@ func registerReaperDeployFlags(fs *pflag.FlagSet) {
 		"Unreferenced launch config object sweep (spawn-staging-*/launch-config/config-<sha256>.json no instance or Spot request names, a day old), REAPER_LAUNCH_CONFIGS: "+strings.Join(reaperconfig.Modes(), "|")+" (default: keep; the reaper's default is report)")
 	fs.StringVar(&reaperAccountIdle, "account-idle", "",
 		"Account-idle sweep (judges this account idle from every activity signal and, after the grace, logs the teardown it would do; reap deletes spawn's footprint, never the boundary, permanent or service resources, volumes, AMIs, snapshots or results), REAPER_ACCOUNT_IDLE: "+strings.Join(reaperconfig.Modes(), "|")+" (default: keep; the reaper's default is report; a reap set before reap deleted is not kept unasked: the deploy is refused until you pass reap or report)")
+	fs.StringVar(&reaperCalqueIdle, "calque-idle", "",
+		"calque's part of the account-idle sweep (judges calque idle on its own lease item and, after the grace, logs the teardown of calque's footprint; reap deletes calque's queues, worker roles and instance profiles and calque-nfs-sg, never its instances, AMIs, snapshots or S3 objects; acts only while the account-idle sweep is not off), REAPER_CALQUE_IDLE: "+strings.Join(reaperconfig.CalqueModes(), "|")+" (default: keep; the reaper's default is report; calque has no off of its own: --account-idle off turns the sweep off, calque's part with it; a reap no deploy confirmed is not kept unasked: the deploy is refused until you pass reap or report)")
 	fs.StringVar(&reaperIdleGrace, "account-idle-grace", "",
 		"How long nothing spawn manages may be active before the account-idle sweep reports (or reaps) the teardown, REAPER_ACCOUNT_IDLE_GRACE, e.g. 24h or 30d; also the longest 'teardown --if-idle-for' can wait for (default: keep; the reaper's default is "+shortDuration(reaperconfig.DefaultAccountIdleGrace)+")")
 	fs.StringVar(&reaperSelfRemoval, "self-removal", "",
@@ -293,6 +296,7 @@ var reaperDeployFlags = map[string]struct {
 	reaperconfig.EnvScheduleParams:   {"schedule-params", &reaperSchedParams},
 	reaperconfig.EnvLaunchConfigs:    {"launch-configs", &reaperLaunchCfgs},
 	reaperconfig.EnvAccountIdle:      {"account-idle", &reaperAccountIdle},
+	reaperconfig.EnvCalqueIdle:       {"calque-idle", &reaperCalqueIdle},
 	reaperconfig.EnvAccountIdleGrace: {"account-idle-grace", &reaperIdleGrace},
 	reaperconfig.EnvSelfRemoval:      {"self-removal", &reaperSelfRemoval},
 	reaperconfig.EnvNotifyURL:        {"notify-url", &reaperNotifyURL},

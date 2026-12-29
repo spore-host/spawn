@@ -260,6 +260,7 @@ func TestEveryReaperSettingSurvivesARedeploy(t *testing.T) {
 		reaperconfig.EnvLaunchConfigs:    "reap",
 		reaperconfig.EnvScheduleParams:   "reap",
 		reaperconfig.EnvAccountIdle:      "off",
+		reaperconfig.EnvCalqueIdle:       "reap",
 		reaperconfig.EnvAccountIdleGrace: "30d",
 		reaperconfig.EnvSelfRemoval:      "off",
 		reaperconfig.EnvNotifyURL:        secretURL,

@@ -49,9 +49,14 @@ const (
 	EnvLaunchConfigs = "REAPER_LAUNCH_CONFIGS"
 	// EnvAccountIdle is the account-idle sweep (#1654): off|report|reap,
 	// default report. Reap (#1657) deletes spawn's footprint in a scope idle
-	// past the grace; calque's has its own switch in the Lambda
-	// (REAPER_CALQUE_IDLE, not settable by `spawn reaper deploy`).
+	// past the grace; calque's has its own switch (EnvCalqueIdle).
 	EnvAccountIdle = "REAPER_ACCOUNT_IDLE"
+	// EnvCalqueIdle is calque's part of the account-idle sweep (calque#229):
+	// report|reap (CalqueModes), default report. Reap deletes calque's
+	// footprint once calque has been idle past the grace. calque has no off
+	// of its own: REAPER_ACCOUNT_IDLE=off turns the whole sweep off, calque's
+	// part with it, so off is not a value here (#1761).
+	EnvCalqueIdle = "REAPER_CALQUE_IDLE"
 	// EnvAccountIdleGrace is how long a scope must be idle before the
 	// account-idle sweep plans its teardown (DefaultAccountIdleGrace).
 	EnvAccountIdleGrace = "REAPER_ACCOUNT_IDLE_GRACE"
@@ -68,8 +73,8 @@ const (
 // REAPER_ACCOUNT_IDLE=reap from a deploy that never meant it to delete. The
 // reaper therefore runs a reap switch as report unless its confirmation is
 // set (ConfirmedMode), and only a deploy that asked for reap writes one:
-// `spawn reaper deploy --account-idle reap` (its version), and `make deploy
-// ACCOUNT_IDLE=reap` or `CALQUE_IDLE=reap` (template parameters
+// `spawn reaper deploy --account-idle reap` or `--calque-idle reap` (its
+// version), and `make deploy ACCOUNT_IDLE=reap` or `CALQUE_IDLE=reap` (template parameters
 // AccountIdleReapConfirmed and CalqueIdleReapConfirmed, which the deploy
 // derives and never inherits). A code-only deploy onto a function that still
 // carries an old reap therefore cannot start deleting. Neither is settable on
@@ -122,6 +127,7 @@ func ParseAccountIdleGrace(v string) (time.Duration, error) {
 // delete: REAPER_SPOT_REQUESTS, REAPER_NET_RESOURCES, REAPER_ELASTIC_IPS,
 // REAPER_EMPTY_BUCKETS, REAPER_INSTANCE_ROLES, REAPER_POOL_QUEUES,
 // REAPER_SCHEDULE_PARAMS, REAPER_LAUNCH_CONFIGS and REAPER_ACCOUNT_IDLE.
+// REAPER_CALQUE_IDLE takes report and reap only (CalqueModes).
 const (
 	// ModeOff skips the sweep entirely.
 	ModeOff = "off"
@@ -134,6 +140,22 @@ const (
 
 // Modes lists the accepted sweep modes, for help text and error messages.
 func Modes() []string { return []string{ModeOff, ModeReport, ModeReap} }
+
+// CalqueModes lists the modes REAPER_CALQUE_IDLE accepts: Modes without
+// ModeOff, which calque does not have (EnvCalqueIdle).
+func CalqueModes() []string { return []string{ModeReport, ModeReap} }
+
+// ParseCalqueMode is ParseMode for REAPER_CALQUE_IDLE: ok only for one of
+// CalqueModes. The reaper runs anything else as ModeReport, off included,
+// and the CLI rejects it, so that `--calque-idle off` is not accepted as a
+// value that turns nothing off.
+func ParseCalqueMode(v string) (mode string, ok bool) {
+	m, ok := ParseMode(v)
+	if !ok || m == ModeOff {
+		return "", false
+	}
+	return m, true
+}
 
 // ParseMode maps a sweep-mode value onto its canonical form. ok is false for
 // anything unrecognised, including the empty string; the reaper treats that as
@@ -242,6 +264,12 @@ func Validate(name, value string) error {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 		return nil
+	case EnvCalqueIdle:
+		if _, ok := ParseCalqueMode(value); !ok {
+			return fmt.Errorf("%s: %q is not one of %s (calque has no off of its own: %s=off turns the whole sweep off, calque's part with it)",
+				name, value, strings.Join(CalqueModes(), ", "), EnvAccountIdle)
+		}
+		return nil
 	}
 	return fmt.Errorf("%s is not a setting spawn reaper deploy can set", name)
 }
@@ -250,7 +278,7 @@ var settable = map[string]struct{}{
 	EnvSpotRequests: {}, EnvNetResources: {}, EnvElasticIPs: {}, EnvMaxAge: {}, EnvNotifyURL: {},
 	EnvTTLGrace: {}, EnvEmptyBuckets: {}, EnvInstanceRoles: {}, EnvPoolQueues: {},
 	EnvScheduleParams: {}, EnvLaunchConfigs: {}, EnvAccountIdle: {}, EnvAccountIdleGrace: {},
-	EnvSelfRemoval: {},
+	EnvSelfRemoval: {}, EnvCalqueIdle: {},
 }
 
 // Settable lists the variables Validate accepts, sorted. Derived from the same

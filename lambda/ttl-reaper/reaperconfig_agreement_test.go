@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/spore-host/spawn/pkg/reaperconfig"
@@ -52,6 +53,18 @@ func TestReaperParsersAgreeWithReaperconfig(t *testing.T) {
 		}
 		if got := parseElasticIPs(v, netResourcesReport); got != eipWant {
 			t.Errorf("parseElasticIPs(%q) = %q, want %q", v, got, eipWant)
+		}
+		// REAPER_CALQUE_IDLE has no off (#1761): the CLI rejects off, and
+		// the reaper runs it, as anything it rejects, as report.
+		calqueWant, ok := reaperconfig.ParseCalqueMode(v)
+		if !ok {
+			calqueWant = accountIdleReport
+		}
+		if got := parseCalqueIdle(v); got != calqueWant {
+			t.Errorf("parseCalqueIdle(%q) = %q, reaperconfig says %q", v, got, calqueWant)
+		}
+		if err := reaperconfig.Validate(reaperconfig.EnvCalqueIdle, v); (err == nil) != (ok || strings.TrimSpace(v) == "") {
+			t.Errorf("REAPER_CALQUE_IDLE=%q: the CLI's verdict (%v) is not the reaper's (recognised %v)", v, err, ok)
 		}
 	}
 

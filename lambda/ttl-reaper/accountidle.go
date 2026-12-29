@@ -1033,8 +1033,11 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 					acct.accountID, scope, calqueDeleted)
 			}
 			// Global is the last scope: every other one has been judged
-			// and, if it was due, reported.
+			// and, if it was due, reported. The removal is planned only
+			// after a run that leaves the global scope nothing to do on a
+			// later one (spawn#1761, selfRemovalLeaseBlocker).
 			if selfRemoval {
+				leaseWhy := selfRemovalLeaseBlocker(r.spawnReaps(), end, calqueDeleted)
 				switch why := selfRemovalBlocker(judged, reported, heldScopes); {
 				case !h.none():
 					sum.SelfRemovalBlocked++
@@ -1042,6 +1045,9 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 				case why != "":
 					sum.SelfRemovalBlocked++
 					log.Printf("reaper-selfremoval: account=%s: not planned: %s", acct.accountID, why)
+				case leaseWhy != "":
+					sum.SelfRemovalBlocked++
+					log.Printf("reaper-selfremoval: account=%s: not planned: %s", acct.accountID, leaseWhy)
 				default:
 					r.removeSelf(ctx, acct, lease, now, sum)
 				}
