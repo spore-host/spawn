@@ -104,7 +104,7 @@ func TestRedeployTagsAnExistingUntaggedRuleAndLogGroup(t *testing.T) {
 	if want := []string{fakeRuleARN(RuleName), fakeRuleARN(InstanceEventRuleName)}; strings.Join(ev.taggedARNs, ",") != strings.Join(want, ",") {
 		t.Errorf("rule TagResource ARNs = %v, want %v (PutRule's RuleArn)", ev.taggedARNs, want)
 	}
-	if strings.Contains(stderr, "could not add") {
+	if strings.Contains(stderr, "could not tag") {
 		t.Errorf("a deploy that tagged everything warned:\n%s", stderr)
 	}
 }
@@ -150,7 +150,7 @@ func TestRetagRefusedWarnsAndStillDeploys(t *testing.T) {
 	res, stderr := redeployRetag(t, ev, logs)
 
 	for _, want := range []string{"rule " + RuleName, "rule " + InstanceEventRuleName, "log group " + LogGroupName()} {
-		if !strings.Contains(stderr, "could not add the spore-host:* tags to "+want) {
+		if !strings.Contains(stderr, "could not tag "+want) {
 			t.Errorf("no warning for %s; stderr:\n%s", want, stderr)
 		}
 	}
@@ -172,7 +172,7 @@ func TestRetagWritesNothingWhenTheTagsCannotBeRead(t *testing.T) {
 	if len(ev.taggedARNs) != 0 || len(logs.taggedARNs) != 0 {
 		t.Errorf("tagged without reading the tags first: rules %v, log group %v", ev.taggedARNs, logs.taggedARNs)
 	}
-	if strings.Count(stderr, "could not add the spore-host:* tags") != 3 {
+	if strings.Count(stderr, "could not tag ") != 3 {
 		t.Errorf("want a warning for each rule and the log group; stderr:\n%s", stderr)
 	}
 }

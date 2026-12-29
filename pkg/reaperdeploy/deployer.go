@@ -1345,12 +1345,12 @@ func retag(want, existing map[string]string) map[string]string {
 	return nil
 }
 
-// warnUntagged says an existing resource of the reaper's was left without
-// the spore-host:* tags. It still works; `spawn footprint` lists it as
-// legacy-name, which no teardown deletes.
+// warnUntagged says an existing resource of the reaper's was not tagged. It
+// still works and keeps the tags it had; an untagged one is legacy-name in
+// `spawn footprint`, which no teardown deletes.
 func warnUntagged(kind, name string, err error) {
-	fmt.Fprintf(os.Stderr, "⚠️  reaperdeploy: could not add the spore-host:* tags to %s %s (%v); it works as before, "+
-		"and `spawn footprint` lists it as legacy-name (#1810)\n", kind, name, err)
+	fmt.Fprintf(os.Stderr, "⚠️  reaperdeploy: could not tag %s %s (%v); it works as before and keeps the tags it had "+
+		"(an untagged one is legacy-name in `spawn footprint`) (#1810)\n", kind, name, err)
 }
 
 // ruleTags are an EventBridge rule's tags: the function's, without the
