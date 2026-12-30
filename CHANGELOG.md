@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`spawn cleanup` no longer offers the self-hosted reaper's resources, or
+  what it cannot remove** (#1821).
+  - The reaper `spawn reaper deploy` made is reported and never removed:
+    its function, both EventBridge rules, its log group, its role, the
+    `spawn-reaper-teardown-invoke` role, its artifact bucket and the
+    self-removal's schedule group (all tagged
+    `spore-host:component=ttl-reaper`). Before, cleanup offered them. It
+    deleted the role and the log group, and the log group came back
+    untagged while the reaper kept running. `spawn reaper teardown`
+    removes the reaper, all of it and in order, and the reason cleanup
+    prints says so. `spawn orphans` no longer reports the reaper's role as
+    an orphan in an idle account.
+  - A resource of a kind cleanup has no remover for is reported with
+    "cleanup does not remove <service> <type>". Examples are a spored
+    managed policy, a Lambda function, an EventBridge rule, an AMI and a
+    snapshot. Before, each was counted in the dry-run total and in the
+    "Permanently remove N" prompt, and then failed with "don't know how to
+    remove".
+  - `pkg/aws` adds `CanRemove` and `IsReaperResource`. `RemoveResource`
+    refuses both kinds before any AWS call, after its existing refusals.
+
 ## [0.188.0] - 2026-12-29
 
 ### Changed

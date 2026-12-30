@@ -808,6 +808,7 @@ func AccountBase36(accountID string) string
 func AnchorLaunchTags(tags []types.Tag, launchAt time.Time) ([]types.Tag, error)
 func AttachDeviceName(i int) string
 func BuildLaunchTags(lc LaunchConfig, accountID, userARN, accountNameSlug string) ([]types.Tag, error)
+func CanRemove(r ManagedResource) bool
 func CheckCallerRoleName(source, role string) error
 func CheckCostLimitEnforceable(cfg LaunchConfig, windows bool) error
 func CheckElasticIPHeadroom(q ElasticIPQuota, region string, need int) error
@@ -858,6 +859,7 @@ func IsLaunchAddress(r ManagedResource) bool
 func IsLikelyOrphan(r ManagedResource, hasRunningInstance bool) bool
 func IsNestedSpawnRole(roleName string) bool
 func IsOrphanedSpawnAddress(r ManagedResource) bool
+func IsReaperResource(r ManagedResource) bool
 func IsSharedSporedIdentity(r ManagedResource) bool
 func IsSpawnAllocatedAddress(r ManagedResource) bool
 func IsSpawnManagedAMI(ami AMIInfo) bool

@@ -703,9 +703,9 @@ func (d *Deployer) ensureBucket(ctx context.Context, bucket, region string) (boo
 	// failing here would turn a cosmetic gap into an outage. The teardown handles
 	// an untagged bucket explicitly rather than assuming the tag is present.
 	bt := sporetags.For(region, "")
-	bt[libtags.Component] = "ttl-reaper"
+	bt[libtags.Component] = sporetags.ReaperComponent
 	bt["spawn:managed"] = "true"
-	bt["spawn:component"] = "ttl-reaper"
+	bt[sporetags.LegacyComponentKey] = sporetags.ReaperComponent
 	bt["spawn:created-by"] = "spawn reaper deploy"
 	if _, err := d.S3.PutBucketTagging(ctx, &s3.PutBucketTaggingInput{
 		Bucket:  awssdk.String(bucket),

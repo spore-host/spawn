@@ -51,7 +51,13 @@ spawn:managed: cleanup reports it and never removes it. Running instances are
 NEVER removed, and any running instance found by either tag, another tool's
 included, stops cleanup — stop or terminate them first. A cluster placement
 group that still has members is reported and skipped, since EC2 refuses to
-delete one — re-run once those instances are gone.
+delete one — re-run once those instances are gone. The self-hosted TTL
+reaper's resources, which 'spawn reaper deploy' tags
+spore-host:component=ttl-reaper, are reported and never removed:
+'spawn reaper teardown' removes the reaper, all of it and in order. A
+resource of a kind cleanup cannot remove (a managed policy, a Lambda
+function, an EventBridge rule, an AMI, …) is reported too, and is not
+counted among what would be removed.
 
 Preview what would be removed with --dry-run; otherwise cleanup prompts for
 confirmation (skip with --yes) and then deletes. By default it acts only on
@@ -246,11 +252,26 @@ func runCleanup(cmd *cobra.Command, args []string) error {
 		return runCleanupBuckets(ctx, cmd, account, regions, bucketsweep.ClientsFor(client.Config()), time.Now())
 	}
 
+	return runCleanupManaged(ctx, cmd, client, regions, onlyMine)
+}
+
+// cleanupManagedAPI is what plain `spawn cleanup` needs; *aws.Client is it.
+type cleanupManagedAPI interface {
+	DiscoverManagedResources(ctx context.Context, opts aws.DiscoverOptions) ([]aws.ManagedResource, int, error)
+	RemoveResource(ctx context.Context, r aws.ManagedResource) error
+}
+
+// runCleanupManaged is plain `spawn cleanup`: it discovers spawn's resources
+// in regions, reports each by splitCleanupResources' bucket, and removes the
+// removable ones, in deletion order, once confirmed (or previews them with
+// --dry-run).
+func runCleanupManaged(ctx context.Context, cmd *cobra.Command, api cleanupManagedAPI, regions []string, onlyMine bool) error {
+	errOut := cmd.ErrOrStderr()
 	var found []aws.ManagedResource
 	for _, region := range regions {
-		rs, _, derr := client.DiscoverManagedResources(ctx, aws.DiscoverOptions{Region: region, OnlyMine: onlyMine})
+		rs, _, derr := api.DiscoverManagedResources(ctx, aws.DiscoverOptions{Region: region, OnlyMine: onlyMine})
 		if derr != nil {
-			fmt.Fprintf(os.Stderr, "⚠️  %s: %v\n", region, derr)
+			fmt.Fprintf(errOut, "⚠️  %s: %v\n", region, derr)
 			continue
 		}
 		found = append(found, rs...)
@@ -267,27 +288,27 @@ func runCleanup(cmd *cobra.Command, args []string) error {
 	printResourceTable(cmd, found)
 
 	if len(addresses) > 0 {
-		fmt.Fprintf(os.Stderr, "\nℹ️  %d Elastic IP(s) shown are user-owned — spawn never releases an EIP it did not allocate. If unneeded, release each yourself:\n", len(addresses))
+		fmt.Fprintf(errOut, "\nℹ️  %d Elastic IP(s) shown are user-owned — spawn never releases an EIP it did not allocate. If unneeded, release each yourself:\n", len(addresses))
 		for _, a := range addresses {
-			fmt.Fprintf(os.Stderr, "    aws ec2 release-address --allocation-id %s   # %s (%s)\n", a.ID, a.PublicIP, a.Region)
+			fmt.Fprintf(errOut, "    aws ec2 release-address --allocation-id %s   # %s (%s)\n", a.ID, a.PublicIP, a.Region)
 		}
 	}
 
 	if len(running) > 0 {
-		fmt.Fprintf(os.Stderr, "\n⚠️  %d running/pending instance(s) will NOT be removed (stop or terminate them first):\n", len(running))
+		fmt.Fprintf(errOut, "\n⚠️  %d running/pending instance(s) will NOT be removed (stop or terminate them first):\n", len(running))
 		for _, r := range running {
-			fmt.Fprintf(os.Stderr, "    %s (%s)\n", r.ID, r.Region)
+			fmt.Fprintf(errOut, "    %s (%s)\n", r.ID, r.Region)
 		}
 		if cleanupDryRun {
 			// Preview mode: just report and stop.
 		} else {
-			fmt.Fprintln(os.Stderr, "\nRefusing to clean up shared infrastructure while instances are still running.")
+			fmt.Fprintln(errOut, "\nRefusing to clean up shared infrastructure while instances are still running.")
 			return fmt.Errorf("running instances present; stop/terminate them or wait for TTL, then re-run")
 		}
 	}
 
 	if len(notYet) > 0 {
-		fmt.Fprintf(os.Stderr, "\nℹ️  %d resource(s) are reported but not removed:\n", len(notYet))
+		fmt.Fprintf(errOut, "\nℹ️  %d resource(s) are reported but not removed:\n", len(notYet))
 		for _, r := range notYet {
 			// Say WHY per item: the two reasons are unrelated, and a single
 			// blanket sentence was wrong for one of them.
@@ -297,6 +318,8 @@ func runCleanup(cmd *cobra.Command, args []string) error {
 				reason = keptNotYetReason(r)
 			case isOtherTools(r):
 				reason = otherToolNotYetReason(r)
+			case aws.IsReaperResource(r):
+				reason = reaperNotYetReason
 			case !aws.OwnedBySpawn(r) && r.State != "deleted":
 				reason = notSpawnsNotYetReason(r)
 			case aws.IsSharedSporedIdentity(r):
@@ -307,15 +330,17 @@ func runCleanup(cmd *cobra.Command, args []string) error {
 				reason = "an S3 bucket; never removed here (spawn cleanup --buckets removes spawn's staging and results buckets once empty for " + bucketGraceDays() + ")"
 			case aws.IsSpawnAllocatedAddress(r):
 				reason = launchAddressNotYetReason(r)
+			case !aws.CanRemove(r):
+				reason = cannotRemoveNotYetReason(r)
 			}
-			fmt.Fprintf(os.Stderr, "    %s (%s) — %s\n", r.ID, r.Region, reason)
+			fmt.Fprintf(errOut, "    %s (%s) — %s\n", r.ID, r.Region, reason)
 		}
 	}
 
 	if len(alreadyGone) > 0 {
-		fmt.Fprintf(os.Stderr, "\nℹ️  %d resource(s) shown are tag-mapping residue for things that no longer exist (the Resource Groups Tagging API's index outlives the resource) — nothing to remove for these:\n", len(alreadyGone))
+		fmt.Fprintf(errOut, "\nℹ️  %d resource(s) shown are tag-mapping residue for things that no longer exist (the Resource Groups Tagging API's index outlives the resource) — nothing to remove for these:\n", len(alreadyGone))
 		for _, r := range alreadyGone {
-			fmt.Fprintf(os.Stderr, "    %s %s (%s)\n", r.ResourceType, r.ID, r.Region)
+			fmt.Fprintf(errOut, "    %s %s (%s)\n", r.ResourceType, r.ID, r.Region)
 		}
 	}
 
@@ -352,9 +377,9 @@ func runCleanup(cmd *cobra.Command, args []string) error {
 
 	removed, failed := 0, 0
 	for _, r := range deletionOrderCmd(removable) {
-		if rerr := client.RemoveResource(ctx, r); rerr != nil {
+		if rerr := api.RemoveResource(ctx, r); rerr != nil {
 			failed++
-			fmt.Fprintf(os.Stderr, "  ✗ %s %s (%s): %v\n", r.Service, r.ID, r.Region, rerr)
+			fmt.Fprintf(errOut, "  ✗ %s %s (%s): %v\n", r.Service, r.ID, r.Region, rerr)
 			writeCleanupLog(logFile, fmt.Sprintf("FAILED %s\t%s\t%s\t%v", r.ARN, r.Region, r.ResourceType, rerr))
 			continue
 		}
@@ -391,13 +416,17 @@ func runCleanup(cmd *cobra.Command, args []string) error {
 //     the real confirmation prompt (spawn#516) — they must be split out, not
 //     folded into removable just because they aren't running or an address.
 //   - notYet: resources that exist but are not removed: one tagged to be kept
-//     (aws.IsKeptByTag, spawn#1686), and those that cannot be removed yet, such
-//     as a placement group that still has members. EC2 refuses to delete one, so
-//     offering it is a wait ending in a failure. Kept OUT of `running`, which
-//     aborts the whole cleanup: a group whose only members are stopped
-//     instances must not block cleanup from terminating those very instances
-//     (#685). Reported, not acted on; the next sweep picks it up.
-//   - removable: everything else, the actual candidates for RemoveResource.
+//     (aws.IsKeptByTag, spawn#1686); the self-hosted reaper's, which
+//     `spawn reaper teardown` removes (aws.IsReaperResource, spawn#1821); one
+//     of a kind RemoveResource has no remover for (aws.CanRemove, spawn#1821);
+//     and those that cannot be removed yet, such as a placement group that
+//     still has members. EC2 refuses to delete one, so offering it is a wait
+//     ending in a failure. Kept OUT of `running`, which aborts the whole
+//     cleanup: a group whose only members are stopped instances must not
+//     block cleanup from terminating those very instances (#685). Reported,
+//     not acted on; the next sweep picks it up.
+//   - removable: everything else, the actual candidates for RemoveResource,
+//     each of a kind it can remove (aws.CanRemove).
 func splitCleanupResources(found []aws.ManagedResource) (running, addresses, alreadyGone, notYet, removable []aws.ManagedResource) {
 	for _, r := range found {
 		switch {
@@ -413,6 +442,13 @@ func splitCleanupResources(found []aws.ManagedResource) (running, addresses, alr
 			// stamped on it (an IAM role or profile before spawn#1800, an
 			// instance it launched, that launch's Elastic IP): reported,
 			// never removed.
+			notYet = append(notYet, r)
+		case aws.IsReaperResource(r):
+			// The self-hosted reaper's (spore-host:component=ttl-reaper):
+			// spawn's, but `spawn reaper teardown` or the reaper's own
+			// self-removal removes it, with the rest of the reaper and in
+			// order. Removing some of it here would leave the reaper half
+			// removed (spawn#1821).
 			notYet = append(notYet, r)
 		case aws.IsOrphanedSpawnAddress(r):
 			// An Elastic IP a multi-interface EFA launch allocated whose instance
@@ -450,6 +486,12 @@ func splitCleanupResources(found []aws.ManagedResource) (running, addresses, alr
 			// Found by the legacy spawn:managed tag alone (spawn#1658): only
 			// spore-host:managed-by=spawn makes a resource spawn's, so it is
 			// reported and never removed here.
+			notYet = append(notYet, r)
+		case !aws.CanRemove(r):
+			// A kind RemoveResource has no remover for (a managed policy, a
+			// Lambda function, an EventBridge rule, ...): offering it was a
+			// promise ending in "don't know how to remove", and counting it
+			// overstated the dry run and the prompt (spawn#1821).
 			notYet = append(notYet, r)
 		default:
 			removable = append(removable, r)
@@ -510,6 +552,17 @@ func isOtherTools(r aws.ManagedResource) bool {
 func otherToolNotYetReason(r aws.ManagedResource) string {
 	tool, _ := aws.OtherTool(r)
 	return fmt.Sprintf("%s's (tagged %s=%s), not spawn's; never removed here", tool, libtags.ManagedBy, tool)
+}
+
+// reaperNotYetReason is why cleanup reports a resource of the self-hosted
+// reaper (aws.IsReaperResource) and leaves it (spawn#1821).
+const reaperNotYetReason = "part of the self-hosted TTL reaper (`spawn reaper deploy`): " +
+	"'spawn reaper teardown' removes it with the rest of the reaper, in order; never removed here"
+
+// cannotRemoveNotYetReason is why cleanup reports a resource of a kind it has
+// no remover for (aws.CanRemove) and leaves it (spawn#1821).
+func cannotRemoveNotYetReason(r aws.ManagedResource) string {
+	return fmt.Sprintf("cleanup does not remove %s %s; reported, never removed here", r.Service, r.ResourceType)
 }
 
 // notSpawnsNotYetReason is why cleanup reports a resource it found by the
