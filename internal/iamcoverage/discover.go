@@ -91,12 +91,14 @@ type Program struct {
 	cg    *callgraph.Graph
 	byStr map[string]*ssa.Function
 	mains []*ssa.Function
+	libs  []*ssa.Function
 	ops   map[*ssa.Function][]siteOp // memoized per-function scan
 }
 
 type siteOp struct {
 	site Site
 	op   foundOp
+	ins  ssa.Instruction // the instruction that makes it
 }
 
 // LoadConfig selects what to load.
@@ -111,6 +113,14 @@ type LoadConfig struct {
 	// Root, if set, is the directory call-site positions are reported
 	// relative to (the repository root, for stable messages and docs).
 	Root string
+	// Libraries are import paths of packages that other programs import
+	// (spawn's public surface, api/public-surface.txt). Each is loaded with
+	// the patterns, and every exported function in it, and every exported
+	// method of an exported type, is an entry point as well (Libraries): an
+	// embedding (lagotto, spore-host-mcp) calls them whether or not this
+	// program's own main does (spawn#1754). Load fails on a library it did
+	// not load, rather than return fewer roots.
+	Libraries []string
 }
 
 // Load type-checks the patterns and their dependencies from source and builds
@@ -125,7 +135,7 @@ func Load(cfg LoadConfig) (*Program, error) {
 		"GOOS="+cfg.GOOS, "GOARCH="+cfg.GOARCH, "CGO_ENABLED=0",
 		"GOFLAGS=-mod=readonly", "GOPROXY=off", "GOWORK=off")
 	pcfg := &packages.Config{Mode: packages.LoadAllSyntax, Dir: cfg.Dir, Env: env, Tests: false}
-	pkgs, err := packages.Load(pcfg, cfg.Patterns...)
+	pkgs, err := packages.Load(pcfg, append(append([]string{}, cfg.Patterns...), cfg.Libraries...)...)
 	if err != nil {
 		return nil, fmt.Errorf("load %v in %s: %w", cfg.Patterns, cfg.Dir, err)
 	}
@@ -173,6 +183,18 @@ func Load(cfg LoadConfig) (*Program, error) {
 		mains = append(mains, mf)
 		roots = append(roots, mf, m.Func("init"))
 	}
+	var libs []*ssa.Function
+	for _, path := range cfg.Libraries {
+		lp := prog.ImportedPackage(path)
+		if lp == nil {
+			return nil, fmt.Errorf("library %s was not loaded (Libraries takes import paths)", path)
+		}
+		libs = append(libs, exportedFuncs(prog, lp)...)
+		if init := lp.Func("init"); init != nil {
+			roots = append(roots, init)
+		}
+	}
+	roots = append(roots, libs...)
 	res := rta.Analyze(roots, true)
 	// The Lambda runtime invokes the handler by reflection, so no call edge
 	// reaches it and RTA would find a lambda's main calls nothing. Every
@@ -201,12 +223,54 @@ func Load(cfg LoadConfig) (*Program, error) {
 			root = abs + string(filepath.Separator)
 		}
 	}
-	return &Program{root: root, fset: prog.Fset, cg: cg, byStr: byStr, mains: mains, ops: map[*ssa.Function][]siteOp{}}, nil
+	return &Program{root: root, fset: prog.Fset, cg: cg, byStr: byStr, mains: mains, libs: libs, ops: map[*ssa.Function][]siteOp{}}, nil
 }
 
 // Mains returns the program's entry points: each main function, plus every
 // handler passed to the Lambda runtime.
 func (p *Program) Mains() []*ssa.Function { return p.mains }
+
+// Libraries returns the exported functions and methods of
+// LoadConfig.Libraries, sorted by name: the entry points another program
+// that imports them has.
+func (p *Program) Libraries() []*ssa.Function { return p.libs }
+
+// exportedFuncs is every exported, non-generic function of pkg, and every
+// exported method of its exported, non-generic, non-interface types (on the
+// value and the pointer), sorted by name.
+func exportedFuncs(prog *ssa.Program, pkg *ssa.Package) []*ssa.Function {
+	seen := map[*ssa.Function]bool{}
+	var out []*ssa.Function
+	add := func(f *ssa.Function) {
+		if f != nil && !seen[f] {
+			seen[f] = true
+			out = append(out, f)
+		}
+	}
+	for _, mem := range pkg.Members {
+		switch m := mem.(type) {
+		case *ssa.Function:
+			if m.Object() != nil && m.Object().Exported() && m.TypeParams().Len() == 0 {
+				add(m)
+			}
+		case *ssa.Type:
+			named, ok := m.Type().(*types.Named)
+			if !ok || !m.Object().Exported() || named.TypeParams().Len() > 0 || types.IsInterface(named) {
+				continue
+			}
+			for _, recv := range []types.Type{named, types.NewPointer(named)} {
+				ms := prog.MethodSets.MethodSet(recv)
+				for i := 0; i < ms.Len(); i++ {
+					if sel := ms.At(i); sel.Obj().Exported() {
+						add(prog.MethodValue(sel))
+					}
+				}
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].String() < out[j].String() })
+	return out
+}
 
 // lambdaRuntime is the package whose Start functions take a handler.
 const lambdaRuntime = "github.com/aws/aws-lambda-go/lambda"
@@ -345,6 +409,19 @@ func (inv Inventory) Sorted() []string {
 // Calls returns the IAM actions needed by everything reachable from roots
 // without passing through a cut. Cuts themselves are not scanned.
 func (p *Program) Calls(roots, cuts []*ssa.Function) Inventory {
+	return p.CallsFenced(roots, cuts, nil)
+}
+
+// A Fence cuts at an instruction rather than at a whole function: an
+// instruction of f it covers is neither followed (a call it makes) nor
+// scanned (an operation it makes). A lease mark is one: what a function does
+// after its mark is covered by it, and what it does before is not
+// (spawn#1754).
+type Fence func(f *ssa.Function, ins ssa.Instruction) bool
+
+// CallsFenced is Calls, with fence (which may be nil) cutting at the
+// instructions it covers.
+func (p *Program) CallsFenced(roots, cuts []*ssa.Function, fence Fence) Inventory {
 	cut := map[*ssa.Function]bool{}
 	for _, c := range cuts {
 		cut[c] = true
@@ -368,6 +445,9 @@ func (p *Program) Calls(roots, cuts []*ssa.Function) Inventory {
 		}
 		for _, e := range n.Out {
 			g := e.Callee.Func
+			if fence != nil && e.Site != nil && fence(f, e.Site) {
+				continue
+			}
 			if !seen[g] && !cut[g] {
 				seen[g] = true
 				parent[g] = f
@@ -380,6 +460,9 @@ func (p *Program) Calls(roots, cuts []*ssa.Function) Inventory {
 	unmapped := map[string]bool{}
 	for f := range seen {
 		for _, so := range p.opsIn(f) {
+			if fence != nil && fence(f, so.ins) {
+				continue
+			}
 			if so.op.err != "" {
 				unmapped[fmt.Sprintf("%s at %s (%s)", so.op.display, so.site.Pos, so.op.err)] = true
 				continue
@@ -410,7 +493,7 @@ func (p *Program) opsIn(f *ssa.Function) []siteOp {
 		for _, b := range f.Blocks {
 			for _, ins := range b.Instrs {
 				for _, op := range operationsAt(ins, p.cg) {
-					out = append(out, siteOp{site: Site{Func: f.String(), Pos: p.pos(ins.Pos(), f), Op: op.display}, op: op})
+					out = append(out, siteOp{site: Site{Func: f.String(), Pos: p.pos(ins.Pos(), f), Op: op.display}, op: op, ins: ins})
 				}
 			}
 		}

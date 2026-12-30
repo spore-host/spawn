@@ -556,6 +556,7 @@ func (c *Client) createOrGetInstanceProfile(ctx context.Context, config IAMRoleC
 	if err := lifecyclemark.Mark(ctx, c.cfg, lifecyclemark.ScopeGlobal); err != nil {
 		return "", err
 	}
+	waited := c.globalWaitedOut(ctx) // what the profile is known to exist after (spawn#1754)
 	iamClient := iam.NewFromConfig(c.cfg)
 
 	// Generate role name if not provided
@@ -769,6 +770,7 @@ func (c *Client) createOrGetInstanceProfile(ctx context.Context, config IAMRoleC
 
 	// Return the profile name, not the ARN — EC2 RunInstances iamInstanceProfile.name
 	// expects the bare name, not "arn:aws:iam::ACCOUNT:instance-profile/NAME".
+	profileKnown(profileName, waited)
 	return profileName, nil
 }
 
@@ -1884,6 +1886,7 @@ func (c *Client) SetupSporedIAMRole(ctx context.Context) (string, error) {
 	if err := lifecyclemark.Mark(ctx, c.cfg, lifecyclemark.ScopeGlobal); err != nil { // before the shared spored role (spawn#1654)
 		return "", err
 	}
+	waited := c.globalWaitedOut(ctx) // what the profile is known to exist after (spawn#1754)
 	iamClient := iam.NewFromConfig(c.cfg)
 
 	roleName := SporedRoleName
@@ -2031,6 +2034,7 @@ func (c *Client) SetupSporedIAMRole(ctx context.Context) (string, error) {
 		waitForInstanceProfile(ctx, iamClient, instanceProfileName)
 	}
 
+	profileKnown(instanceProfileName, waited)
 	return instanceProfileName, nil
 }
 

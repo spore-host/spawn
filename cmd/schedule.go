@@ -613,10 +613,13 @@ func runScheduleResume(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	// With no scopes (no credentials for the record's account) Mark marks
+	// nothing; it is called on every path all the same, so the resume below
+	// runs after it (spawn#1754).
+	if err := lifecyclemark.Mark(ctx, markCfg, scopes...); err != nil {
+		return err
+	}
 	if len(scopes) > 0 {
-		if err := lifecyclemark.Mark(ctx, markCfg, scopes...); err != nil {
-			return err
-		}
 		// Then, still before the record goes active, each spawn-instance-*
 		// profile the schedule's params name is stamped spawn:last-launch,
 		// with the same credentials, for the record's account (spawn#1802).

@@ -301,6 +301,9 @@ func (c *Client) LaunchWithZoneFallback(ctx context.Context, launchConfig Launch
 	if err := lifecyclemark.Mark(ctx, c.cfg, lifecyclemark.LaunchScopes(c.regionalConfig(launchConfig.Region).Region, launchConfig.IamInstanceProfile)...); err != nil {
 		return nil, err
 	}
+	if err := c.recheckReusedProfile(ctx, launchConfig.IamInstanceProfile); err != nil { // spawn#1754, as Launch
+		return nil, err
+	}
 	p, err := c.prepareLaunch(ctx, launchConfig)
 	if err != nil {
 		return nil, err
