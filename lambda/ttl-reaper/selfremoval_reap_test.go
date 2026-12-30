@@ -84,6 +84,28 @@ func (w *idleWorld) globalReleased() {
 	}
 }
 
+// wantResidue fails unless spawn's residue marker is in the control table
+// (want) or is not (spore-host/libs#118). The marker names what the removal
+// leaves: the teardown invoke role and the reaper region's schedule group.
+func (w *idleWorld) wantResidue(want bool) {
+	w.t.Helper()
+	r, ok, err := w.lease.GetResidue(context.Background(), fs.Tool)
+	if err != nil {
+		w.t.Fatalf("read the residue marker: %v", err)
+	}
+	if ok != want {
+		w.t.Fatalf("residue marker present %v, want %v (%+v)\n%s", ok, want, r, w.logs.String())
+	}
+	if !want {
+		return
+	}
+	wantRes := []string{reaperdeploy.TeardownInvokeRoleARN(idleAcct), reaperdeploy.TeardownScheduleGroupARN("us-east-1", idleAcct)}
+	slices.Sort(wantRes)
+	if !slices.Equal(r.Resources, wantRes) {
+		w.t.Errorf("the residue marker names %v, want %v", r.Resources, wantRes)
+	}
+}
+
 // The reap, end to end: the calls are exactly the plan's, in its order, each
 // right after a heartbeat of the global lease; the jobs run at their offsets
 // from when the removal is planned, as the invoke role, and delete
@@ -138,7 +160,16 @@ func TestSelfRemovalReapCarriesOutThePlan(t *testing.T) {
 	if w.exists(string(fs.Tool), lifecycle.ScopeGlobal) {
 		t.Errorf("the global lease is not finished\n%s", logs)
 	}
+	// Finished with the residue marker in its place, which keeps the
+	// control table for spawn's last mile (spore-host/libs#118).
+	w.wantResidue(true)
+	// In the one transaction that finishes the lease, not written after it.
+	if strings.Contains(logs, "reaper-selfremoval: account="+idleAcct+": the residue marker") {
+		t.Errorf("the marker was written alone, after the lease was finished:\n%s", logs)
+	}
 	wantLogs(t, logs,
+		"the residue marker residue#spawn is written for",
+		"it keeps the lifecycle table in us-east-1",
 		"reaper-selfremoval REAP account="+idleAcct+" region=us-east-1 step=1/13 action=delete-artifact-bucket result=done name="+selfBucket,
 		"step=3/13 action=one-shot result=done name="+reaperdeploy.JobFunctionDelete,
 		"step=13/13 action=remove-permission result=done name="+reaperdeploy.InstanceEventRuleName,
@@ -290,6 +321,7 @@ func TestSelfRemovalReapAndALostLease(t *testing.T) {
 		}
 		wantLogs(t, logs, "action=delete-artifact-bucket result=stopped", "stopped before the point of no return",
 			"the global lease was lost (a creator marked the scope active), so the reaper stays")
+		w.wantResidue(false) // the reaper stays: nothing is left behind
 		if strings.Contains(logs, "so that the reaper's own removal is planned again") {
 			t.Errorf("a lost lease is not the reaper's to release:\n%s", logs)
 		}
@@ -308,7 +340,10 @@ func TestSelfRemovalReapAndALostLease(t *testing.T) {
 		if !w.exists(string(fs.Tool), lifecycle.ScopeGlobal) {
 			t.Error("the reaper finished a lease a creator took")
 		}
-		wantLogs(t, logs, "heartbeat failed after the point of no return", "`spawn reaper deploy` puts one back")
+		// The reaper is going all the same: the marker is written alone.
+		w.wantResidue(true)
+		wantLogs(t, logs, "heartbeat failed after the point of no return", "`spawn reaper deploy` puts one back",
+			"reaper-selfremoval: account="+idleAcct+": the residue marker residue#spawn is written for")
 	})
 }
 

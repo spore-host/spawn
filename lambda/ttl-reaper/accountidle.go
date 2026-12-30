@@ -933,6 +933,8 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 		}
 		logMargin(ctx, acct, j.scope, began)
 		scope := j.scope
+		// removal is the global scope's self-removal, once planned.
+		var removal removalOutcome
 		if held {
 			sum.AccountIdleHeld++
 			log.Printf("account-idle: account=%s region=%s: idle for %s, past the grace; held until %s are too, so the reaper's "+
@@ -1093,7 +1095,6 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 			// (selfRemovalLeaseEnd).
 			if selfRemoval {
 				leaseWhy := selfRemovalLeaseBlocker(r.spawnReaps(), end, calqueDeleted)
-				var removal removalOutcome
 				switch why := selfRemovalBlocker(judged, reported, heldScopes); {
 				case !h.none():
 					sum.SelfRemovalBlocked++
@@ -1131,7 +1132,14 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 			releaseLease(ctx, lease, acct.accountID, scope)
 			continue
 		}
-		if err := r.endLease(ctx, acct, string(fs.Tool), scope, lease, end, true, sum); err != nil && scope != lifecycle.ScopeGlobal {
+		endErr := r.endLease(ctx, acct, string(fs.Tool), scope, lease, end, true, sum)
+		if removal.committed && end != endFinishLeavingResidue {
+			// The reaper is going, and its global lease was not finished
+			// with the marker (lost, or released): the marker is written
+			// alone (spore-host/libs#118).
+			r.markResidue(ctx, acct)
+		}
+		if err := endErr; err != nil && scope != lifecycle.ScopeGlobal {
 			// A regional lease the reap was to finish and could not (taken
 			// by a creator after the reap's last heartbeat, or a write that
 			// failed) goes stale, and the scope is judged again: the reaper

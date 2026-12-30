@@ -209,6 +209,38 @@ func (r *reaper) selfRemovalApplies(acct account) bool {
 	return r.self != nil && r.selfRemoval != selfRemovalOff && r.selfRemoval != "" && acct.accountID == r.self.accountID
 }
 
+// selfResidue is what a committed self-removal leaves in acct, for spawn's
+// residue marker (spore-host/libs#118): the teardown invoke role and the
+// reaper region's teardown schedule group, which spawn's last mile
+// (lastmilespawn.Residue) or `spawn reaper teardown` removes.
+func (r *reaper) selfResidue(acct account) []string {
+	region := leaseControlRegion
+	if r.self != nil {
+		region = r.self.region
+	}
+	return []string{
+		reaperdeploy.TeardownInvokeRoleARN(acct.accountID),
+		reaperdeploy.TeardownScheduleGroupARN(region, acct.accountID),
+	}
+}
+
+// markResidue writes spawn's residue marker for a committed self-removal
+// whose global lease was not finished with it: lost to a creator, or
+// released. The item, or the marker, keeps the control table while the
+// residue is left (spore-host/libs#118); a failure is logged, and
+// keepsControlTable still keeps that table in this account.
+func (r *reaper) markResidue(ctx context.Context, acct account) {
+	ectx, cancel := endFresh(ctx)
+	defer cancel()
+	residue := r.selfResidue(acct)
+	if err := acct.lease.MarkResidue(ectx, fs.Tool, residue); err != nil {
+		log.Printf("reaper-selfremoval: account=%s: write the residue marker %s: %v", acct.accountID, lifecycle.ResidueKey(fs.Tool), err)
+		return
+	}
+	log.Printf("reaper-selfremoval: account=%s: the residue marker %s is written for %s (spore-host/libs#118)",
+		acct.accountID, lifecycle.ResidueKey(fs.Tool), strings.Join(residue, ", "))
+}
+
 // keepsControlTable reports whether the reaper leaves the lifecycle table in
 // tableRegion when a lease it ends there leaves the table empty: the control
 // region's table in a self-hosted reaper's own account, whatever
@@ -600,7 +632,14 @@ func (r *reaper) selfRemovalLeaseEnd(acct account, end leaseEnd, out removalOutc
 	if out.leaseLost {
 		return endLost
 	}
-	if mode, _ := r.selfRemovalMode(); mode != selfRemovalReap || out.committed || end != endFinish {
+	mode, _ := r.selfRemovalMode()
+	if mode == selfRemovalReap && out.committed && end == endFinish {
+		// The reaper is going and leaves its teardown residue: the lease
+		// is finished with spawn's residue marker written in its place
+		// (spore-host/libs#118).
+		return endFinishLeavingResidue
+	}
+	if mode != selfRemovalReap || out.committed || end != endFinish {
 		return end
 	}
 	log.Printf("reaper-selfremoval: account=%s: the global lease is released, not finished, so that the reaper's own removal "+

@@ -396,6 +396,13 @@ const (
 	// endLost: the lease was taken from the sweep mid-reap; nothing to give
 	// back.
 	endLost
+	// endFinishLeavingResidue: the global lease of a self-hosted reaper whose
+	// removal committed. Lease.FinishLeavingResidue deletes the item and
+	// writes spawn's residue marker in one transaction (spore-host/libs#118),
+	// so no tool closes the control table while the teardown residue is
+	// left; spawn's last mile, or `spawn reaper teardown`, clears it once
+	// the residue is gone.
+	endFinishLeavingResidue
 )
 
 func (e leaseEnd) String() string {
@@ -404,6 +411,8 @@ func (e leaseEnd) String() string {
 		return "finish"
 	case endLost:
 		return "lost"
+	case endFinishLeavingResidue:
+		return "finish, leaving the residue marker"
 	}
 	return "release"
 }
@@ -625,7 +634,19 @@ func (r *reaper) endLease(ctx context.Context, acct account, tool, scope string,
 		}
 		return nil
 	}
-	if err := lease.Finish(ectx); err != nil {
+	if end == endFinishLeavingResidue {
+		residue := r.selfResidue(acct)
+		if err := lease.FinishLeavingResidue(ectx, residue); err != nil {
+			// A lost lease is not finished, but the marker is written alone
+			// unless err says it was not (lifecycle.Lease.FinishLeavingResidue).
+			log.Printf("account-idle:%s account=%s region=%s: finish the lease leaving %s: %v", who, acct.accountID, scope,
+				lifecycle.ResidueKey(fs.Tool), err)
+			return err
+		}
+		log.Printf("account-idle:%s account=%s region=%s: the residue marker %s is written for %s: it keeps the lifecycle table in %s "+
+			"until spawn's last mile or `spawn reaper teardown` removes them (spore-host/libs#118)",
+			who, acct.accountID, scope, lifecycle.ResidueKey(fs.Tool), strings.Join(residue, ", "), leaseControlRegion)
+	} else if err := lease.Finish(ectx); err != nil {
 		log.Printf("account-idle:%s account=%s region=%s: finish the lease: %v; it goes stale and the scope is judged again", who, acct.accountID, scope, err)
 		return err
 	}

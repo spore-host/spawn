@@ -14,6 +14,8 @@ import (
 	"github.com/spf13/pflag"
 
 	sdkaws "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/spore-host/libs/lifecycle"
+	"github.com/spore-host/libs/tags"
 	spawnaws "github.com/spore-host/spawn/pkg/aws"
 	"github.com/spore-host/spawn/pkg/reaperconfig"
 	"github.com/spore-host/spawn/pkg/reaperdeploy"
@@ -566,12 +568,17 @@ func runReaperTeardown(cmd *cobra.Command, _ []string) error {
 	// Teardown used to assume the default, so a reaper deployed with --bucket
 	// left its bucket behind while reporting a clean teardown (#1157).
 	bucket := reaperTeardownBucket(ctx, cmd.Flags(), d, account, region)
+	// spawn's residue marker (spore-host/libs#118), read before the
+	// teardown: a self-removal that committed wrote it, naming the residue
+	// this teardown removes. Cleared after, only as read.
+	marker, hasMarker := readResidueMarker(ctx, out)
 	removed, err := d.Teardown(ctx, reaperdeploy.TeardownOptions{
 		Bucket:         bucket,
 		KeepArtifacts:  reaperKeepArtifacts,
 		ForceArtifacts: reaperForceArtifacts,
 		KeepLogs:       reaperKeepLogs,
 	})
+	removed = clearResidueMarker(ctx, out, marker, hasMarker && err == nil, removed, account, region)
 	for _, r := range removed {
 		fmt.Fprintf(out, "  - %s\n", r)
 	}
@@ -584,6 +591,68 @@ func runReaperTeardown(cmd *cobra.Command, _ []string) error {
 	}
 	fmt.Fprintf(out, "\nNothing out-of-band reclaims resources in this account now — 'spawn doctor' will say so.\n")
 	return nil
+}
+
+// residueMarkerRead is spawn's residue marker as read before a teardown.
+type residueMarkerRead struct {
+	m reaperdeploy.ResidueMarker
+	r lifecycle.Residue
+}
+
+// readResidueMarker reads spawn's residue marker with the caller's
+// credentials. A failed read is noted and the teardown goes on: the marker,
+// if any, is then left for spawn's last mile.
+func readResidueMarker(ctx context.Context, out io.Writer) (residueMarkerRead, bool) {
+	m, err := reaperTeardownResidue(ctx)
+	if err != nil {
+		fmt.Fprintf(out, "Not reading spawn's residue marker (spore-host/libs#118): %v\n", err)
+		return residueMarkerRead{}, false
+	}
+	r, ok, err := m.GetResidue(ctx, tags.ToolSpawn)
+	if err != nil {
+		fmt.Fprintf(out, "Not reading spawn's residue marker (spore-host/libs#118): %v\n", err)
+		return residueMarkerRead{}, false
+	}
+	return residueMarkerRead{m: m, r: r}, ok
+}
+
+// clearResidueMarker clears spawn's residue marker, as read before the
+// teardown, after a teardown (do: one that removed everything it set out
+// to, with a marker read) that left none of the self-removal's residue, and
+// returns the teardown's list with what it did appended. A marker it cannot
+// clear is left, with a note: it keeps the us-east-1 lifecycle table, which
+// costs nothing, and spawn's last mile clears it.
+func clearResidueMarker(ctx context.Context, out io.Writer, marker residueMarkerRead, do bool, removed []string, account, region string) []string {
+	if !do || leftAnyResidue(removed) {
+		return removed
+	}
+	line, err := reaperdeploy.ClearResidueAfterTeardown(ctx, marker.m, marker.r, account, region)
+	if err != nil {
+		fmt.Fprintf(out, "Could not clear spawn's residue marker: %v. It keeps the us-east-1 lifecycle table, which costs nothing; spawn's last mile clears it.\n", err)
+		return removed
+	}
+	return append(removed, line)
+}
+
+// leftAnyResidue reports whether a teardown's list says it left part of the
+// self-removal's residue (the schedule group, with no Scheduler client).
+func leftAnyResidue(removed []string) bool {
+	for _, r := range removed {
+		if strings.HasPrefix(r, "left schedule group ") {
+			return true
+		}
+	}
+	return false
+}
+
+// reaperTeardownResidue is the residue marker's client over the caller's
+// credentials; a seam for tests.
+var reaperTeardownResidue = func(ctx context.Context) (reaperdeploy.ResidueMarker, error) {
+	client, err := spawnaws.NewClientWithRegion(ctx, reaperRegion)
+	if err != nil {
+		return nil, err
+	}
+	return reaperdeploy.NewResidueMarker(client.Config())
 }
 
 // reaperTeardownBucket picks the artifact bucket teardown removes.

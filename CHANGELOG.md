@@ -79,6 +79,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `REAPER_CALQUE_IDLE=reap`, now reads the regions at once too, 8 at a time.
   calque v0.14.0 also raises the reaper's minimum AWS SDK, OpenTelemetry
   and gRPC versions (patch and minor updates).
+- **A committed self-removal leaves spawn's residue marker** (spore-host/libs#118,
+  libs v0.67.0). The run that commits the reaper's removal now finishes the
+  global lease with `residue#spawn` written in the same transaction. The
+  marker names the teardown invoke role and the region's teardown schedule
+  group. A lease lost after the point of no return writes the marker alone.
+  While the marker is there, no tool closes the us-east-1
+  `spore-host-lifecycle` table, so spawn's last mile can still take the
+  global lease to remove that residue. Before, lagotto's or calque's last
+  mile could close the empty table and strand it. `spawn reaper teardown`
+  reads the marker before it starts. Once it has removed everything the
+  marker names, it clears the marker, but only if no one wrote it again
+  meanwhile. That needs `dynamodb:DeleteItem` on the table, which
+  `spore-host/spawn-user-lifecycle` already grants.
 
 ## [0.191.0] - 2027-01-01
 
@@ -130,6 +143,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first job leaves nothing pending. `reaper-selfremoval REPORT` lines
   follow the new order.
 
+- **A regional lease the reap couldn't finish now holds the self-removal**
+  (#1761, #1832). A finish that failed, because a creator took the lease
+  after the reap's last heartbeat or the write failed, was logged, and the
+  region still counted as finished. The region is judged again, so the
+  reaper now stays for it.
+
+- **calque's lease, if its turn couldn't finish it, now holds the
+  self-removal** (#1761). calque's turn runs on its own item or on spawn's
+  global turn. A finish that lost the lease (a calque creator or `calque
+  teardown` took it) or failed was ignored, and the removal could be
+  planned. calque is judged again, so the reaper now stays for it:
+  `reaper-selfremoval: account=<id>: not planned: calque: its lease ...`.
+
 ## [0.190.0] - 2026-12-30
 
 ### Changed
@@ -166,20 +192,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   would then plan the removal, and the region's rows and lifecycle item would
   stay for good. A regional lease released or lost mid-reap now holds the
   removal, and the log names the region. Report mode is unchanged. Stranding
-  needed self-removal's reap, which this release adds (#1761).
-
-- **A regional lease the reap couldn't finish now holds the self-removal**
-  (#1761, #1832). A finish that failed, because a creator took the lease
-  after the reap's last heartbeat or the write failed, was logged, and the
-  region still counted as finished. The region is judged again, so the
-  reaper now stays for it.
-
-- **calque's lease, if its turn couldn't finish it, now holds the
-  self-removal** (#1761). calque's turn runs on its own item or on spawn's
-  global turn. A finish that lost the lease (a calque creator or `calque
-  teardown` took it) or failed was ignored, and the removal could be
-  planned. calque is judged again, so the reaper now stays for it:
-  `reaper-selfremoval: account=<id>: not planned: calque: its lease ...`.
+  needed self-removal's reap, which isn't on yet (#1761).
 
 - **A self-hosted reaper no longer plans its own removal while spawn may
   be marked in a region it doesn't scan** (#1830). Its removal waited only
