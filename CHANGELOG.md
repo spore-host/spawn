@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.188.0] - 2026-12-29
+
 ### Changed
 
 - **Only `spore-host:managed-by=spawn` makes a resource spawn's** (#1658,
@@ -16719,7 +16721,8 @@ Initial tagged release from the standalone `spore-host/spawn` repository.
 Older releases are summarized in the
 [GitHub Releases](https://github.com/spore-host/spawn/releases) for this repo.
 
-[Unreleased]: https://github.com/spore-host/spawn/compare/v0.187.0...HEAD
+[Unreleased]: https://github.com/spore-host/spawn/compare/v0.188.0...HEAD
+[0.188.0]: https://github.com/spore-host/spawn/compare/v0.187.0...v0.188.0
 [0.187.0]: https://github.com/spore-host/spawn/compare/v0.186.0...v0.187.0
 [0.186.0]: https://github.com/spore-host/spawn/compare/v0.185.0...v0.186.0
 [0.185.0]: https://github.com/spore-host/spawn/compare/v0.184.0...v0.185.0
