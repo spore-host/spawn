@@ -2,9 +2,13 @@ package reaperdeploy
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
+	cwlogs "github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
+	cwtypes "github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs/types"
+	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -28,8 +32,44 @@ func TestSporeTags_ReaperDeploy(t *testing.T) {
 	var role map[string]string
 	var bucket map[string]string
 	var fn map[string]string
+	// rules and logGroup model what EventBridge and CloudWatch Logs hold: a
+	// rule or group with an entry exists, and PutRule and CreateLogGroup tag
+	// only what they create (#1810). taggedARNs are the ARNs either
+	// service's TagResource named.
+	rules := map[string]map[string]string{}
+	var logGroup map[string]string
+	var taggedARNs []string
+	ruleARNPrefix := "arn:aws:events:us-west-2:123456789012:rule/"
+	merge := func(dst, src map[string]string) {
+		for k, val := range src {
+			dst[k] = val
+		}
+	}
 	cfg := sdkanswer.Config("us-west-2", func(service, op string, in any) (any, error) {
 		switch v := in.(type) {
+		case *eventbridge.PutRuleInput:
+			name := awssdk.ToString(v.Name)
+			if _, ok := rules[name]; !ok {
+				rules[name] = ebTagMap(v.Tags)
+			}
+			return &eventbridge.PutRuleOutput{RuleArn: awssdk.String(ruleARNPrefix + name)}, nil
+		case *eventbridge.ListTagsForResourceInput:
+			return &eventbridge.ListTagsForResourceOutput{Tags: ebTagList(rules[strings.TrimPrefix(awssdk.ToString(v.ResourceARN), ruleARNPrefix)])}, nil
+		case *eventbridge.TagResourceInput:
+			arn := awssdk.ToString(v.ResourceARN)
+			taggedARNs = append(taggedARNs, arn)
+			merge(rules[strings.TrimPrefix(arn, ruleARNPrefix)], ebTagMap(v.Tags))
+		case *cwlogs.CreateLogGroupInput:
+			if logGroup != nil {
+				return nil, &cwtypes.ResourceAlreadyExistsException{Message: awssdk.String("exists")}
+			}
+			logGroup = map[string]string{}
+			merge(logGroup, v.Tags)
+		case *cwlogs.ListTagsForResourceInput:
+			return &cwlogs.ListTagsForResourceOutput{Tags: logGroup}, nil
+		case *cwlogs.TagResourceInput:
+			taggedARNs = append(taggedARNs, awssdk.ToString(v.ResourceArn))
+			merge(logGroup, v.Tags)
 		case *iam.GetRoleInput:
 			if role == nil {
 				return nil, &iamtypes.NoSuchEntityException{Message: awssdk.String("no role")}
@@ -90,5 +130,33 @@ func TestSporeTags_ReaperDeploy(t *testing.T) {
 	}
 	if role[libtags.ManagedBy] != "spawn" || role[libtags.Created] != "2026-01-01T00:00:00Z" {
 		t.Errorf("converged role tags = %v", role)
+	}
+
+	// A re-deploy onto the rules and log group an older spawn left
+	// untagged tags them (#1810), through the real clients: each
+	// TagResource names the rule's ARN from PutRule, and the group's ARN
+	// without the ":*" DescribeLogGroups appends.
+	rules = map[string]map[string]string{RuleName: {}, InstanceEventRuleName: {}}
+	logGroup, taggedARNs = map[string]string{}, nil
+	if _, err := dep.Deploy(context.Background(), opts); err != nil {
+		t.Fatalf("re-Deploy over untagged rules and log group: %v", err)
+	}
+	for what, m := range map[string]map[string]string{
+		"rule " + RuleName: rules[RuleName], "rule " + InstanceEventRuleName: rules[InstanceEventRuleName], "log group": logGroup,
+	} {
+		if m[libtags.ManagedBy] != "spawn" || m[libtags.Component] != "ttl-reaper" || m[libtags.Scope] != "us-west-2" || m[libtags.Role] != "" {
+			t.Errorf("%s tags = %v, want managed-by=spawn, component=ttl-reaper, scope us-west-2 and no spore-host:role", what, m)
+		}
+	}
+	want := []string{ruleARNPrefix + RuleName, ruleARNPrefix + InstanceEventRuleName,
+		"arn:aws:logs:us-west-2:123456789012:log-group:" + LogGroupName()}
+	got := map[string]bool{}
+	for _, a := range taggedARNs {
+		got[a] = true
+	}
+	for _, a := range want {
+		if !got[a] {
+			t.Errorf("no TagResource on %s; tagged %v", a, taggedARNs)
+		}
 	}
 }

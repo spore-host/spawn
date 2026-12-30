@@ -99,6 +99,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `spawn array retry` can now make the IAM calls that set up
     `spored-instance-profile` (docs/reference/cli-iam-actions.md).
 
+- **`spawn reaper deploy` now tags a schedule rule and log group that
+  already exist** (#1810). EventBridge ignores the tags on `PutRule` when
+  it updates an existing rule, and the log group was only tagged when the
+  deploy created it. So a reaper first deployed before spawn tagged its
+  resources kept an untagged schedule rule and log group through every
+  upgrade, and `spawn footprint` listed both as `legacy-name`. A re-deploy
+  now tags both rules and the log group with the reaper's tags and keeps
+  the first `spore-host:created` and `spore-host:owner` they already
+  carry. If tagging is refused, or the existing tags cannot be read, the
+  deploy prints a warning and finishes, and that resource keeps the tags
+  it had.
+  `spawn reaper deploy` now also calls `events:ListTagsForResource`,
+  `logs:ListTagsForResource` and `logs:TagResource`
+  (`docs/reference/cli-iam-actions.md`). The artifact bucket is still
+  never tagged once it exists, because `--bucket` can name a bucket spawn
+  did not create (#1086).
+
 ## [0.186.0] - 2026-12-29
 
 ### Added

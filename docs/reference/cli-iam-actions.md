@@ -218,7 +218,7 @@ and lifecycle client that refuse every write; it never makes one of them:
 | `spawn queue template list` | none |
 | `spawn queue template show` | none |
 | `spawn reaper arm` | `lambda:GetFunction`, `lambda:UpdateFunctionConfiguration` |
-| `spawn reaper deploy` | `dynamodb:ConditionCheckItem`, `dynamodb:CreateTable`, `dynamodb:DeleteItem`, `dynamodb:DescribeTable`, `dynamodb:PutItem`, `dynamodb:TagResource`, `dynamodb:UpdateItem`, `events:DescribeRule`, `events:PutRule`, `events:PutTargets`, `events:TagResource`, `iam:AttachRolePolicy`, `iam:CreateRole`, `iam:GetRole`, `iam:PassRole`, `iam:PutRolePolicy`, `iam:TagRole`, `lambda:AddPermission`, `lambda:CreateFunction`, `lambda:GetFunction`, `lambda:TagResource`, `lambda:UpdateFunctionCode`, `lambda:UpdateFunctionConfiguration`, `logs:CreateLogGroup`, `logs:DescribeLogGroups`, `logs:PutRetentionPolicy`, `s3:CreateBucket`, `s3:ListBucket`, `s3:PutBucketTagging`, `s3:PutObject` |
+| `spawn reaper deploy` | `dynamodb:ConditionCheckItem`, `dynamodb:CreateTable`, `dynamodb:DeleteItem`, `dynamodb:DescribeTable`, `dynamodb:PutItem`, `dynamodb:TagResource`, `dynamodb:UpdateItem`, `events:DescribeRule`, `events:ListTagsForResource`, `events:PutRule`, `events:PutTargets`, `events:TagResource`, `iam:AttachRolePolicy`, `iam:CreateRole`, `iam:GetRole`, `iam:PassRole`, `iam:PutRolePolicy`, `iam:TagRole`, `lambda:AddPermission`, `lambda:CreateFunction`, `lambda:GetFunction`, `lambda:TagResource`, `lambda:UpdateFunctionCode`, `lambda:UpdateFunctionConfiguration`, `logs:CreateLogGroup`, `logs:DescribeLogGroups`, `logs:ListTagsForResource`, `logs:PutRetentionPolicy`, `logs:TagResource`, `s3:CreateBucket`, `s3:ListBucket`, `s3:PutBucketTagging`, `s3:PutObject` |
 | `spawn reaper status` | `events:DescribeRule`, `iam:GetRole`, `lambda:GetFunction`, `lambda:ListFunctions`, `logs:FilterLogEvents` |
 | `spawn reaper teardown` | `dynamodb:GetItem`, `events:DeleteRule`, `events:DescribeRule`, `events:RemoveTargets`, `iam:DeleteRole`, `iam:DeleteRolePolicy`, `iam:DetachRolePolicy`, `iam:GetRole`, `lambda:DeleteFunction`, `lambda:GetFunction`, `lambda:RemovePermission`, `logs:DeleteLogGroup`, `logs:FilterLogEvents`, `s3:DeleteBucket`, `s3:DeleteObject`, `s3:GetBucketTagging`, `s3:ListBucket`, `scheduler:DeleteSchedule`, `scheduler:DeleteScheduleGroup` |
 | `spawn resources` | `ec2:DescribeAddresses`, `ec2:DescribeInstances`, `ec2:DescribePlacementGroups`, `ec2:DescribeRegions`, `ec2:DescribeVolumes`, `tag:GetResources` |
@@ -348,7 +348,7 @@ and lifecycle client that refuse every write; it never makes one of them:
 | `events:DescribeRule` | `spawn reaper deploy`, `spawn reaper status`, `spawn reaper teardown` |
 | `events:ListEventBuses` | `spawn footprint` |
 | `events:ListRules` | `spawn footprint` |
-| `events:ListTagsForResource` | `spawn footprint` |
+| `events:ListTagsForResource` | `spawn footprint`, `spawn reaper deploy` |
 | `events:PutRule` | `spawn reaper deploy` |
 | `events:PutTargets` | `spawn reaper deploy` |
 | `events:RemoveTargets` | `spawn reaper teardown` |
@@ -425,8 +425,9 @@ and lifecycle client that refuse every write; it never makes one of them:
 | `logs:DeleteLogGroup` | `spawn cleanup`, `spawn reaper teardown` |
 | `logs:DescribeLogGroups` | `spawn footprint`, `spawn reaper deploy` |
 | `logs:FilterLogEvents` | `spawn reaper status`, `spawn reaper teardown` |
-| `logs:ListTagsForResource` | `spawn footprint` |
+| `logs:ListTagsForResource` | `spawn footprint`, `spawn reaper deploy` |
 | `logs:PutRetentionPolicy` | `spawn reaper deploy` |
+| `logs:TagResource` | `spawn reaper deploy` |
 | `organizations:DescribeOrganization` | `spawn doctor`, `spawn launch`, `spawn notify register`, `spawn onboard`, `spawn resume`, `spawn sweep resume`, `spawn sweep setup` |
 | `pricing:GetProducts` | `spawn app launch`, `spawn array retry`, `spawn burst`, `spawn cost`, `spawn egress-proxy upgrade`, `spawn image import`, `spawn launch`, `spawn pool create`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn slurm estimate`, `spawn slurm submit`, `spawn sweep resume`, `spawn task run` |
 | `route53:ListHostedZones` | `spawn doctor` |

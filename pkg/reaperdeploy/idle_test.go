@@ -29,6 +29,14 @@ type fakeLogs struct {
 	deleted      bool
 	deleteErr    error
 	createdGroup bool
+
+	// tags are the group's: CreateLogGroup writes them on a group it
+	// creates, and only TagResource changes an existing group's (#1810).
+	// tagErr / listErr, when set, are TagResource's and
+	// ListTagsForResource's answers; taggedARNs the ARNs TagResource named.
+	tags            map[string]string
+	tagErr, listErr error
+	taggedARNs      []string
 }
 
 type logEvent struct {
@@ -64,7 +72,7 @@ func (f *fakeLogs) FilterLogEvents(_ context.Context, in *cwlogs.FilterLogEvents
 	return out, nil
 }
 
-func (f *fakeLogs) CreateLogGroup(context.Context, *cwlogs.CreateLogGroupInput, ...func(*cwlogs.Options)) (*cwlogs.CreateLogGroupOutput, error) {
+func (f *fakeLogs) CreateLogGroup(_ context.Context, in *cwlogs.CreateLogGroupInput, _ ...func(*cwlogs.Options)) (*cwlogs.CreateLogGroupOutput, error) {
 	f.calls = append(f.calls, "CreateLogGroup")
 	if f.createErr != nil {
 		return nil, f.createErr
@@ -73,7 +81,44 @@ func (f *fakeLogs) CreateLogGroup(context.Context, *cwlogs.CreateLogGroupInput, 
 		return nil, &cwtypes.ResourceAlreadyExistsException{Message: awssdk.String("The specified log group already exists")}
 	}
 	f.groupExists, f.createdGroup = true, true
+	f.tags = map[string]string{}
+	for k, v := range in.Tags {
+		f.tags[k] = v
+	}
 	return &cwlogs.CreateLogGroupOutput{}, nil
+}
+
+func (f *fakeLogs) ListTagsForResource(context.Context, *cwlogs.ListTagsForResourceInput, ...func(*cwlogs.Options)) (*cwlogs.ListTagsForResourceOutput, error) {
+	f.calls = append(f.calls, "ListTagsForResource")
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	if !f.groupExists {
+		return nil, &cwtypes.ResourceNotFoundException{Message: awssdk.String("The specified log group does not exist")}
+	}
+	out := map[string]string{}
+	for k, v := range f.tags {
+		out[k] = v
+	}
+	return &cwlogs.ListTagsForResourceOutput{Tags: out}, nil
+}
+
+func (f *fakeLogs) TagResource(_ context.Context, in *cwlogs.TagResourceInput, _ ...func(*cwlogs.Options)) (*cwlogs.TagResourceOutput, error) {
+	f.calls = append(f.calls, "TagResource")
+	if f.tagErr != nil {
+		return nil, f.tagErr
+	}
+	if !f.groupExists {
+		return nil, &cwtypes.ResourceNotFoundException{Message: awssdk.String("The specified log group does not exist")}
+	}
+	f.taggedARNs = append(f.taggedARNs, awssdk.ToString(in.ResourceArn))
+	if f.tags == nil {
+		f.tags = map[string]string{}
+	}
+	for k, v := range in.Tags {
+		f.tags[k] = v
+	}
+	return &cwlogs.TagResourceOutput{}, nil
 }
 
 func (f *fakeLogs) PutRetentionPolicy(_ context.Context, in *cwlogs.PutRetentionPolicyInput, _ ...func(*cwlogs.Options)) (*cwlogs.PutRetentionPolicyOutput, error) {

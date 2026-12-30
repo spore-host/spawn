@@ -63,6 +63,11 @@ type EventsAPI interface {
 	DescribeRule(context.Context, *eventbridge.DescribeRuleInput, ...func(*eventbridge.Options)) (*eventbridge.DescribeRuleOutput, error)
 	RemoveTargets(context.Context, *eventbridge.RemoveTargetsInput, ...func(*eventbridge.Options)) (*eventbridge.RemoveTargetsOutput, error)
 	DeleteRule(context.Context, *eventbridge.DeleteRuleInput, ...func(*eventbridge.Options)) (*eventbridge.DeleteRuleOutput, error)
+	// PutRule ignores Tags when it updates an existing rule, so the rule is
+	// tagged with TagResource, keeping the first stamp ListTagsForResource
+	// reads (#1810).
+	TagResource(context.Context, *eventbridge.TagResourceInput, ...func(*eventbridge.Options)) (*eventbridge.TagResourceOutput, error)
+	ListTagsForResource(context.Context, *eventbridge.ListTagsForResourceInput, ...func(*eventbridge.Options)) (*eventbridge.ListTagsForResourceOutput, error)
 }
 
 type S3API interface {
@@ -388,7 +393,13 @@ const DefaultLogRetentionDays = 30
 // only set retention would leave every fresh reaper unretained, and this one
 // set none at all (#1156). Lambda writes to an existing group rather than
 // creating its own, so creating it first is safe and idempotent.
-func (d *Deployer) ensureLogGroup(ctx context.Context, days int32, version, region string) (string, error) {
+//
+// An existing group is tagged too (tagLogGroup): CreateLogGroup is the only
+// call that tags it, so a group an older spawn or Lambda created stayed
+// untagged through every upgrade, and `spawn footprint` listed it as
+// legacy-name (#1810).
+func (d *Deployer) ensureLogGroup(ctx context.Context, opts Options) (string, error) {
+	days := opts.LogRetentionDays
 	if d.Logs == nil {
 		return "", errors.New("reaperdeploy: no CloudWatch Logs client, so log retention cannot be set")
 	}
@@ -398,13 +409,14 @@ func (d *Deployer) ensureLogGroup(ctx context.Context, days int32, version, regi
 	created := true
 	if _, err := d.Logs.CreateLogGroup(ctx, &cwlogs.CreateLogGroupInput{
 		LogGroupName: awssdk.String(LogGroupName()),
-		Tags:         scopedTags(version, region),
+		Tags:         scopedTags(opts.Version, opts.Region),
 	}); err != nil {
 		var exists *cwtypes.ResourceAlreadyExistsException
 		if !errors.As(err, &exists) {
 			return "", fmt.Errorf("reaperdeploy: create log group %s: %w", LogGroupName(), err)
 		}
 		created = false
+		d.tagLogGroup(ctx, LogGroupARN(opts.Region, opts.AccountID), scopedTags(opts.Version, opts.Region))
 	}
 	if days == 0 {
 		// Not asked for: keep what the live group has, so a re-deploy does not
@@ -550,7 +562,7 @@ func (d *Deployer) Deploy(ctx context.Context, opts Options) (*Result, error) {
 	res.Actions = append(res.Actions, fmt.Sprintf("uploaded artifact s3://%s/%s (%d bytes)", opts.Bucket, res.Key, len(zip)))
 
 	// Before the function, so the group exists before anything can invoke it.
-	logAction, err := d.ensureLogGroup(ctx, opts.LogRetentionDays, opts.Version, opts.Region)
+	logAction, err := d.ensureLogGroup(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -937,7 +949,7 @@ func (d *Deployer) ensureSchedule(ctx context.Context, opts Options, fnARN strin
 		State:              ebtypes.RuleStateEnabled,
 		Description:        awssdk.String("Invokes the spawn ttl-reaper (spawn#625)"),
 		Tags:               ruleTags(opts),
-	}); err != nil {
+	}, opts); err != nil {
 		return fmt.Errorf("reaperdeploy: put rule: %w", err)
 	}
 
@@ -979,7 +991,7 @@ func (d *Deployer) ensureInstanceEventRule(ctx context.Context, opts Options, fn
 		State:        ebtypes.RuleStateEnabled,
 		Description:  awssdk.String("Releases a terminated spawn instance's launch Elastic IPs (spawn#1287)"),
 		Tags:         ruleTags(opts),
-	}); err != nil {
+	}, opts); err != nil {
 		return fmt.Errorf("reaperdeploy: put instance-event rule: %w", err)
 	}
 	// Permission before target, for the reason ensureSchedule gives.
@@ -1246,10 +1258,28 @@ func isNotFound(err error) bool {
 // putRule is PutRule, retried once without the tags when it is refused as
 // AccessDenied: tagging a rule also needs events:TagResource, and a reaper
 // whose rule is untagged still runs (#1652).
-func (d *Deployer) putRule(ctx context.Context, in *eventbridge.PutRuleInput) error {
-	_, err := d.Events.PutRule(ctx, in)
+//
+// PutRule writes Tags only when it creates the rule; updating an existing
+// one ignores them. So a rule an older spawn created untagged stayed so
+// through every upgrade (#1810), and once PutRule succeeds the rule is
+// tagged as well (tagRule). Not after the untagged retry: that refusal was
+// events:TagResource itself.
+func (d *Deployer) putRule(ctx context.Context, in *eventbridge.PutRuleInput, opts Options) error {
+	out, err := d.Events.PutRule(ctx, in)
+	if err == nil {
+		name := awssdk.ToString(in.Name)
+		arn := ""
+		if out != nil {
+			arn = awssdk.ToString(out.RuleArn)
+		}
+		if arn == "" {
+			arn = ruleARN(opts.Region, opts.AccountID, name)
+		}
+		d.tagRule(ctx, name, arn, in.Tags)
+		return nil
+	}
 	var apiErr smithy.APIError
-	if err == nil || len(in.Tags) == 0 || !errors.As(err, &apiErr) || !strings.Contains(apiErr.ErrorCode(), "AccessDenied") {
+	if len(in.Tags) == 0 || !errors.As(err, &apiErr) || !strings.Contains(apiErr.ErrorCode(), "AccessDenied") {
 		return err
 	}
 	untagged := *in
@@ -1261,10 +1291,76 @@ func (d *Deployer) putRule(ctx context.Context, in *eventbridge.PutRuleInput) er
 	return nil
 }
 
+// tagRule writes tags on the existing rule name (at arn), keeping the first
+// stamp it has (retag). Best-effort, like the role's (#1652): a failure
+// warns, and the rule invokes the reaper untagged, as before.
+func (d *Deployer) tagRule(ctx context.Context, name, arn string, tags []ebtypes.Tag) {
+	if len(tags) == 0 {
+		return
+	}
+	cur, err := d.Events.ListTagsForResource(ctx, &eventbridge.ListTagsForResourceInput{ResourceARN: awssdk.String(arn)})
+	if err == nil {
+		var existing []ebtypes.Tag
+		if cur != nil {
+			existing = cur.Tags
+		}
+		if add := retag(ebTagMap(tags), ebTagMap(existing)); add != nil {
+			_, err = d.Events.TagResource(ctx, &eventbridge.TagResourceInput{ResourceARN: awssdk.String(arn), Tags: ebTagList(add)})
+		}
+	}
+	if err != nil {
+		warnUntagged("rule", name, err)
+	}
+}
+
+// tagLogGroup writes t on the existing log group at arn, keeping the first
+// stamp it has (retag). Best-effort, like tagRule.
+func (d *Deployer) tagLogGroup(ctx context.Context, arn string, t map[string]string) {
+	cur, err := d.Logs.ListTagsForResource(ctx, &cwlogs.ListTagsForResourceInput{ResourceArn: awssdk.String(arn)})
+	if err == nil {
+		var existing map[string]string
+		if cur != nil {
+			existing = cur.Tags
+		}
+		if add := retag(t, existing); add != nil {
+			_, err = d.Logs.TagResource(ctx, &cwlogs.TagResourceInput{ResourceArn: awssdk.String(arn), Tags: add})
+		}
+	}
+	if err != nil {
+		warnUntagged("log group", LogGroupName(), err)
+	}
+}
+
+// retag is what to write on an existing resource that has existing and
+// should have want: want with existing's first stamp (keepFirstStamp), or
+// nil when existing already has all of it. A stamp that could not be read
+// is never overwritten: the callers write nothing when the read fails.
+func retag(want, existing map[string]string) map[string]string {
+	want = keepFirstStamp(want, existing)
+	for k, v := range want {
+		if cur, ok := existing[k]; !ok || cur != v {
+			return want
+		}
+	}
+	return nil
+}
+
+// warnUntagged says an existing resource of the reaper's was not tagged. It
+// still works and keeps the tags it had; an untagged one is legacy-name in
+// `spawn footprint`, which no teardown deletes.
+func warnUntagged(kind, name string, err error) {
+	fmt.Fprintf(os.Stderr, "⚠️  reaperdeploy: could not tag %s %s (%v); it works as before and keeps the tags it had "+
+		"(an untagged one is legacy-name in `spawn footprint`) (#1810)\n", kind, name, err)
+}
+
 // ruleTags are an EventBridge rule's tags: the function's, without the
 // artifact bucket.
 func ruleTags(opts Options) []ebtypes.Tag {
-	t := scopedTags(opts.Version, opts.Region)
+	return ebTagList(scopedTags(opts.Version, opts.Region))
+}
+
+// ebTagList is t as EventBridge tags, sorted by key.
+func ebTagList(t map[string]string) []ebtypes.Tag {
 	out := make([]ebtypes.Tag, 0, len(t))
 	keys := make([]string, 0, len(t))
 	for k := range t {
@@ -1273,6 +1369,15 @@ func ruleTags(opts Options) []ebtypes.Tag {
 	sort.Strings(keys)
 	for _, k := range keys {
 		out = append(out, ebtypes.Tag{Key: awssdk.String(k), Value: awssdk.String(t[k])})
+	}
+	return out
+}
+
+// ebTagMap is EventBridge tags as a map.
+func ebTagMap(tags []ebtypes.Tag) map[string]string {
+	out := make(map[string]string, len(tags))
+	for _, t := range tags {
+		out[awssdk.ToString(t.Key)] = awssdk.ToString(t.Value)
 	}
 	return out
 }
