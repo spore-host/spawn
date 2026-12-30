@@ -1361,9 +1361,18 @@ func (b *fpBuilder) orphaned(r footprint.Resource) bool {
 	return true
 }
 
-// enrichBuckets reads each bucket's tags, and whether a results bucket is
-// empty. Only an empty staging or results bucket is litter; anything else
-// may hold the user's data.
+// enrichBuckets reads each bucket's region, its tags, and whether a results
+// bucket is empty. Only an empty staging or results bucket is litter;
+// anything else may hold the user's data.
+//
+// The region is the listing's, else the row's own (a tag scan's), else
+// HeadBucket's (headBucketRegion, spawn#1818), and it becomes the row's
+// Region, so what reads or tags the bucket later (the delete re-check,
+// `spawn footprint --adopt`) does so in its region, and the class rules
+// that need it (footprintspawn.IsReaperArtifactBucket) apply. A bucket
+// whose region cannot be read stays as it was listed: user data, global,
+// with the error in its reason; a warning, not a gap, since a bucket kept
+// keeps nothing else.
 func (b *fpBuilder) enrichBuckets(ctx context.Context) {
 	for _, i := range b.ofType(fs.TypeBucket, "") {
 		r := &b.res[i]
@@ -1373,10 +1382,20 @@ func (b *fpBuilder) enrichBuckets(ctx context.Context) {
 			region = r.Region
 		}
 		if region == "" {
-			f.UserData = "its region is unknown, so whether it is empty could not be checked"
-			continue
+			got, err := headBucketRegion(ctx, s3.NewFromConfig(b.c.regionalConfig("")), r.Name, b.account)
+			if err != nil {
+				f.UserData = "its region is unknown, so whether it is empty could not be checked: " + err.Error()
+				b.warn(fmt.Sprintf("s3 bucket %s: region: the bucket listing named none, nor did HeadBucket: %v (kept as user data)", r.Name, err))
+				continue
+			}
+			region = got
 		}
 		r.Region = region
+		if b.bucketRegion == nil {
+			b.bucketRegion = map[string]string{}
+		}
+		// For linkStacks (outOfScope): a bucket in a region not scanned.
+		b.bucketRegion[r.ARN] = region
 		sc := s3.NewFromConfig(b.c.regionalConfig(region))
 		if len(r.Tags) == 0 {
 			if out, err := sc.GetBucketTagging(ctx, &s3.GetBucketTaggingInput{

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	cwlogs "github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -734,6 +735,42 @@ func TestABucketWithSystemTagsIsSkipped(t *testing.T) {
 	}
 	if wr := w.wrote(); len(wr) > 0 {
 		t.Errorf("wrote %v", wr)
+	}
+}
+
+// A bucket is re-read and tagged in its own region, the row's, not the
+// region the credentials default to (spawn#1818): S3 answers a bucket call
+// sent to another region's endpoint with a 301, so a tag written there would
+// fail. The self-hosted reaper's default-named artifact bucket, residue once
+// the footprint knows its region, is the row `spawn footprint --adopt`
+// exists for; its spore-host:scope is that region too.
+func TestABucketIsReadAndTaggedInItsRegion(t *testing.T) {
+	w := newWorld()
+	b := fs.ReaperArtifactBucketName(acct, "us-west-2")
+	w.set(b, map[string]string{})
+	var sent []string
+	cfg := sdkanswer.ConfigContext("us-east-1", func(ctx context.Context, service, op string, in any) (any, error) {
+		if service == "S3" {
+			sent = append(sent, op+" "+awsmiddleware.GetRegion(ctx))
+			if awsmiddleware.GetRegion(ctx) != "us-west-2" {
+				return nil, sdkanswer.Err("PermanentRedirect")
+			}
+		}
+		return w.answer(service, op, in)
+	})
+	r := row(fs.TypeBucket, "us-west-2", b, "arn:aws:s3:::"+b, nil, fs.Facts{UserData: "may hold the user's data"})
+	if ok, why := Candidate(r); !ok || r.Class != footprint.ClassResidue {
+		t.Fatalf("fixture: %s %s", r.Class, why)
+	}
+	acts := run(t, report(r), New(cfg, acct), Options{Apply: true, Now: now})
+	if acts[0].Outcome != OutcomeAdopted {
+		t.Fatalf("%s %s %v", acts[0].Outcome, acts[0].Reason, acts[0].Err)
+	}
+	if calls := []string{"GetBucketTagging us-west-2", "PutBucketTagging us-west-2"}; !slices.Equal(sent, calls) {
+		t.Errorf("S3 calls %v, want %v", sent, calls)
+	}
+	if got := w.writes["S3.PutBucketTagging "+b]; !maps.Equal(got, want("us-west-2", nowTag)) {
+		t.Errorf("PutBucketTagging sent %v, want %v", got, want("us-west-2", nowTag))
 	}
 }
 
