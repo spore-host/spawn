@@ -80,6 +80,13 @@ const (
 // spore-host:role=service.
 const ReaperComponent = "ttl-reaper"
 
+// PortalOnboardComponent is the spore-host:component of the
+// spore-portal-onboard role `spawn onboard` creates: the spore.host portal's
+// access to the account, and the record that the account consented to it.
+// Only `spawn setup-account --remove --offboard` removes it, so
+// `spawn cleanup` and `spawn orphans` leave it alone (spawn#1821).
+const PortalOnboardComponent = "portal-onboard"
+
 // LegacyComponentKey is spawn:component, the component tag spawn wrote
 // before spore-host:component. `spawn reaper deploy` still writes it beside
 // spore-host:component, with the same value.

@@ -50,6 +50,46 @@ func recordingClient(calls *[]string, err error) *Client {
 	}))
 }
 
+// checkRemovedByOwnCommand checks that base, and base with either of its
+// two component keys deleted (the other alone), is spawn's but removed by
+// command, not cleanup (spawn#1821): ComponentRemoverOf names command, it is
+// never an orphan, and RemoveResource, called directly, refuses it naming
+// command before any AWS call.
+func checkRemovedByOwnCommand(t *testing.T, base ManagedResource, command string) {
+	t.Helper()
+	var calls []string
+	c := recordingClient(&calls, nil)
+	for _, key := range []string{"", libtags.Component, sporetags.LegacyComponentKey} {
+		r := base
+		r.Tags = map[string]string{}
+		for k, v := range base.Tags {
+			r.Tags[k] = v
+		}
+		if key != "" {
+			delete(r.Tags, key) // the other key alone
+		}
+		if r.Tags[libtags.Component] == "" && r.Tags[sporetags.LegacyComponentKey] == "" {
+			continue // the writer wrote only the key just deleted
+		}
+		name := r.Service + " " + r.ResourceType + " " + r.ID + " without " + key
+		rm, ok := ComponentRemoverOf(r)
+		if !OwnedBySpawn(r) || !ok || rm.Command != command {
+			t.Errorf("%s: OwnedBySpawn %v, ComponentRemoverOf %+v %v; want spawn's, removed by %q", name, OwnedBySpawn(r), rm, ok, command)
+		}
+		if IsLikelyOrphan(r, false) || IsLikelyOrphan(r, true) {
+			t.Errorf("%s: reported as an orphan", name)
+		}
+		calls = nil
+		err := c.RemoveResource(context.Background(), r)
+		if err == nil || !strings.Contains(err.Error(), "'"+command+"' removes it") {
+			t.Errorf("%s: RemoveResource = %v, want a refusal naming '%s'", name, err, command)
+		}
+		if len(calls) != 0 {
+			t.Errorf("%s: RemoveResource made calls %v before refusing", name, calls)
+		}
+	}
+}
+
 // The self-hosted reaper's resources are spawn's (spore-host:managed-by=spawn)
 // but `spawn reaper teardown` is their remover, which removes them together
 // and in order (spawn#1821). They are never orphans, even in an idle account,
@@ -58,54 +98,46 @@ func recordingClient(calls *[]string, err error) *Client {
 // spore-host:component and the legacy spawn:component, and either alone keeps
 // the resource.
 func TestTheSelfHostedReaperIsNeitherAnOrphanNorRemovedByCleanup(t *testing.T) {
-	var calls []string
-	c := recordingClient(&calls, nil)
-	for _, base := range reaperRows() {
-		for _, key := range []string{"", libtags.Component, sporetags.LegacyComponentKey} {
-			r := base
-			r.Tags = map[string]string{}
-			for k, v := range base.Tags {
-				r.Tags[k] = v
-			}
-			if key != "" {
-				delete(r.Tags, key) // the other key alone
-			}
-			name := r.Service + " " + r.ResourceType + " " + r.ID + " without " + key
-			if !OwnedBySpawn(r) || !IsReaperResource(r) {
-				t.Errorf("%s: OwnedBySpawn %v, IsReaperResource %v; want both", name, OwnedBySpawn(r), IsReaperResource(r))
-			}
-			if IsLikelyOrphan(r, false) || IsLikelyOrphan(r, true) {
-				t.Errorf("%s: reported as an orphan; the live reaper is none", name)
-			}
-			calls = nil
-			err := c.RemoveResource(context.Background(), r)
-			if err == nil || !strings.Contains(err.Error(), "spawn reaper teardown") {
-				t.Errorf("%s: RemoveResource = %v, want a refusal naming 'spawn reaper teardown'", name, err)
-			}
-			if len(calls) != 0 {
-				t.Errorf("%s: RemoveResource made calls %v before refusing", name, calls)
-			}
-		}
+	for _, r := range reaperRows() {
+		checkRemovedByOwnCommand(t, r, "spawn reaper teardown")
 	}
 
 	// Without the component, the reaper's role is any spawn role: an orphan
 	// when nothing runs, and RemoveResource deletes it. The component is
 	// what keeps it.
+	var calls []string
+	c := recordingClient(&calls, nil)
 	role := ManagedResource{Service: "iam", ResourceType: "role", ID: reaperdeploy.RoleName, Region: reaperRegion,
 		Tags: map[string]string{libtags.ManagedBy: "spawn", "spawn:managed": "true"}}
-	if IsReaperResource(role) || !IsLikelyOrphan(role, false) {
-		t.Errorf("a spawn role with no component: IsReaperResource %v, orphan %v; want false, true", IsReaperResource(role), IsLikelyOrphan(role, false))
+	if isComponentRemoved(role) || !IsLikelyOrphan(role, false) {
+		t.Errorf("a spawn role with no component: removed by its own command %v, orphan %v; want false, true",
+			isComponentRemoved(role), IsLikelyOrphan(role, false))
 	}
-	calls = nil
 	if err := c.RemoveResource(context.Background(), role); err != nil || len(calls) == 0 {
 		t.Errorf("a spawn role with no component: RemoveResource = %v with calls %v, want it deleted", err, calls)
 	}
-	// Another spawn component is not the reaper's.
-	for _, comp := range []string{"portal-onboard", "user-lifecycle", "iso-import", ""} {
-		if IsReaperResource(ManagedResource{Tags: map[string]string{libtags.Component: comp, sporetags.LegacyComponentKey: comp}}) {
-			t.Errorf("component %q taken for the reaper's", comp)
+	// A component no other command removes is cleanup's, as before.
+	for _, comp := range []string{"user-lifecycle", "iso-import", ""} {
+		if isComponentRemoved(ManagedResource{Tags: map[string]string{libtags.Component: comp, sporetags.LegacyComponentKey: comp}}) {
+			t.Errorf("component %q taken for one another command removes", comp)
 		}
 	}
+}
+
+// The spore-portal-onboard role `spawn onboard` creates is spawn's
+// (spore-host:managed-by=spawn) and only `spawn setup-account --remove
+// --offboard` removes it: it is the portal's access to the account and the
+// record that the account consented. It is never an orphan, though no
+// instance uses it, and RemoveResource refuses it before any call
+// (spawn#1821). The tagging API does not return IAM roles today, so plain
+// cleanup cannot reach it; this holds if that changes.
+func TestThePortalOnboardRoleIsNeitherAnOrphanNorRemovedByCleanup(t *testing.T) {
+	tags := sporetags.For(sporetags.ScopeGlobal, "")
+	tags[libtags.Component] = sporetags.PortalOnboardComponent
+	tags["Purpose"] = "spore-portal-onboard"
+	checkRemovedByOwnCommand(t, ManagedResource{Service: "iam", ResourceType: "role", ID: PortalOnboardRoleName,
+		ARN: "arn:aws:iam::" + reaperAcct + ":role/" + PortalOnboardRoleName, Tags: tags},
+		"spawn setup-account --remove --offboard")
 }
 
 // CanRemove is whether RemoveResource has a remover for a resource's kind,

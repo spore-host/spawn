@@ -594,15 +594,17 @@ func parseARN(arn string) (service, resourceType, id string) {
 // the same region: shared infra (security group, key pair, IAM role/profile) is
 // only an orphan once nothing is running. EBS volumes in 'available' state are
 // orphans regardless (nothing is attached to them), unless kept (IsKeptByTag).
-// The self-hosted reaper's resources (IsReaperResource) are never orphans.
+// A resource another spawn command removes (ComponentRemoverOf) is never an
+// orphan.
 func IsLikelyOrphan(r ManagedResource, hasRunningInstance bool) bool {
 	switch {
 	case IsKeptByTag(r):
 		return false // kept on purpose; never an orphan (spawn#1686)
-	case IsReaperResource(r):
-		// The reaper runs while nothing else does, which is all the IAM
-		// case below can see, so its role would read as an orphan in every
-		// idle account. `spawn reaper teardown` removes it (spawn#1821).
+	case isComponentRemoved(r):
+		// "Nothing is running" is all the IAM case below can see, and it
+		// says nothing of these: the reaper runs while nothing else does,
+		// and the portal's onboard role serves no instance. Their own
+		// command removes them (spawn#1821).
 		return false
 	case isOtherTools(r):
 		return false // another tool's, not spawn's (spawn#1800, spawn#1658)
@@ -747,37 +749,90 @@ func cannotRemoveError(r ManagedResource) error {
 	return fmt.Errorf("cleanup does not remove %s %s %q", r.Service, r.ResourceType, r.ID)
 }
 
-// IsReaperResource reports whether r is part of a TTL reaper: its
-// spore-host:component, or spawn's legacy spawn:component, is
-// sporetags.ReaperComponent. `spawn reaper deploy` tags so everything it
-// creates for a self-hosted reaper (pkg/reaperdeploy): the function, its
-// EventBridge rules, its log group, its role and the
-// spawn-reaper-teardown-invoke role, the artifact bucket and the
-// self-removal's schedule group. They are spawn's, but not cleanup's to
-// remove: `spawn reaper teardown`, or the reaper's own self-removal, removes
-// them together and in order. Removing some of them leaves the reaper half
-// removed (a log group deleted under a running reaper comes back untagged),
-// so cleanup reports them, RemoveResource refuses them, and they are never
+// ComponentRemover is a spawn component whose resources a spawn command
+// other than cleanup removes. They are spawn's (spore-host:managed-by=spawn),
+// but cleanup reports them, RemoveResource refuses them and they are never
 // orphans (spawn#1821).
 //
 // This is not IsKeptByTag. That one keeps what no teardown removes
-// (spore-host:permanent=true, spore-host:role=service); the reaper's
-// resources have a remover, which is not cleanup. The operated reaper in
-// spore.host's infra account carries the same component and
-// spore-host:role=service, so IsKeptByTag keeps it first.
-func IsReaperResource(r ManagedResource) bool {
-	return reaperComponentKey(r) != ""
+// (spore-host:permanent=true, spore-host:role=service); these have a
+// remover, and it is not cleanup.
+type ComponentRemover struct {
+	// Component is the spore-host:component (or legacy spawn:component)
+	// value that marks the resources.
+	Component string
+	// What the resources are, for a person.
+	What string
+	// Command is the spawn command that removes them, and Note, when set,
+	// how it does.
+	Command, Note string
 }
 
-// reaperComponentKey is the key of the tag that makes r a reaper resource
-// (IsReaperResource): spore-host:component, else spawn:component, else "".
-func reaperComponentKey(r ManagedResource) string {
+// Removal says what removes the resource: "'<Command>' removes it", and
+// Note.
+func (c ComponentRemover) Removal() string {
+	s := "'" + c.Command + "' removes it"
+	if c.Note != "" {
+		s += " " + c.Note
+	}
+	return s
+}
+
+// componentRemovers are the components ComponentRemoverOf knows.
+//
+//   - The self-hosted TTL reaper: everything `spawn reaper deploy` creates
+//     (pkg/reaperdeploy), its function, EventBridge rules, log group, role,
+//     the spawn-reaper-teardown-invoke role, artifact bucket and the
+//     self-removal's schedule group. `spawn reaper teardown`, or the reaper's
+//     own self-removal, removes them together and in order; removing some
+//     of them leaves the reaper half removed (a log group deleted under a
+//     running reaper comes back untagged). The operated reaper in
+//     spore.host's infra account carries the same component and
+//     spore-host:role=service, so IsKeptByTag keeps it first.
+//   - The spore-portal-onboard role `spawn onboard` creates: the portal's
+//     access to the account and the record that the account consented to
+//     it, removed only when asked, by `spawn setup-account --remove
+//     --offboard`.
+var componentRemovers = []ComponentRemover{
+	{Component: sporetags.ReaperComponent,
+		What:    "part of the self-hosted TTL reaper `spawn reaper deploy` made",
+		Command: "spawn reaper teardown", Note: "with the rest of the reaper, in order"},
+	{Component: sporetags.PortalOnboardComponent,
+		What:    "the spore.host portal's access to this account, which `spawn onboard` made",
+		Command: "spawn setup-account --remove --offboard"},
+}
+
+// ComponentRemoverOf reports the ComponentRemover of r's component: the
+// entry whose Component r's spore-host:component, or else its legacy
+// spawn:component, names.
+func ComponentRemoverOf(r ManagedResource) (ComponentRemover, bool) {
 	for _, k := range []string{libtags.Component, sporetags.LegacyComponentKey} {
-		if r.Tags[k] == sporetags.ReaperComponent {
-			return k
+		v := r.Tags[k]
+		if v == "" {
+			continue
+		}
+		for _, c := range componentRemovers {
+			if c.Component == v {
+				return c, true
+			}
 		}
 	}
-	return ""
+	return ComponentRemover{}, false
+}
+
+// isComponentRemoved is ComponentRemoverOf's verdict alone.
+func isComponentRemoved(r ManagedResource) bool {
+	_, ok := ComponentRemoverOf(r)
+	return ok
+}
+
+// componentTagKey is the key of the tag that names component on r:
+// spore-host:component, else spawn:component.
+func componentTagKey(r ManagedResource, component string) string {
+	if r.Tags[libtags.Component] == component {
+		return libtags.Component
+	}
+	return sporetags.LegacyComponentKey
 }
 
 // RemoveResource deletes one discovered resource. It is best-effort and
@@ -787,9 +842,9 @@ func reaperComponentKey(r ManagedResource) string {
 // call, a resource that is not spawn's: one whose spore-host:managed-by names
 // another tool (spawn#1800), and one not tagged spore-host:managed-by=spawn at
 // all, such as an older spawn's tagged spawn:managed=true alone (spawn#1658).
-// It then refuses, also before any call, the self-hosted reaper's resources
-// (IsReaperResource), which `spawn reaper teardown` removes, and any resource
-// it has no remover for (CanRemove), spawn#1821.
+// It then refuses, also before any call, a resource another spawn command
+// removes (ComponentRemoverOf: the self-hosted reaper's, `spawn onboard`'s
+// role), and any resource it has no remover for (CanRemove), spawn#1821.
 func (c *Client) RemoveResource(ctx context.Context, r ManagedResource) error {
 	cfg := c.regionalConfig(r.Region)
 
@@ -816,10 +871,9 @@ func (c *Client) RemoveResource(ctx context.Context, r ManagedResource) error {
 			"tag it there with 'spawn footprint --adopt' if it is spawn's",
 			r.ResourceType, r.ID, libtags.ManagedBy, libtags.ToolSpawn)
 	}
-	if IsReaperResource(r) {
-		return fmt.Errorf("refusing to remove %s %s %s: it is tagged %s=%s, part of the self-hosted TTL reaper; "+
-			"'spawn reaper teardown' removes the reaper, all of it and in order (spawn#1821)",
-			r.Service, r.ResourceType, r.ID, reaperComponentKey(r), sporetags.ReaperComponent)
+	if rm, ok := ComponentRemoverOf(r); ok {
+		return fmt.Errorf("refusing to remove %s %s %s: it is tagged %s=%s, %s; %s (spawn#1821)",
+			r.Service, r.ResourceType, r.ID, componentTagKey(r, rm.Component), rm.Component, rm.What, rm.Removal())
 	}
 
 	switch removalKindOf(r) {

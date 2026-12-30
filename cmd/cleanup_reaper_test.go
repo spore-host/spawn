@@ -33,6 +33,16 @@ func selfHostedReaperRows() []aws.ManagedResource {
 	}
 }
 
+// portalOnboardRow is the spore-portal-onboard role as discovery would
+// return it, with the tags `spawn onboard` writes (portalOnboardSporeTags).
+// The tagging API does not return IAM roles today; this is what cleanup must
+// do if it ever does.
+func portalOnboardRow() aws.ManagedResource {
+	tags := portalOnboardSporeTags()
+	tags["Purpose"] = "spore-portal-onboard"
+	return aws.ManagedResource{Service: "iam", ResourceType: "role", ID: aws.PortalOnboardRoleName, Region: "us-east-1", Tags: tags}
+}
+
 // unremovableRows are spawn's resources of kinds RemoveResource has no
 // remover for, as a dry run in a live account listed them (spawn#1821): the
 // spored managed policy, a Lambda function, an EventBridge rule, an AMI and
@@ -71,6 +81,21 @@ func TestSplitCleanupResources_TheSelfHostedReaperIsReportedNotRemovable(t *test
 			t.Errorf("%s %s %s: removable %v, notYet %v; want it reported, not removable",
 				r.Service, r.ResourceType, r.ID, idsOf(removable), idsOf(notYet))
 		}
+	}
+}
+
+// The spore-portal-onboard role is spawn's, and only `spawn setup-account
+// --remove --offboard` removes it: it is the portal's access to the account.
+// Cleanup reports it and never offers it (spawn#1821); as a spawn IAM role it
+// would otherwise be removable.
+func TestSplitCleanupResources_ThePortalOnboardRoleIsReportedNotRemovable(t *testing.T) {
+	r := portalOnboardRow()
+	if !aws.OwnedBySpawn(r) {
+		t.Fatalf("the onboard role's tags %v are not spawn's; the test is not testing cleanup's rule", r.Tags)
+	}
+	running, addresses, alreadyGone, notYet, removable := splitCleanupResources([]aws.ManagedResource{r})
+	if len(notYet) != 1 || len(removable)+len(running)+len(addresses)+len(alreadyGone) != 0 {
+		t.Errorf("removable %v, notYet %v; want the onboard role reported, not removable", idsOf(removable), idsOf(notYet))
 	}
 }
 
@@ -123,13 +148,14 @@ func runManagedCleanup(t *testing.T, api cleanupManagedAPI, dryRun bool) string 
 }
 
 // The dry run's count, and what a confirmed cleanup removes, are only what
-// cleanup can and may remove: of the reaper's resources, the kinds cleanup
-// has no remover for and one security group, only the group (spawn#1821).
-// Each of the others is reported with why: the reaper's naming
-// `spawn reaper teardown`, the rest the kind cleanup does not remove.
+// cleanup can and may remove: of the reaper's resources, the onboard role,
+// the kinds cleanup has no remover for and one security group, only the
+// group (spawn#1821). Each of the others is reported with why: the reaper's
+// naming `spawn reaper teardown`, the onboard role's `spawn setup-account
+// --remove --offboard`, the rest the kind cleanup does not remove.
 func TestCleanupCountsAndRemovesOnlyWhatItCanRemove(t *testing.T) {
 	sg := aws.ManagedResource{Service: "ec2", ResourceType: "security-group", ID: "sg-own", Region: "us-west-2", Tags: spawnOwn}
-	found := append(append([]aws.ManagedResource{sg}, selfHostedReaperRows()...), unremovableRows()...)
+	found := append(append([]aws.ManagedResource{sg, portalOnboardRow()}, selfHostedReaperRows()...), unremovableRows()...)
 
 	out := runManagedCleanup(t, &fakeCleanupAPI{found: found}, true)
 	if !strings.Contains(out, "Dry run: 1 resource(s) would be removed") {
@@ -139,6 +165,9 @@ func TestCleanupCountsAndRemovesOnlyWhatItCanRemove(t *testing.T) {
 		if reason := notYetReasonOf(t, out, r.ID); !strings.Contains(reason, "'spawn reaper teardown' removes it") {
 			t.Errorf("%s %s: reason %q, want it to name 'spawn reaper teardown'", r.Service, r.ID, reason)
 		}
+	}
+	if reason := notYetReasonOf(t, out, aws.PortalOnboardRoleName); !strings.Contains(reason, "'spawn setup-account --remove --offboard' removes it") {
+		t.Errorf("onboard role: reason %q, want it to name 'spawn setup-account --remove --offboard'", reason)
 	}
 	for _, r := range unremovableRows() {
 		want := "cleanup does not remove " + r.Service + " " + r.ResourceType

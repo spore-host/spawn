@@ -14,10 +14,12 @@ group that still has members is reported and skipped, since EC2 refuses to
 delete one — re-run once those instances are gone. The self-hosted TTL
 reaper's resources, which 'spawn reaper deploy' tags
 spore-host:component=ttl-reaper, are reported and never removed:
-'spawn reaper teardown' removes the reaper, all of it and in order. A
-resource of a kind cleanup cannot remove (a managed policy, a Lambda
-function, an EventBridge rule, an AMI, …) is reported too, and is not
-counted among what would be removed.
+'spawn reaper teardown' removes the reaper, all of it and in order. So is
+the spore-portal-onboard role 'spawn onboard' creates: only
+'spawn setup-account --remove --offboard' removes it. A resource of a kind
+cleanup cannot remove (a managed policy, a Lambda function, an EventBridge
+rule, an AMI, …) is reported too, and is not counted among what would be
+removed.
 
 Preview what would be removed with --dry-run; otherwise cleanup prompts for
 confirmation (skip with --yes) and then deletes. By default it acts only on

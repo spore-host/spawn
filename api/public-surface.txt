@@ -181,6 +181,10 @@ field CapacityReservation.ReservationID string
 field CapacityReservation.ReservationType string
 field CapacityReservation.StartDate string
 field CapacityReservation.State string
+field ComponentRemover.Command string
+field ComponentRemover.Component string
+field ComponentRemover.Note string
+field ComponentRemover.What string
 field ControlPlaneResource.ARN string
 field ControlPlaneResource.Created time.Time
 field ControlPlaneResource.Detail string
@@ -782,6 +786,7 @@ func (BPACheck) Warning() string
 func (BlockPublicAccess) On() bool
 func (BoundaryStatus) Current() bool
 func (BoundaryStatus) Newer() bool
+func (ComponentRemover) Removal() string
 func (DisplayPrice) Origin() truffleaws.PriceOrigin
 func (DisplayPrice) SourceLabel() string
 func (EFACapacity) ResolveInterfaces(requested int) (int, error)
@@ -817,6 +822,7 @@ func CheckPrivateNetwork(n PrivateNetwork, cfg LaunchConfig, internet []string) 
 func CheckSweepRoleAccounts(ctx context.Context, computeAccount, orchestratorAccount string, mgmt ManagementAccountLookup, warn func(string)) error
 func CheckSweepRoleTrust(ctx context.Context, computeAccount, orchestratorAccount string, computeMgmt, orchestratorMgmt ManagementAccountLookup) error
 func CheckUserDataSize(encoded string) error
+func ComponentRemoverOf(r ManagedResource) (ComponentRemover, bool)
 func DNSInvokePolicyName(functionARN string) string
 func DecodeLaunchSettings(raw interface{}) (LaunchSettings, error)
 func DecryptWindowsPassword(passwordData, privateKeyPath string) (string, error)
@@ -859,7 +865,6 @@ func IsLaunchAddress(r ManagedResource) bool
 func IsLikelyOrphan(r ManagedResource, hasRunningInstance bool) bool
 func IsNestedSpawnRole(roleName string) bool
 func IsOrphanedSpawnAddress(r ManagedResource) bool
-func IsReaperResource(r ManagedResource) bool
 func IsSharedSporedIdentity(r ManagedResource) bool
 func IsSpawnAllocatedAddress(r ManagedResource) bool
 func IsSpawnManagedAMI(ami AMIInfo) bool
@@ -967,6 +972,7 @@ type BuildSnapshotResult struct
 type CapacityBlockOffering struct
 type CapacityReservation struct
 type Client struct
+type ComponentRemover struct
 type ControlPlaneResource struct
 type CopyAMIInput struct
 type CopyAMIResult struct

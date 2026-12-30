@@ -54,10 +54,12 @@ group that still has members is reported and skipped, since EC2 refuses to
 delete one — re-run once those instances are gone. The self-hosted TTL
 reaper's resources, which 'spawn reaper deploy' tags
 spore-host:component=ttl-reaper, are reported and never removed:
-'spawn reaper teardown' removes the reaper, all of it and in order. A
-resource of a kind cleanup cannot remove (a managed policy, a Lambda
-function, an EventBridge rule, an AMI, …) is reported too, and is not
-counted among what would be removed.
+'spawn reaper teardown' removes the reaper, all of it and in order. So is
+the spore-portal-onboard role 'spawn onboard' creates: only
+'spawn setup-account --remove --offboard' removes it. A resource of a kind
+cleanup cannot remove (a managed policy, a Lambda function, an EventBridge
+rule, an AMI, …) is reported too, and is not counted among what would be
+removed.
 
 Preview what would be removed with --dry-run; otherwise cleanup prompts for
 confirmation (skip with --yes) and then deletes. By default it acts only on
@@ -318,8 +320,8 @@ func runCleanupManaged(ctx context.Context, cmd *cobra.Command, api cleanupManag
 				reason = keptNotYetReason(r)
 			case isOtherTools(r):
 				reason = otherToolNotYetReason(r)
-			case aws.IsReaperResource(r):
-				reason = reaperNotYetReason
+			case isComponentRemoved(r):
+				reason = componentRemovedNotYetReason(r)
 			case !aws.OwnedBySpawn(r) && r.State != "deleted":
 				reason = notSpawnsNotYetReason(r)
 			case aws.IsSharedSporedIdentity(r):
@@ -417,7 +419,9 @@ func runCleanupManaged(ctx context.Context, cmd *cobra.Command, api cleanupManag
 //     folded into removable just because they aren't running or an address.
 //   - notYet: resources that exist but are not removed: one tagged to be kept
 //     (aws.IsKeptByTag, spawn#1686); the self-hosted reaper's, which
-//     `spawn reaper teardown` removes (aws.IsReaperResource, spawn#1821); one
+//     `spawn reaper teardown` removes, and `spawn onboard`'s role, which
+//     `spawn setup-account --remove --offboard` removes
+//     (aws.ComponentRemoverOf, spawn#1821); one
 //     of a kind RemoveResource has no remover for (aws.CanRemove, spawn#1821);
 //     and those that cannot be removed yet, such as a placement group that
 //     still has members. EC2 refuses to delete one, so offering it is a wait
@@ -443,12 +447,16 @@ func splitCleanupResources(found []aws.ManagedResource) (running, addresses, alr
 			// instance it launched, that launch's Elastic IP): reported,
 			// never removed.
 			notYet = append(notYet, r)
-		case aws.IsReaperResource(r):
-			// The self-hosted reaper's (spore-host:component=ttl-reaper):
-			// spawn's, but `spawn reaper teardown` or the reaper's own
-			// self-removal removes it, with the rest of the reaper and in
-			// order. Removing some of it here would leave the reaper half
-			// removed (spawn#1821).
+		case isComponentRemoved(r):
+			// Spawn's, but another spawn command removes it
+			// (aws.ComponentRemoverOf): the self-hosted reaper's
+			// (spore-host:component=ttl-reaper), which `spawn reaper
+			// teardown` or the reaper's own self-removal removes with the
+			// rest of the reaper and in order, so removing some of it here
+			// would leave the reaper half removed; and `spawn onboard`'s
+			// spore-portal-onboard role (spore-host:component=portal-onboard),
+			// which only `spawn setup-account --remove --offboard` removes
+			// (spawn#1821).
 			notYet = append(notYet, r)
 		case aws.IsOrphanedSpawnAddress(r):
 			// An Elastic IP a multi-interface EFA launch allocated whose instance
@@ -554,10 +562,19 @@ func otherToolNotYetReason(r aws.ManagedResource) string {
 	return fmt.Sprintf("%s's (tagged %s=%s), not spawn's; never removed here", tool, libtags.ManagedBy, tool)
 }
 
-// reaperNotYetReason is why cleanup reports a resource of the self-hosted
-// reaper (aws.IsReaperResource) and leaves it (spawn#1821).
-const reaperNotYetReason = "part of the self-hosted TTL reaper (`spawn reaper deploy`): " +
-	"'spawn reaper teardown' removes it with the rest of the reaper, in order; never removed here"
+// isComponentRemoved reports whether another spawn command removes r
+// (aws.ComponentRemoverOf), so cleanup reports it and never removes it.
+func isComponentRemoved(r aws.ManagedResource) bool {
+	_, ok := aws.ComponentRemoverOf(r)
+	return ok
+}
+
+// componentRemovedNotYetReason is why cleanup reports a resource another
+// spawn command removes and leaves it, naming that command (spawn#1821).
+func componentRemovedNotYetReason(r aws.ManagedResource) string {
+	rm, _ := aws.ComponentRemoverOf(r)
+	return rm.What + ": " + rm.Removal() + "; never removed here"
+}
 
 // cannotRemoveNotYetReason is why cleanup reports a resource of a kind it has
 // no remover for (aws.CanRemove) and leaves it (spawn#1821).
