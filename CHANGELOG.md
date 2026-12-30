@@ -33,6 +33,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A self-hosted reaper no longer plans its own removal after a region's
+  reap left something for now** (#1832). Under `REAPER_ACCOUNT_IDLE=reap`, a
+  regional scope whose plan left a row (in use, or refused at its re-check)
+  releases its lease and is judged again a grace later, but it still counted
+  as reported for the self-removal. A run that finished the global lease
+  would then plan the removal, and the region's rows and lifecycle item would
+  stay for good. A regional lease released or lost mid-reap now holds the
+  removal, and the log names the region. Report mode is unchanged. Stranding
+  needed self-removal's reap, which isn't on yet (#1761).
+
 - **A self-hosted reaper no longer plans its own removal while spawn may
   be marked in a region it doesn't scan** (#1830). Its removal waited only
   for `REAPER_REGIONS` and global, so it would have left those regions'

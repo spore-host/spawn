@@ -310,6 +310,35 @@ func (u unscannedRegions) blocker() string {
 	return ""
 }
 
+// regionalLeaseBlocker says why the regional scopes whose reap this run did
+// not finish their lease keep the self-removal from being planned ("" for
+// none; spawn#1832). ends holds only such scopes, under reap: a released
+// lease (a row of the region's plan left for now) is judged again a grace
+// from now, and a lost one by the creator that took it, and either needs the
+// reaper there; removing it would leave the region's rows and its lifecycle
+// item for good, since spawn's CLI last mile never declares a scope idle.
+// Report mode releases every lease it reports, by design, and records none.
+func regionalLeaseBlocker(ends map[string]leaseEnd) string {
+	var released, lost []string
+	for scope, end := range ends {
+		if end == endLost {
+			lost = append(lost, scope)
+		} else {
+			released = append(released, scope)
+		}
+	}
+	slices.Sort(released)
+	slices.Sort(lost)
+	var why []string
+	if len(released) > 0 {
+		why = append(why, strings.Join(released, ", ")+": the lease was released, not finished (something is left for now); judged again a grace from now")
+	}
+	if len(lost) > 0 {
+		why = append(why, strings.Join(lost, ", ")+": the lease was lost mid-reap (a creator marked the scope active)")
+	}
+	return strings.Join(why, "; ")
+}
+
 // selfRemovalLeaseBlocker says why the global lease, as this run ends it,
 // keeps the self-removal from being planned ("" for nothing; spawn#1761):
 // the reaper plans its removal only after a run that leaves the global scope
