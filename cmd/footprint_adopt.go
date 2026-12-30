@@ -78,10 +78,13 @@ func adoptFootprint(ctx context.Context, w io.Writer, full *footprint.Report, ga
 	}
 	only = footprintadopt.ParseOnly(only)
 	res, err := footprintadopt.Run(ctx, full, taggers, footprintadopt.Options{Apply: apply, Only: only, Now: now, Created: created})
+	// Run returns a Result value, never a nil pointer; its refusal of an
+	// --only value that names no candidate still lists them.
+	notCandidates := res.NotCandidates
 	if err != nil {
-		if len(res.NotCandidates) > 0 {
-			renderNotCandidates(w, res.NotCandidates)
-			return fmt.Errorf("%w:\n%w", err, notCandidateErrs(res.NotCandidates))
+		if len(notCandidates) > 0 {
+			renderNotCandidates(w, notCandidates)
+			return fmt.Errorf("%w:\n%w", err, notCandidateErrs(notCandidates))
 		}
 		return err
 	}

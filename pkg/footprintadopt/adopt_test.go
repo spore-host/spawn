@@ -330,8 +330,9 @@ func run(t *testing.T, rep *footprint.Report, tg ByType, opts Options) []Action 
 		}
 	}
 	res, err := Run(ctx, rep, tg, opts)
+	notCandidates := res.NotCandidates
 	if err != nil {
-		t.Fatalf("Run refused: %v (%+v)", err, res.NotCandidates)
+		t.Fatalf("Run refused: %v (%+v)", err, notCandidates)
 	}
 	if len(res.NotCandidates) > 0 {
 		t.Fatalf("--only values that name no candidate: %+v", res.NotCandidates)
