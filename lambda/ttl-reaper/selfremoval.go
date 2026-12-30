@@ -93,7 +93,10 @@ import (
 // function the jobs delete), under the global lease, its heartbeat before
 // every call, and logs each step's result:
 //
-//	reaper-selfremoval REAP account=<id> region=<r> step=<i>/<n> action=<what> result=<done|already|failed|stopped|not-run|kept> name=<name> resource=<arn>
+//	reaper-selfremoval REAP account=<id> region=<r> step=<i>/<n> action=<what> result=<done|already|failed|stopped|uncertain|not-run|kept> name=<name> resource=<arn>
+//
+// with note="..." on a first job whose failed create was found to have made
+// it after all, and error="..." on one that failed, stopped or is uncertain.
 //
 // Reap acts only (selfRemovalMode) while REAPER_SELF_REMOVAL=reap is
 // confirmed (REAPER_SELF_REMOVAL_REAP_CONFIRMED, which only `spawn reaper
@@ -160,6 +163,22 @@ type selfHosted struct {
 	// offsets from it, so it is read when the removal is planned, late in
 	// the run, not at the run's start. Nil uses the run's start.
 	now func() time.Time
+	// left, when set, is how much of the invocation is left, in place of
+	// the run's context deadline (invocationLeft). For the tests.
+	left func() time.Duration
+}
+
+// invocationLeft is how much of the invocation is left, or nil for no
+// bound: s.left, or the run's context deadline (the Lambda's own end, which
+// no detached context outlives).
+func (s *selfHosted) invocationLeft(ctx context.Context) func() time.Duration {
+	if s.left != nil {
+		return s.left
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		return func() time.Duration { return time.Until(dl) }
+	}
+	return nil
 }
 
 // selfHostedFrom is the reaper's identity when it is `spawn reaper deploy`'s:
@@ -406,13 +425,24 @@ func selfRemovalLeaseBlocker(spawnReaps bool, end leaseEnd, calqueDeleted int) s
 	return ""
 }
 
-// selfRemovalBudget bounds a reap's calls (spawn#1761): the run carries the
-// removal out only with at least this much of the invocation left, and runs
-// its calls on a context of their own, which the run's deadline cannot cut
-// off once the jobs exist. It is well inside FunctionOffset, so the run is
-// done before the first job deletes the function, and before the role it
-// runs as is emptied (RolePolicyOffset).
-const selfRemovalBudget = 90 * time.Second
+// A reap's budgets (spawn#1761, reaperdeploy.SelfRemovalLimits): the steps
+// up to the first job, the calls that settle a first job whose create's
+// answer was lost, and, on a fresh budget once the first job exists, the
+// steps after it, so that however long the bucket took, the rules are still
+// removed. The run starts only with all of it left in the invocation, and
+// creates the first job only with what must follow it left. Together they
+// are well inside RolePolicyOffset (+4m), so the run is done before the
+// role it runs as is emptied. Variables for the tests.
+var (
+	selfRemovalPreCommitBudget  = 60 * time.Second
+	selfRemovalPostCommitBudget = 60 * time.Second
+	selfRemovalResolveBudget    = 10 * time.Second
+)
+
+// selfRemovalBudget is all of a reap's budgets.
+func selfRemovalBudget() time.Duration {
+	return selfRemovalPreCommitBudget + 2*selfRemovalResolveBudget + selfRemovalPostCommitBudget
+}
 
 // removalOutcome is how a run's self-removal went, for the global lease
 // (selfRemovalLeaseEnd).
@@ -475,21 +505,26 @@ func (r *reaper) removeSelf(ctx context.Context, acct account, lease *lifecycle.
 // and logs each step's result and the outcome.
 func (r *reaper) carryOutSelfRemoval(ctx context.Context, plan *reaperdeploy.SelfRemovalPlan, lease *lifecycle.Lease, sum *Summary) removalOutcome {
 	s := r.self
-	if dl, ok := ctx.Deadline(); ok && time.Until(dl) < selfRemovalBudget {
+	left := s.invocationLeft(ctx)
+	if left != nil && left() < selfRemovalBudget() {
 		sum.SelfRemovalFailed++
 		log.Printf("reaper-selfremoval REAP account=%s region=%s: not carried out: %s of the invocation is left, under the %s "+
 			"the removal is given; nothing was created or deleted, and the removal is planned again a grace from now",
-			s.accountID, s.region, time.Until(dl).Round(time.Second), selfRemovalBudget)
+			s.accountID, s.region, left().Round(time.Second), selfRemovalBudget())
 		return removalOutcome{}
 	}
-	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), selfRemovalBudget)
-	defer cancel()
-	run := s.deployer.CarryOutSelfRemoval(cctx, plan, lease.Step)
+	run := s.deployer.CarryOutSelfRemoval(ctx, plan, lease.Step, reaperdeploy.SelfRemovalLimits{
+		PreCommit: selfRemovalPreCommitBudget, PostCommit: selfRemovalPostCommitBudget,
+		Resolve: selfRemovalResolveBudget, Left: left,
+	})
 	for i, res := range run.Results {
 		line := fmt.Sprintf("reaper-selfremoval REAP account=%s region=%s step=%d/%d action=%s result=%s name=%s resource=%s",
 			s.accountID, s.region, i+1, len(run.Results), res.Step, res.Result, res.Name, res.Resource)
 		if res.Err != nil && res.Result != reaperdeploy.ResultNotRun {
 			line += fmt.Sprintf(" error=%q", res.Err.Error())
+		}
+		if res.Note != "" {
+			line += fmt.Sprintf(" note=%q", res.Note)
 		}
 		log.Printf("%s", line)
 	}
@@ -513,19 +548,25 @@ func (r *reaper) carryOutSelfRemoval(ctx context.Context, plan *reaperdeploy.Sel
 		}
 		sum.SelfRemovalFailed++
 		sum.Errors++
-		var left []string
+		var unfinished []string
 		for _, f := range failed {
-			left = append(left, f.Step+" "+f.Resource)
+			unfinished = append(unfinished, f.Result+" "+f.Step+" "+f.Resource)
 		}
-		log.Printf("reaper-selfremoval REAP account=%s region=%s: removed, but %d step(s) failed after the point of no return, and "+
-			"the run went on past them: %s. The one-shot jobs still delete its function at %s; what those steps remove is left "+
-			"(an invoke permission goes with the function), and `spawn reaper teardown` removes it",
-			s.accountID, s.region, len(failed), strings.Join(left, "; "), at)
+		log.Printf("reaper-selfremoval REAP account=%s region=%s: removed, but %d step(s) failed or could not be confirmed after the "+
+			"point of no return, and the run went on past them: %s. The one-shot jobs delete its function at %s; what those steps "+
+			"remove may be left (an invoke permission goes with the function, and a function whose job could not be confirmed "+
+			"stays, no longer invoked), and `spawn reaper teardown` removes it",
+			s.accountID, s.region, len(failed), strings.Join(unfinished, "; "), at)
 	default:
 		sum.SelfRemovalFailed++
 		why := "the global lease was lost (a creator marked the scope active), so the reaper stays"
-		if !out.leaseLost {
+		switch {
+		case out.leaseLost:
 			// A creator taking the lease is the fence working, not a failure.
+		case errors.Is(run.Stopped, reaperdeploy.ErrSelfRemovalOutOfTime):
+			// Nor is a run with too little time left: the next one has more.
+			why = "the removal is planned again a grace from now"
+		default:
 			sum.Errors++
 			why = "the removal is planned again a grace from now"
 		}

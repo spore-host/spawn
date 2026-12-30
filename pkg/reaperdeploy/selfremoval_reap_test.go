@@ -75,7 +75,7 @@ func TestCarryOutSelfRemovalActsOnlyOnTheReapersOwn(t *testing.T) {
 			at := slices.IndexFunc(p.Steps, func(s SelfRemovalStep) bool { return s.Step == tc.step })
 			tc.tamper(p, &p.Steps[at])
 			evF, sch := d.Events.(*fakeEvents), d.Scheduler.(*fakeScheduler)
-			run := d.CarryOutSelfRemoval(context.Background(), p, nil)
+			run := d.CarryOutSelfRemoval(context.Background(), p, nil, SelfRemovalLimits{})
 
 			r := run.Results[at]
 			if r.Result != ResultFailed || r.Err == nil || !strings.Contains(r.Err.Error(), "self-removal refused") {
@@ -120,7 +120,7 @@ func TestCarryOutSelfRemovalLeavesAKeptBucketAlone(t *testing.T) {
 			if p.Steps[0].How != HowKept {
 				t.Fatalf("the plan does not keep the bucket: %+v", p.Steps[0])
 			}
-			run := d.CarryOutSelfRemoval(context.Background(), p, nil)
+			run := d.CarryOutSelfRemoval(context.Background(), p, nil, SelfRemovalLimits{})
 			if len(s3F.calls) != 0 {
 				t.Errorf("S3 was called for a kept bucket: %v", s3F.calls)
 			}
@@ -154,7 +154,7 @@ func TestCarryOutSelfRemovalBeatsBeforeEveryCall(t *testing.T) {
 		}
 		beats = append(beats, step)
 		return nil
-	})
+	}, SelfRemovalLimits{})
 	if !run.Committed || run.Count(ResultDone) != len(p.Steps) || writes() != len(beats) {
 		t.Fatalf("%+v: %d calls, %d beats", run, writes(), len(beats))
 	}
@@ -173,7 +173,7 @@ func TestCarryOutSelfRemovalBeatsBeforeEveryCall(t *testing.T) {
 			return lost
 		}
 		return nil
-	})
+	}, SelfRemovalLimits{})
 	if !errors.Is(run.Stopped, lost) || run.Committed || run.Results[0].Result != ResultStopped {
 		t.Fatalf("%+v", run)
 	}

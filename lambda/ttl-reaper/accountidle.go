@@ -1017,13 +1017,13 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 		// may hold (accountidle_reap.go). When it was judged, its turn has
 		// run or been refused already, and is not run again: the global
 		// lease ends by what it left.
-		calqueLeft, calqueDeleted := "", 0
+		calqueLeft, calqueDeleted, calqueUnfinished := "", 0, ""
 		if scope == lifecycle.ScopeGlobal && cq.judged {
-			calqueLeft, calqueDeleted = cq.left, cq.deleted
+			calqueLeft, calqueDeleted, calqueUnfinished = cq.left, cq.deleted, cq.unfinished
 		}
 		calqueReaped := scope == lifecycle.ScopeGlobal && !cq.judged && h.none() && r.calqueReaps()
 		if calqueReaped {
-			calqueLeft, calqueDeleted = r.reapCalque(ctx, acct, grace, now, sum)
+			calqueLeft, calqueDeleted, calqueUnfinished = r.reapCalque(ctx, acct, grace, now, sum)
 			// The cross-tool hold, read once more (spawn#1785): calque had
 			// no item at this run's first read, nor at the re-check, but a
 			// calque creator may have made or marked one since, during
@@ -1112,6 +1112,11 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 					// (spawn#1830): it is not judged, so it holds the removal.
 					sum.SelfRemovalBlocked++
 					log.Printf("reaper-selfremoval: account=%s: not planned: %s", acct.accountID, unscanned.blocker())
+				case calqueUnfinished != "":
+					// calque's lease, which its turn was to finish, was not
+					// (spawn#1761): calque is judged again.
+					sum.SelfRemovalBlocked++
+					log.Printf("reaper-selfremoval: account=%s: not planned: %s", acct.accountID, calqueUnfinished)
 				case leaseWhy != "":
 					sum.SelfRemovalBlocked++
 					log.Printf("reaper-selfremoval: account=%s: not planned: %s", acct.accountID, leaseWhy)

@@ -204,6 +204,9 @@ type SchedulerAPI interface {
 	CreateScheduleGroup(ctx context.Context, in *scheduler.CreateScheduleGroupInput, optFns ...func(*scheduler.Options)) (*scheduler.CreateScheduleGroupOutput, error)
 	CreateSchedule(ctx context.Context, in *scheduler.CreateScheduleInput, optFns ...func(*scheduler.Options)) (*scheduler.CreateScheduleOutput, error)
 	DeleteScheduleGroup(ctx context.Context, in *scheduler.DeleteScheduleGroupInput, optFns ...func(*scheduler.Options)) (*scheduler.DeleteScheduleGroupOutput, error)
+	// GetSchedule settles whether the first job exists after its create
+	// failed (spawn#1761, resolveOneShot).
+	GetSchedule(ctx context.Context, in *scheduler.GetScheduleInput, optFns ...func(*scheduler.Options)) (*scheduler.GetScheduleOutput, error)
 }
 
 // ScheduleInput is the CreateSchedule request for one job.
@@ -707,6 +710,27 @@ func (d *Deployer) ensureTeardownInvokeRole(ctx context.Context, opts Options) (
 	return created, nil
 }
 
+// artifactBucketPattern is the default artifact bucket of every region in
+// the account, as narrowly as an IAM wildcard can say it:
+// spawn-reaper-artifacts-<account>-??-*-?, a region's shape (two letters,
+// its words, one digit: us-east-1, ap-southeast-7, us-gov-west-1), and no
+// name that runs on past the region's digit.
+func artifactBucketPattern(accountID string) string {
+	return DefaultBucketName(accountID, "??-*-?")
+}
+
+// isDefaultBucketName reports whether bucket is the account's default
+// artifact bucket of some region, which artifactBucketPattern grants.
+func isDefaultBucketName(accountID, bucket string) bool {
+	region, ok := strings.CutPrefix(bucket, DefaultBucketName(accountID, ""))
+	if !ok {
+		return false
+	}
+	parts := strings.Split(region, "-")
+	n := len(parts)
+	return n >= 3 && len(parts[0]) == 2 && len(parts[n-1]) == 1
+}
+
 // SelfRemovalStatements are what the self-hosted reaper's own role needs, on
 // top of pkg/reaperiam's scan-self set, to plan its removal and (spawn#1761)
 // carry it out: its direct steps, and the last ones handed to the one-shot
@@ -721,15 +745,26 @@ func (d *Deployer) ensureTeardownInvokeRole(ctx context.Context, opts Options) (
 //     role; and lambda:RemovePermission on it, its two invoke permissions;
 //   - s3:ListBucket (HeadBucket, ListObjectsV2), s3:GetBucketTagging and
 //     s3:DeleteBucket on the artifact bucket, and s3:DeleteObject on its
-//     ttl-reaper/ objects only: the default
-//     spawn-reaper-artifacts-<account>-<region> in any region, and bucket
-//     when it is another (--bucket). The code deletes it only as the plan
-//     allows (tagged spore-host:managed-by=spawn, not role=service, nothing
-//     but ttl-reaper/ objects), read again right before the deletes;
+//     ttl-reaper/ objects only: bucket, the one this deploy uses, by its
+//     exact name when it is not a default one (--bucket), and the default
+//     spawn-reaper-artifacts-<account>-<region> of every region by
+//     artifactBucketPattern. The default cannot be named exactly: one inline
+//     policy on the one account-wide role serves the reaper of every region
+//     it is deployed in, and each region's deploy rewrites it, so naming
+//     only this region's bucket would deny an earlier region's reaper its
+//     own, and its removal would stop at its bucket on every run. The
+//     pattern is as narrow as IAM's wildcards allow: a region's shape, never
+//     a name with a suffix of its own (…-us-east-1-archive). The code
+//     deletes a bucket only as the plan allows (the one its own function's
+//     tag names, tagged spore-host:managed-by=spawn, not role=service,
+//     nothing but ttl-reaper/ objects), read again right before the
+//     deletes;
 //   - events:RemoveTargets and events:DeleteRule on its two rules,
 //     RuleName and InstanceEventRuleName;
 //   - scheduler:CreateSchedule in TeardownScheduleGroup only, and
-//     scheduler:CreateScheduleGroup and scheduler:TagResource on that group;
+//     scheduler:CreateScheduleGroup and scheduler:TagResource on that group
+//     (the scheduler:GetSchedule with which a run settles the first job's
+//     create, resolveOneShot, is the scan set's footprint read, on '*');
 //   - iam:PassRole on TeardownInvokeRoleName only, to Scheduler only;
 //   - an explicit Deny of those deletes on anything tagged
 //     spore-host:role=service, as the invoke role's NeverTheService: spawn
@@ -751,8 +786,8 @@ func SelfRemovalStatements(accountID, bucket string) []reaperiam.Statement {
 		{Effect: "Allow", Action: []string{"lambda:GetFunction", "lambda:RemovePermission"},
 			Resource: fmt.Sprintf("arn:aws:lambda:*:%s:function:%s", accountID, FunctionName)},
 	}
-	out = append(out, bucketStatements("arn:aws:s3:::"+DefaultBucketName(accountID, "*"))...)
-	if bucket != "" && !strings.HasPrefix(bucket, DefaultBucketName(accountID, "")) {
+	out = append(out, bucketStatements("arn:aws:s3:::"+artifactBucketPattern(accountID))...)
+	if bucket != "" && !isDefaultBucketName(accountID, bucket) {
 		out = append(out, bucketStatements("arn:aws:s3:::"+bucket)...)
 	}
 	for _, rule := range []string{RuleName, InstanceEventRuleName} {

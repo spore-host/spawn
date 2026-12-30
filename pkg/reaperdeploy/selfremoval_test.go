@@ -137,6 +137,15 @@ func (f *fakeScheduler) CreateSchedule(_ context.Context, in *scheduler.CreateSc
 	return &scheduler.CreateScheduleOutput{}, nil
 }
 
+func (f *fakeScheduler) GetSchedule(_ context.Context, in *scheduler.GetScheduleInput, _ ...func(*scheduler.Options)) (*scheduler.GetScheduleOutput, error) {
+	for _, sc := range f.schedules {
+		if awssdk.ToString(sc.Name) == awssdk.ToString(in.Name) && f.fail[awssdk.ToString(in.Name)] == nil {
+			return &scheduler.GetScheduleOutput{Name: in.Name}, nil
+		}
+	}
+	return nil, &schedulertypes.ResourceNotFoundException{Message: awssdk.String("not found")}
+}
+
 func (f *fakeScheduler) DeleteScheduleGroup(_ context.Context, in *scheduler.DeleteScheduleGroupInput, _ ...func(*scheduler.Options)) (*scheduler.DeleteScheduleGroupOutput, error) {
 	f.deleted = append(f.deleted, awssdk.ToString(in.Name))
 	return &scheduler.DeleteScheduleGroupOutput{}, nil
@@ -720,6 +729,32 @@ func TestTheReaperCannotDeleteItself(t *testing.T) {
 }
 
 // What the reaper's role gains for its removal, and how narrowly.
+// A default artifact bucket's name is the account's prefix and a region's
+// shape; anything else is granted by its exact name.
+func TestIsDefaultBucketName(t *testing.T) {
+	for bucket, want := range map[string]bool{
+		DefaultBucketName(srAcct, "us-east-1"):              true,
+		DefaultBucketName(srAcct, "us-gov-west-1"):          true,
+		DefaultBucketName(srAcct, "ap-southeast-7"):         true,
+		DefaultBucketName(srAcct, "us-east-1") + "-archive": false,
+		DefaultBucketName(srAcct, "results"):                false,
+		DefaultBucketName(srAcct, ""):                       false,
+		DefaultBucketName("999999999999", "us-east-1"):      false,
+		"my-own-bucket": false,
+	} {
+		if got := isDefaultBucketName(srAcct, bucket); got != want {
+			t.Errorf("isDefaultBucketName(%q) = %t, want %t", bucket, got, want)
+		}
+	}
+	// A bucket named like a default with a suffix (--bucket) is granted by
+	// its exact name.
+	archive := DefaultBucketName(srAcct, "us-east-1") + "-archive"
+	st := parseStatements(t, mustPolicy(t)(PolicyDocument(srAcct, archive)))
+	if !allows(st, "s3:DeleteBucket", "arn:aws:s3:::"+archive, nil) || !allows(st, "s3:DeleteObject", "arn:aws:s3:::"+archive+"/ttl-reaper/x.zip", nil) {
+		t.Errorf("the bucket the reaper was deployed with, %s, is not granted", archive)
+	}
+}
+
 func TestSelfRemovalStatementsReach(t *testing.T) {
 	st := parseStatements(t, mustPolicy(t)(PolicyDocument(srAcct, "my-own-bucket")))
 	sched := func(group, name string) string {
@@ -737,6 +772,10 @@ func TestSelfRemovalStatementsReach(t *testing.T) {
 		{"scheduler:CreateScheduleGroup", TeardownScheduleGroupARN("us-east-1", srAcct), nil, true},
 		{"scheduler:TagResource", TeardownScheduleGroupARN("us-east-1", srAcct), nil, true},
 		{"scheduler:CreateScheduleGroup", fmt.Sprintf("arn:aws:scheduler:us-east-1:%s:schedule-group/other", srAcct), nil, false},
+		// GetSchedule settles the first job's create (resolveOneShot): the
+		// scan set's footprint read already has it, on '*'.
+		{"scheduler:GetSchedule", sched(TeardownScheduleGroup, JobFunctionDelete), nil, true},
+		{"scheduler:GetSchedule", fmt.Sprintf("arn:aws:scheduler:eu-west-1:%s:schedule/%s/%s", srAcct, TeardownScheduleGroup, JobFunctionDelete), nil, true},
 		{"iam:PassRole", TeardownInvokeRoleARN(srAcct), pass, true},
 		{"iam:PassRole", TeardownInvokeRoleARN(srAcct), map[string]string{"iam:PassedToService": "lambda.amazonaws.com"}, false},
 		{"iam:PassRole", TeardownInvokeRoleARN(srAcct), nil, false},
@@ -761,6 +800,17 @@ func TestSelfRemovalStatementsReach(t *testing.T) {
 		{"s3:DeleteBucket", "arn:aws:s3:::" + DefaultBucketName("999999999999", "us-east-1"), nil, false},
 		{"s3:DeleteObject", "arn:aws:s3:::someone-elses-bucket/ttl-reaper/x.zip", nil, false},
 		{"s3:PutBucketPolicy", "arn:aws:s3:::my-own-bucket", nil, false},
+		// The default bucket of every region's shape, and no name that runs
+		// on past the region (artifactBucketPattern).
+		{"s3:DeleteBucket", "arn:aws:s3:::" + DefaultBucketName(srAcct, "us-gov-west-1"), nil, true},
+		{"s3:DeleteBucket", "arn:aws:s3:::" + DefaultBucketName(srAcct, "ap-southeast-7"), nil, true},
+		{"s3:DeleteObject", "arn:aws:s3:::" + DefaultBucketName(srAcct, "il-central-1") + "/ttl-reaper/v0.190.0.zip", nil, true},
+		{"s3:DeleteBucket", "arn:aws:s3:::" + DefaultBucketName(srAcct, "us-east-1") + "-archive", nil, false},
+		{"s3:DeleteObject", "arn:aws:s3:::" + DefaultBucketName(srAcct, "us-east-1") + "-archive/ttl-reaper/v0.190.0.zip", nil, false},
+		{"s3:ListBucket", "arn:aws:s3:::" + DefaultBucketName(srAcct, "us-east-1") + "-archive", nil, false},
+		{"s3:GetBucketTagging", "arn:aws:s3:::" + DefaultBucketName(srAcct, "eu-west-1") + "-logs", nil, false},
+		{"s3:DeleteBucket", "arn:aws:s3:::" + DefaultBucketName(srAcct, "results"), nil, false},
+		{"s3:DeleteBucket", "arn:aws:s3:::" + DefaultBucketName(srAcct, ""), nil, false},
 		// ...its two rules and their target, in any region...
 		{"events:RemoveTargets", ruleARN("us-east-1", srAcct, RuleName), nil, true},
 		{"events:DeleteRule", ruleARN("us-east-1", srAcct, RuleName), nil, true},

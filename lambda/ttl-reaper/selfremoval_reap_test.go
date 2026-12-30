@@ -14,6 +14,8 @@ import (
 	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	schedtypes "github.com/aws/aws-sdk-go-v2/service/scheduler/types"
+	"github.com/spore-host/calque/pkg/calquefootprint"
+	"github.com/spore-host/libs/footprint"
 	"github.com/spore-host/libs/lifecycle"
 
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
@@ -159,8 +161,15 @@ func TestSelfRemovalReapStopsBeforeThePointOfNoReturn(t *testing.T) {
 			if sum.SelfRemovalPlanned != 1 || sum.SelfRemovalRemoved != 0 || sum.SelfRemovalFailed != 1 || sum.Errors != 1 {
 				t.Fatalf("%+v\n%s", sum, logs)
 			}
-			if !slices.Equal(f.writes, selfRemovalWrites[:i+1]) {
-				t.Fatalf("a failure must stop the run:\n got %q\nwant %q", f.writes, selfRemovalWrites[:i+1])
+			want := slices.Clone(selfRemovalWrites[:i+1])
+			if i == firstJob {
+				// The first job's failed create is settled first: retried
+				// once, then read, and not found (resolveOneShot).
+				want = append(want, failing)
+				wantLogs(t, logs, "AccessDenied: no; a retry of the create failed too (create one-shot teardown job "+reaperdeploy.JobFunctionDelete+": AccessDenied: no), and GetSchedule does not find the job")
+			}
+			if !slices.Equal(f.writes, want) {
+				t.Fatalf("a failure must stop the run:\n got %q\nwant %q", f.writes, want)
 			}
 			if len(f.schedules) != 0 {
 				t.Fatalf("a job exists: %d", len(f.schedules))
@@ -211,7 +220,7 @@ func TestSelfRemovalReapGoesOnPastAFailureAfterThePointOfNoReturn(t *testing.T) 
 			if w.exists(string(fs.Tool), lifecycle.ScopeGlobal) {
 				t.Error("the global lease is not finished: the reaper is going")
 			}
-			wantLogs(t, logs, "result=failed", "removed, but 1 step(s) failed after the point of no return", "`spawn reaper teardown` removes it")
+			wantLogs(t, logs, "result=failed", "removed, but 1 step(s) failed or could not be confirmed after the point of no return", "`spawn reaper teardown` removes it")
 		})
 	}
 	t.Run("a target RemoveTargets reports it could not remove", func(t *testing.T) {
@@ -225,7 +234,7 @@ func TestSelfRemovalReapGoesOnPastAFailureAfterThePointOfNoReturn(t *testing.T) 
 			t.Fatalf("writes %q", f.writes)
 		}
 		wantLogs(t, w.logs.String(), "action=remove-target result=failed", "1 entry failed: InternalFailure: try again",
-			"removed, but 2 step(s) failed after the point of no return")
+			"removed, but 2 step(s) failed or could not be confirmed after the point of no return")
 	})
 }
 
@@ -510,7 +519,7 @@ func TestSelfRemovalReapNeedsItsTime(t *testing.T) {
 	w.markActive(reapScopes...)
 	w.run()
 	w.clock.add(leasejudge.MarkBound + 25*time.Hour)
-	ctx, cancel := context.WithTimeout(context.Background(), selfRemovalBudget/3)
+	ctx, cancel := context.WithTimeout(context.Background(), selfRemovalBudget()/3)
 	defer cancel()
 	var sum Summary
 	w.r.sweepAccountIdle(ctx, w.acct, &infraReader{api: w.infra, now: w.clock.Now}, w.clock.Now(), &sum)
@@ -518,9 +527,263 @@ func TestSelfRemovalReapNeedsItsTime(t *testing.T) {
 		t.Fatalf("%+v writes=%q\n%s", sum, f.writes, w.logs.String())
 	}
 	wantLogs(t, w.logs.String(), "reaper-selfremoval REAP account="+idleAcct+" region=us-east-1: not carried out: ",
-		fmt.Sprintf("of the invocation is left, under the %s the removal is given; nothing was created or deleted", selfRemovalBudget))
+		fmt.Sprintf("of the invocation is left, under the %s the removal is given; nothing was created or deleted", selfRemovalBudget()))
 	w.globalReleased()
 	if sum := w.again(); sum.SelfRemovalRemoved != 1 {
 		t.Fatalf("the next run: %+v\n%s", sum, w.logs.String())
+	}
+}
+
+// withFirstJobRetried is selfRemovalWrites with the first job's create made
+// twice: its failed create, then the retry that settles it.
+func withFirstJobRetried() []string {
+	return slices.Insert(slices.Clone(selfRemovalWrites), firstJob+1, selfRemovalWrites[firstJob])
+}
+
+// A first job whose create Scheduler carried out, though its answer was lost
+// (a timeout, the run's deadline, a dropped connection), is a job that
+// deletes the function at +2m: the run is committed, and goes on to remove
+// the rules, rather than stop and leave them invoking a function that is
+// gone. The create is retried once (a ConflictException: the job is there),
+// and else the job is read (GetSchedule); when neither can tell, the run
+// goes on as if it existed, and reports the step as uncertain.
+func TestSelfRemovalReapSettlesAFirstJobWhoseAnswerWasLost(t *testing.T) {
+	const lost = "RequestError: send request failed: read: connection reset by peer"
+	first := selfRemovalWrites[firstJob]
+	for name, tc := range map[string]struct {
+		retry, get error // the retry's answer (nil: Scheduler's own), and GetSchedule's
+		failed     int
+		want       []string
+	}{
+		"the retry finds the job": {nil, nil, 0, []string{"step=3/13 action=one-shot result=done name=" + reaperdeploy.JobFunctionDelete,
+			`note="the create answered ` + "create one-shot teardown job " + reaperdeploy.JobFunctionDelete + ": " + lost +
+				`; a retry of the create found the job there (ConflictException)"`,
+			"reaper-selfremoval REAP account=" + idleAcct + " region=us-east-1: removed: done=13"}},
+		"the retry fails, and GetSchedule finds the job": {errors.New("ThrottlingException: slow down"), nil, 0, []string{
+			"step=3/13 action=one-shot result=done name=" + reaperdeploy.JobFunctionDelete,
+			"ThrottlingException: slow down), and GetSchedule found the job there",
+			"reaper-selfremoval REAP account=" + idleAcct + " region=us-east-1: removed: done=13"}},
+		"neither can tell": {errors.New("ThrottlingException: slow down"), errors.New("ThrottlingException: GetSchedule"), 1, []string{
+			"step=3/13 action=one-shot result=uncertain name=" + reaperdeploy.JobFunctionDelete,
+			"GetSchedule could not tell whether the job exists (ThrottlingException: GetSchedule), so the run goes on as if it did",
+			"removed, but 1 step(s) failed or could not be confirmed after the point of no return",
+			"uncertain one-shot " + reaperdeploy.FunctionARN("us-east-1", idleAcct)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, f := selfReap(t)
+			f.lose = map[string]error{first: errors.New(lost)}
+			f.getErr = tc.get
+			creates := 0
+			var events []string
+			w.failUpdate = func(in *dynamodb.UpdateItemInput) error {
+				if v, ok := in.ExpressionAttributeValues[":step"].(*ddbtypes.AttributeValueMemberS); ok && strings.HasPrefix(v.Value, "self-removal: ") {
+					events = append(events, "beat")
+				}
+				return nil
+			}
+			f.onWrite = func(write string) {
+				events = append(events, write)
+				if write == first {
+					if creates++; creates == 2 && tc.retry != nil {
+						f.fail = map[string]error{first: tc.retry}
+					}
+				}
+			}
+			sum := w.due(reapScopes...)
+			logs := w.logs.String()
+			if sum.SelfRemovalRemoved != 1 || sum.SelfRemovalFailed != tc.failed || sum.Errors != tc.failed {
+				t.Fatalf("%+v: want removed, %d failed\n%s", sum, tc.failed, logs)
+			}
+			if want := withFirstJobRetried(); !slices.Equal(f.writes, want) {
+				t.Fatalf("the rules must be removed once the first job exists:\n got %q\nwant %q", f.writes, want)
+			}
+			var want []string
+			for _, wr := range withFirstJobRetried() {
+				want = append(want, "beat", wr)
+			}
+			if !slices.Equal(events, want) {
+				t.Errorf("each call, the retry too, must follow a heartbeat of the global lease:\n got %q\nwant %q", events, want)
+			}
+			if len(f.schedules) != 5 {
+				t.Errorf("%d jobs, want 5", len(f.schedules))
+			}
+			if w.exists(string(fs.Tool), lifecycle.ScopeGlobal) {
+				t.Errorf("the global lease is not finished: the reaper is going\n%s", logs)
+			}
+			wantLogs(t, logs, tc.want...)
+		})
+	}
+}
+
+// The retry of the first job's create is a write, and is made only under
+// the lease: a heartbeat before it that finds the lease taken (a creator
+// marked the global scope) makes no retry, and the job is only read. Found,
+// the run is committed and goes on, the lease lost as after any commit;
+// not found, it stops, and the reaper stays.
+func TestSelfRemovalReapRetriesTheFirstJobOnlyUnderTheLease(t *testing.T) {
+	first := selfRemovalWrites[firstJob]
+	for name, tc := range map[string]struct {
+		answer  func(f *selfAWS) // the create's lost answer, or its failure
+		removed bool
+		want    []string
+	}{
+		"the job is there": {func(f *selfAWS) { f.lose = map[string]error{first: errors.New("RequestError: connection reset")} }, true, []string{
+			"not retried: heartbeat: ", "and GetSchedule found the job there",
+			"the global lease's heartbeat failed after the point of no return"}},
+		"the job is not there": {func(f *selfAWS) { f.fail = map[string]error{first: errors.New("RequestError: connection reset")} }, false, []string{
+			"action=one-shot result=stopped name=" + reaperdeploy.JobFunctionDelete, "not retried: heartbeat: ",
+			"and GetSchedule does not find the job", "stopped before the point of no return",
+			"the global lease was lost (a creator marked the scope active), so the reaper stays"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, f := selfReap(t)
+			tc.answer(f)
+			cli := w.creator("spawn-cli")
+			f.onWrite = func(write string) {
+				if write == first {
+					w.clock.add(lifecycle.DefaultStaleAfter + time.Minute)
+					if err := cli.MarkActive(context.Background(), fs.Tool, lifecycle.ScopeGlobal); err != nil {
+						t.Errorf("the creator's MarkActive: %v", err)
+					}
+				}
+			}
+			sum := w.due(reapScopes...)
+			logs := w.logs.String()
+			want := selfRemovalWrites[:firstJob+1]
+			if tc.removed {
+				want = selfRemovalWrites
+			}
+			if !slices.Equal(f.writes, want) {
+				t.Fatalf("writes\n got %q\nwant %q\n%s", f.writes, want, logs)
+			}
+			if (sum.SelfRemovalRemoved == 1) != tc.removed || sum.Errors != 0 {
+				t.Fatalf("%+v\n%s", sum, logs)
+			}
+			if it := w.item(lifecycle.ScopeGlobal); it.State != lifecycle.StateActive {
+				t.Errorf("the global item is %s, want the creator's", it.State)
+			}
+			wantLogs(t, logs, tc.want...)
+		})
+	}
+}
+
+// The steps after the point of no return have a budget of their own, made
+// when the first job exists, not what the steps before it left of theirs:
+// here the steps before it take most of their budget, and the ones after
+// it, together, more than what is left of it.
+func TestSelfRemovalReapGivesTheStepsAfterThePointOfNoReturnABudgetOfTheirOwn(t *testing.T) {
+	pre, post, resolve := selfRemovalPreCommitBudget, selfRemovalPostCommitBudget, selfRemovalResolveBudget
+	t.Cleanup(func() {
+		selfRemovalPreCommitBudget, selfRemovalPostCommitBudget, selfRemovalResolveBudget = pre, post, resolve
+	})
+	selfRemovalPreCommitBudget, selfRemovalPostCommitBudget, selfRemovalResolveBudget = 600*time.Millisecond, 10*time.Second, time.Second
+
+	w, f := selfReap(t)
+	f.delay = map[string]time.Duration{selfRemovalWrites[0]: 300 * time.Millisecond}
+	for _, wr := range selfRemovalWrites[firstJob+1:] {
+		f.delay[wr] = 50 * time.Millisecond // 500ms in all
+	}
+	start := time.Now()
+	sum := w.due(reapScopes...)
+	logs := w.logs.String()
+	if took := time.Since(start); took < selfRemovalPreCommitBudget {
+		t.Fatalf("the run took %s, under the %s the steps before the point of no return are given: the test proves nothing", took, selfRemovalPreCommitBudget)
+	}
+	if sum.SelfRemovalRemoved != 1 || sum.SelfRemovalFailed != 0 || sum.Errors != 0 {
+		t.Fatalf("%+v\n%s", sum, logs)
+	}
+	if !slices.Equal(f.writes, selfRemovalWrites) {
+		t.Fatalf("writes\n got %q\nwant %q\n%s", f.writes, selfRemovalWrites, logs)
+	}
+	wantLogs(t, logs, "reaper-selfremoval REAP account="+idleAcct+" region=us-east-1: removed: done=13")
+}
+
+// The first job is created only while the invocation has left what the
+// steps after it are given; otherwise the run stops before it, with no job
+// and the rules untouched, and the global lease is released for the next
+// run. Too little time is not an error.
+func TestSelfRemovalReapCreatesTheFirstJobOnlyWithTimeForWhatFollows(t *testing.T) {
+	w, f := selfReap(t)
+	left := time.Hour
+	w.r.self.left = func() time.Duration { return left }
+	f.onWrite = func(write string) {
+		if write == "s3:DeleteBucket "+selfBucket {
+			left = selfRemovalPostCommitBudget + 2*selfRemovalResolveBudget - time.Second
+		}
+	}
+	sum := w.due(reapScopes...)
+	logs := w.logs.String()
+	if sum.SelfRemovalPlanned != 1 || sum.SelfRemovalRemoved != 0 || sum.SelfRemovalFailed != 1 || sum.Errors != 0 {
+		t.Fatalf("%+v\n%s", sum, logs)
+	}
+	if want := selfRemovalWrites[:firstJob]; !slices.Equal(f.writes, want) {
+		t.Fatalf("writes\n got %q\nwant %q", f.writes, want)
+	}
+	if len(f.schedules) != 0 {
+		t.Fatalf("a job exists: %d", len(f.schedules))
+	}
+	w.globalReleased()
+	wantLogs(t, logs, "step=3/13 action=one-shot result=stopped name="+reaperdeploy.JobFunctionDelete,
+		"too little of the invocation is left for the steps after the first job: 1m19s left, and they are given 1m20s",
+		"stopped before the point of no return", "No one-shot job exists and the rules still invoke the reaper")
+
+	left, f.onWrite, f.writes = time.Hour, nil, nil
+	f.missing = map[string]bool{"scheduler:CreateScheduleGroup": true}
+	if sum := w.again(); sum.SelfRemovalRemoved != 1 || sum.SelfRemovalFailed != 0 {
+		t.Fatalf("the next run: %+v\n%s", sum, w.logs.String())
+	}
+	if want := selfRemovalWrites[2:]; !slices.Equal(f.writes, want) {
+		t.Errorf("the next run's writes\n got %q\nwant %q", f.writes, want)
+	}
+}
+
+// calque's lease, which its turn was to finish, lost at its finish (a calque
+// teardown took it and deleted the item, so no hold sees it), or not
+// finished, holds the reaper's own removal on either turn: calque is judged
+// again, and the reaper must be there to do it. Under reap the global lease
+// is released, not finished, so the removal is planned again a grace later.
+func TestSelfRemovalHeldByCalquesUnfinishedLease(t *testing.T) {
+	for _, turn := range calqueTurns {
+		for _, mode := range []string{selfRemovalReport, selfRemovalReap} {
+			t.Run(turn+"/"+mode, func(t *testing.T) {
+				w, f := selfReapWorld(t, accountIdleReap, accountIdleReap)
+				w.r.selfRemoval = mode
+				w.calque = calquePlan(w)
+				// Under its claim calque's footprint is found empty: its
+				// turn deletes nothing, and is to finish its lease.
+				inner := w.acct.calqueFor
+				w.acct.calqueFor = func(ctx context.Context, now time.Time) (*calquefootprint.Footprint, error) {
+					if it, ok, _ := w.lease.Get(ctx, calquefootprint.Tool, lifecycle.ScopeGlobal); ok && it.Lease != nil {
+						return &calquefootprint.Footprint{Report: footprint.NewReport(calquefootprint.Tool, idleAcct, now)}, nil
+					}
+					return inner(ctx, now)
+				}
+				w.dueForCalque(turn)
+				w.failDelete = func(key string) error {
+					if key != calqueGlobalKey {
+						return nil
+					}
+					if _, err := w.table.DeleteItem(context.Background(), &dynamodb.DeleteItemInput{TableName: aws.String(lifecycle.TableName),
+						Key: map[string]ddbtypes.AttributeValue{"pk": &ddbtypes.AttributeValueMemberS{Value: key}}}); err != nil {
+						t.Fatal(err)
+					}
+					return &ddbtypes.ConditionalCheckFailedException{Message: aws.String("The conditional request failed")}
+				}
+				sum := w.run()
+				logs := w.logs.String()
+				if sum.SelfRemovalPlanned != 0 || sum.SelfRemovalBlocked != 1 || len(f.writes) != 0 {
+					t.Fatalf("%+v writes=%q: want the removal held\n%s", sum, f.writes, logs)
+				}
+				if _, ok := w.calqueItem(); ok {
+					t.Fatal("calque's item is there: a hold, not calque's lease, would keep the removal")
+				}
+				wantLogs(t, logs, "tool=calque account="+idleAcct+" region=global: finish the lease: ",
+					"reaper-selfremoval: account="+idleAcct+": not planned: calque: its lease was lost at its finish (a calque creator or teardown took it): ",
+					"teardown lease lost; calque is judged again")
+				if mode == selfRemovalReap {
+					w.globalReleased()
+				}
+			})
+		}
 	}
 }

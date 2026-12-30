@@ -54,8 +54,17 @@ type selfAWS struct {
 	// but reports its entry failed.
 	gone        bool
 	failedEntry bool
-	// schedules are the CreateSchedule requests.
+	// schedules are the CreateSchedule requests that made a job, and jobs
+	// the jobs that exist, by name: a create of one that exists answers a
+	// ConflictException, and GetSchedule finds it. lose answers a create
+	// that made its job with this error, by "<action> <name>": the answer
+	// lost. getErr, when set, is GetSchedule's answer.
 	schedules []*scheduler.CreateScheduleInput
+	jobs      map[string]bool
+	lose      map[string]error
+	getErr    error
+	// delay is how long a write takes, by "<action> <name>".
+	delay map[string]time.Duration
 	// onList and onTags, when set, change what the Nth ListObjectsV2 and
 	// GetBucketTagging answer (counted from 1): something written or
 	// re-tagged between the plan and the deletes.
@@ -71,11 +80,24 @@ func (f *selfAWS) w(op string, name ...string) {
 
 // write records a reap's write of op on name, and answers it: an injected
 // failure, or, when missing, the service's answer for what is not there
-// (notThere); otherwise nil.
-func (f *selfAWS) write(op, name string, notThere error) error {
+// (notThere); otherwise nil. As the SDK does, a call on a context that is
+// done is not made, and one that takes longer (delay) than its context
+// has fails with the context's error, made but unanswered.
+func (f *selfAWS) write(ctx context.Context, op, name string, notThere error) error {
 	key := op + " " + name
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if f.onWrite != nil {
 		f.onWrite(key)
+	}
+	if d := f.delay[key]; d > 0 {
+		select {
+		case <-time.After(d):
+		case <-ctx.Done():
+			f.w(op, name)
+			return ctx.Err()
+		}
 	}
 	f.w(op, name)
 	f.mu.Lock()
@@ -152,8 +174,8 @@ func (f *selfAWS) AddPermission(context.Context, *lambda.AddPermissionInput, ...
 	f.w("lambda:AddPermission")
 	return &lambda.AddPermissionOutput{}, nil
 }
-func (f *selfAWS) RemovePermission(_ context.Context, in *lambda.RemovePermissionInput, _ ...func(*lambda.Options)) (*lambda.RemovePermissionOutput, error) {
-	if err := f.write("lambda:RemovePermission", aws.ToString(in.StatementId), &lambdatypes.ResourceNotFoundException{}); err != nil {
+func (f *selfAWS) RemovePermission(ctx context.Context, in *lambda.RemovePermissionInput, _ ...func(*lambda.Options)) (*lambda.RemovePermissionOutput, error) {
+	if err := f.write(ctx, "lambda:RemovePermission", aws.ToString(in.StatementId), &lambdatypes.ResourceNotFoundException{}); err != nil {
 		return nil, err
 	}
 	return &lambda.RemovePermissionOutput{}, nil
@@ -176,8 +198,8 @@ func (f *selfAWS) DescribeRule(context.Context, *eventbridge.DescribeRuleInput, 
 	f.r("events:DescribeRule")
 	return &eventbridge.DescribeRuleOutput{}, nil
 }
-func (f *selfAWS) RemoveTargets(_ context.Context, in *eventbridge.RemoveTargetsInput, _ ...func(*eventbridge.Options)) (*eventbridge.RemoveTargetsOutput, error) {
-	if err := f.write("events:RemoveTargets", aws.ToString(in.Rule), &ebtypes.ResourceNotFoundException{}); err != nil {
+func (f *selfAWS) RemoveTargets(ctx context.Context, in *eventbridge.RemoveTargetsInput, _ ...func(*eventbridge.Options)) (*eventbridge.RemoveTargetsOutput, error) {
+	if err := f.write(ctx, "events:RemoveTargets", aws.ToString(in.Rule), &ebtypes.ResourceNotFoundException{}); err != nil {
 		return nil, err
 	}
 	if f.failedEntry {
@@ -186,8 +208,8 @@ func (f *selfAWS) RemoveTargets(_ context.Context, in *eventbridge.RemoveTargets
 	}
 	return &eventbridge.RemoveTargetsOutput{}, nil
 }
-func (f *selfAWS) DeleteRule(_ context.Context, in *eventbridge.DeleteRuleInput, _ ...func(*eventbridge.Options)) (*eventbridge.DeleteRuleOutput, error) {
-	if err := f.write("events:DeleteRule", aws.ToString(in.Name), &ebtypes.ResourceNotFoundException{}); err != nil {
+func (f *selfAWS) DeleteRule(ctx context.Context, in *eventbridge.DeleteRuleInput, _ ...func(*eventbridge.Options)) (*eventbridge.DeleteRuleOutput, error) {
+	if err := f.write(ctx, "events:DeleteRule", aws.ToString(in.Name), &ebtypes.ResourceNotFoundException{}); err != nil {
 		return nil, err
 	}
 	return &eventbridge.DeleteRuleOutput{}, nil
@@ -257,16 +279,16 @@ func (f *selfAWS) ListObjectsV2(context.Context, *s3.ListObjectsV2Input, ...func
 	}
 	return out, nil
 }
-func (f *selfAWS) DeleteObject(_ context.Context, in *s3.DeleteObjectInput, _ ...func(*s3.Options)) (*s3.DeleteObjectOutput, error) {
+func (f *selfAWS) DeleteObject(ctx context.Context, in *s3.DeleteObjectInput, _ ...func(*s3.Options)) (*s3.DeleteObjectOutput, error) {
 	key := aws.ToString(in.Key)
-	if err := f.write("s3:DeleteObject", aws.ToString(in.Bucket)+"/"+key, &s3types.NoSuchBucket{}); err != nil {
+	if err := f.write(ctx, "s3:DeleteObject", aws.ToString(in.Bucket)+"/"+key, &s3types.NoSuchBucket{}); err != nil {
 		return nil, err
 	}
 	f.objects = slices.DeleteFunc(f.objects, func(k string) bool { return k == key })
 	return &s3.DeleteObjectOutput{}, nil
 }
-func (f *selfAWS) DeleteBucket(_ context.Context, in *s3.DeleteBucketInput, _ ...func(*s3.Options)) (*s3.DeleteBucketOutput, error) {
-	if err := f.write("s3:DeleteBucket", aws.ToString(in.Bucket), &s3types.NoSuchBucket{}); err != nil {
+func (f *selfAWS) DeleteBucket(ctx context.Context, in *s3.DeleteBucketInput, _ ...func(*s3.Options)) (*s3.DeleteBucketOutput, error) {
+	if err := f.write(ctx, "s3:DeleteBucket", aws.ToString(in.Bucket), &s3types.NoSuchBucket{}); err != nil {
 		return nil, err
 	}
 	f.gone = true
@@ -308,18 +330,39 @@ func (f selfLogs) ListTagsForResource(context.Context, *cwlogs.ListTagsForResour
 }
 
 // EventBridge Scheduler
-func (f *selfAWS) CreateScheduleGroup(_ context.Context, in *scheduler.CreateScheduleGroupInput, _ ...func(*scheduler.Options)) (*scheduler.CreateScheduleGroupOutput, error) {
-	if err := f.write("scheduler:CreateScheduleGroup", aws.ToString(in.Name), &schedtypes.ConflictException{}); err != nil {
+func (f *selfAWS) CreateScheduleGroup(ctx context.Context, in *scheduler.CreateScheduleGroupInput, _ ...func(*scheduler.Options)) (*scheduler.CreateScheduleGroupOutput, error) {
+	if err := f.write(ctx, "scheduler:CreateScheduleGroup", aws.ToString(in.Name), &schedtypes.ConflictException{}); err != nil {
 		return nil, err
 	}
 	return &scheduler.CreateScheduleGroupOutput{}, nil
 }
-func (f *selfAWS) CreateSchedule(_ context.Context, in *scheduler.CreateScheduleInput, _ ...func(*scheduler.Options)) (*scheduler.CreateScheduleOutput, error) {
-	if err := f.write("scheduler:CreateSchedule", aws.ToString(in.Name), &schedtypes.ConflictException{}); err != nil {
+func (f *selfAWS) CreateSchedule(ctx context.Context, in *scheduler.CreateScheduleInput, _ ...func(*scheduler.Options)) (*scheduler.CreateScheduleOutput, error) {
+	name := aws.ToString(in.Name)
+	if err := f.write(ctx, "scheduler:CreateSchedule", name, &schedtypes.ConflictException{}); err != nil {
 		return nil, err
 	}
+	if f.jobs[name] {
+		return nil, &schedtypes.ConflictException{Message: aws.String("exists")}
+	}
+	if f.jobs == nil {
+		f.jobs = map[string]bool{}
+	}
+	f.jobs[name] = true
 	f.schedules = append(f.schedules, in)
+	if err := f.lose["scheduler:CreateSchedule "+name]; err != nil {
+		return nil, err
+	}
 	return &scheduler.CreateScheduleOutput{}, nil
+}
+func (f *selfAWS) GetSchedule(_ context.Context, in *scheduler.GetScheduleInput, _ ...func(*scheduler.Options)) (*scheduler.GetScheduleOutput, error) {
+	f.r("scheduler:GetSchedule " + aws.ToString(in.Name))
+	switch {
+	case f.getErr != nil:
+		return nil, f.getErr
+	case f.jobs[aws.ToString(in.Name)]:
+		return &scheduler.GetScheduleOutput{Name: in.Name}, nil
+	}
+	return nil, &schedtypes.ResourceNotFoundException{Message: aws.String("not found")}
 }
 func (f *selfAWS) DeleteScheduleGroup(context.Context, *scheduler.DeleteScheduleGroupInput, ...func(*scheduler.Options)) (*scheduler.DeleteScheduleGroupOutput, error) {
 	f.w("scheduler:DeleteScheduleGroup")

@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/scheduler"
 	libtags "github.com/spore-host/libs/tags"
 )
 
@@ -28,8 +30,14 @@ const (
 	// ResultFailed: a call failed, or the step was refused (not the
 	// reaper's own, or the bucket no longer spawn's to empty).
 	ResultFailed = "failed"
-	// ResultStopped: the heartbeat failed before one of its calls.
+	// ResultStopped: the heartbeat failed before one of its calls, or the
+	// invocation had too little time left to create the first job
+	// (ErrSelfRemovalOutOfTime).
 	ResultStopped = "stopped"
+	// ResultUncertain: the first job's create failed, and whether the job
+	// exists could not be told; the run went on as if it did
+	// (resolveOneShot).
+	ResultUncertain = "uncertain"
 	// ResultNotRun: an earlier step stopped the run.
 	ResultNotRun = "not-run"
 	// ResultKept: the plan keeps it (HowKept), so nothing is called.
@@ -40,23 +48,27 @@ const (
 type SelfRemovalResult struct {
 	SelfRemovalStep
 	Result string
-	// Err is why it failed or stopped, or, for ResultNotRun, what stopped
-	// the run.
+	// Err is why it failed, stopped or is uncertain, or, for ResultNotRun,
+	// what stopped the run.
 	Err error
+	// Note is how the first job's create was settled when its call failed
+	// and the job was found there after all (resolveOneShot).
+	Note string
 }
 
 // SelfRemovalRun is what CarryOutSelfRemoval did: a result for every step
 // of the plan, in its order.
 type SelfRemovalRun struct {
 	Results []SelfRemovalResult
-	// Committed: a one-shot job exists, so the function, its role and its
-	// log group go at the jobs' times whatever else the run did. The point
-	// of no return.
+	// Committed: a one-shot job exists, or may (ResultUncertain), so the
+	// function, its role and its log group go at the jobs' times whatever
+	// else the run did. The point of no return.
 	Committed bool
 	// Stopped is what stopped the run before the commit: a step that failed
-	// or was refused, or a heartbeat that failed (errors.Is it
-	// lifecycle.ErrLeaseLost for a lease a creator took). Nothing of the
-	// removal is pending then, and the rules still invoke the reaper.
+	// or was refused, a heartbeat that failed (errors.Is it
+	// lifecycle.ErrLeaseLost for a lease a creator took), or too little of
+	// the invocation left (ErrSelfRemovalOutOfTime). Nothing of the removal
+	// is pending then, and the rules still invoke the reaper.
 	Stopped error
 	// HeartbeatErr is a heartbeat that failed after the commit, which did not
 	// stop the run.
@@ -74,21 +86,51 @@ func (r *SelfRemovalRun) Count(result string) int {
 	return n
 }
 
-// FailedAfterCommit are the steps that failed once the jobs existed: the
-// run went on past them, and what they remove is left (a remove-permission
-// excepted: the statement goes with the function).
+// FailedAfterCommit are the steps that failed once the jobs existed, or
+// whose job may not exist (ResultUncertain): the run went on past them, and
+// what they remove may be left (a remove-permission excepted: the statement
+// goes with the function).
 func (r *SelfRemovalRun) FailedAfterCommit() []SelfRemovalResult {
 	if !r.Committed {
 		return nil
 	}
 	var out []SelfRemovalResult
 	for _, s := range r.Results {
-		if s.Result == ResultFailed {
+		if s.Result == ResultFailed || s.Result == ResultUncertain {
 			out = append(out, s)
 		}
 	}
 	return out
 }
+
+// SelfRemovalLimits bound a removal's calls (spawn#1761). A zero duration
+// is no bound.
+type SelfRemovalLimits struct {
+	// PreCommit bounds the steps up to and including the first job, and
+	// PostCommit the steps after it, each on a context of its own, made
+	// when its phase starts: however long the first phase took, the steps
+	// after the point of no return have all of PostCommit. Both are
+	// detached from the cancellation of CarryOutSelfRemoval's ctx (keeping
+	// its values), so a run cancelled mid-way does not stop the second
+	// phase halfway; the invocation's own end is what Left guards.
+	PreCommit, PostCommit time.Duration
+	// Resolve bounds each call that settles whether the first job exists
+	// after its create failed (resolveOneShot), each on a fresh context.
+	Resolve time.Duration
+	// Left, when set, is how much of the invocation is left. The first job
+	// is created only while it covers what must follow it (2*Resolve +
+	// PostCommit); otherwise the run stops before the point of no return
+	// (ErrSelfRemovalOutOfTime).
+	Left func() time.Duration
+}
+
+// ErrSelfRemovalOutOfTime stops a run before its first job: the invocation
+// has less left than the steps after the point of no return are given.
+var ErrSelfRemovalOutOfTime = errors.New("reaperdeploy: self-removal: too little of the invocation is left for the steps after the first job")
+
+// errSelfRemovalRefused is a step that is not the reaper's own (ownStep):
+// refused before any call.
+var errSelfRemovalRefused = errors.New("reaperdeploy: self-removal refused")
 
 // heartbeatError is a heartbeat that stopped a step before a call.
 type heartbeatError struct{ err error }
@@ -99,11 +141,20 @@ func (e heartbeatError) Unwrap() error { return e.err }
 // ruleTargetID is the id Deploy gives the function's target on each rule.
 const ruleTargetID = "reaper"
 
+// withBudget is ctx bounded by d, or merely cancellable for d <= 0.
+func withBudget(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if d <= 0 {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, d)
+}
+
 // CarryOutSelfRemoval carries out p, which PlanSelfRemoval made in this run,
 // step by step in its order, with beat (the global lease's heartbeat,
-// lifecycle.Lease.Step) before every call that changes anything. Every step
-// is idempotent: not found is success for a delete, a ConflictException for
-// a create, so a later run that plans again redoes them.
+// lifecycle.Lease.Step) before every call that changes anything, within lim.
+// Every step is idempotent: not found is success for a delete, a
+// ConflictException for a create, so a later run that plans again redoes
+// them.
 //
 // The order and the failure rule are one design (spawn#1761). The first
 // one-shot job created is the point of no return: from then on the function
@@ -124,24 +175,43 @@ const ruleTargetID = "reaper"
 //     likely to fail for a reason of its moment (an object written since the
 //     plan, a refused delete); a reaper that stays after it simply has no
 //     bucket until its next deploy makes one.
+//   - The first job is created only while the invocation has the time the
+//     steps after it need (lim.Left), and a create of it that fails is
+//     settled before the run counts as uncommitted (resolveOneShot): a
+//     create Scheduler carried out but whose answer was lost (a timeout, a
+//     deadline, a dropped connection) leaves a job that deletes the
+//     function, and a run that stopped there would leave both rules
+//     invoking a function that is gone. When it cannot be told, the run
+//     goes on as if the job existed.
 //   - After the commit (the other jobs, then the rules' targets, the rules
-//     and the invoke permissions), every step is attempted whatever an
-//     earlier one did, and a failed heartbeat stops no step: stopping would
-//     leave the rules invoking a function the jobs delete, with no run left to
-//     remove them. None of these steps touches anything spawn's creators use,
-//     which is what the lease fences. What fails is recorded
-//     (FailedAfterCommit) for `spawn reaper teardown`.
+//     and the invoke permissions), on a budget of their own, every step is
+//     attempted whatever an earlier one did, and a failed heartbeat stops
+//     no step: stopping would leave the rules invoking a function the jobs
+//     delete, with no run left to remove them. None of these steps touches
+//     anything spawn's creators use, which is what the lease fences. What
+//     fails is recorded (FailedAfterCommit) for `spawn reaper teardown`.
 //
 // It acts only on what the plan names as the reaper's own (ownStep), and
 // never on a step the plan keeps: a bucket the plan keeps (untagged, tagged
 // spore-host:role=service, or gone) is never read or touched here.
-func (d *Deployer) CarryOutSelfRemoval(ctx context.Context, p *SelfRemovalPlan, beat func(ctx context.Context, step string) error) *SelfRemovalRun {
+func (d *Deployer) CarryOutSelfRemoval(ctx context.Context, p *SelfRemovalPlan, beat func(ctx context.Context, step string) error, lim SelfRemovalLimits) *SelfRemovalRun {
 	run := &SelfRemovalRun{}
+	base := context.WithoutCancel(ctx)
+	phase, cancel := withBudget(base, lim.PreCommit)
+	defer func() { cancel() }()
+	commit := func() {
+		if run.Committed {
+			return
+		}
+		run.Committed = true
+		cancel()
+		phase, cancel = withBudget(base, lim.PostCommit)
+	}
 	heartbeat := func(what string) error {
 		if beat == nil || run.HeartbeatErr != nil {
 			return nil
 		}
-		err := beat(ctx, "self-removal: "+what)
+		err := beat(phase, "self-removal: "+what)
 		if err != nil && run.Committed {
 			run.HeartbeatErr = err
 			return nil
@@ -158,12 +228,48 @@ func (d *Deployer) CarryOutSelfRemoval(ctx context.Context, p *SelfRemovalPlan, 
 			r.Result = ResultKept
 		case run.Stopped != nil:
 			r.Result, r.Err = ResultNotRun, run.Stopped
+		case st.How == HowOneShot && !run.Committed && lim.Left != nil && lim.Left() < 2*lim.Resolve+lim.PostCommit:
+			r.Result = ResultStopped
+			r.Err = fmt.Errorf("%w: %s left, and they are given %s", ErrSelfRemovalOutOfTime,
+				lim.Left().Round(time.Second), (2*lim.Resolve + lim.PostCommit).Round(time.Second))
+			run.Stopped = r.Err
 		default:
-			already, err := d.selfRemovalStep(ctx, p, st, heartbeat)
+			already, err := d.selfRemovalStep(phase, p, st, heartbeat)
 			var hb heartbeatError
 			switch {
 			case errors.As(err, &hb):
 				r.Result, r.Err = ResultStopped, err
+			case err != nil && st.How == HowOneShot && !run.Committed && !errors.Is(err, errSelfRemovalRefused) && !errors.Is(err, errNoScheduler):
+				// The first job's create failed: settled before the run
+				// counts as uncommitted. The retry's heartbeat is on the
+				// retry's own context, as the phase's may be what ended
+				// the create.
+				exists, known, how, hbErr := d.resolveOneShot(base, p, *st.Job, lim.Resolve, func(bctx context.Context) error {
+					if beat == nil {
+						return nil
+					}
+					if err := beat(bctx, "self-removal: create one-shot "+st.Name+" again"); err != nil {
+						return heartbeatError{err}
+					}
+					return nil
+				})
+				switch {
+				case exists && known:
+					r.Result, r.Note, err = ResultDone, fmt.Sprintf("the create answered %v; %s", err, how), nil
+				case exists:
+					r.Result, r.Err, err = ResultUncertain, fmt.Errorf("the create answered %w; %s", err, how), nil
+				case hbErr != nil:
+					r.Result, r.Err = ResultStopped, fmt.Errorf("%w; the create answered %v; %s", hbErr, err, how)
+					err = r.Err
+				default:
+					r.Result, r.Err = ResultFailed, fmt.Errorf("%w; %s", err, how)
+					err = r.Err
+				}
+				if err == nil && hbErr != nil {
+					// The job exists, or may: the commit stands, and the
+					// heartbeat that failed is recorded as one after it.
+					run.HeartbeatErr = errors.Unwrap(hbErr)
+				}
 			case err != nil:
 				r.Result, r.Err = ResultFailed, err
 			case already:
@@ -172,7 +278,7 @@ func (d *Deployer) CarryOutSelfRemoval(ctx context.Context, p *SelfRemovalPlan, 
 				r.Result = ResultDone
 			}
 			if err == nil && st.How == HowOneShot {
-				run.Committed = true
+				commit()
 			}
 			if err != nil && !run.Committed {
 				run.Stopped = err
@@ -181,6 +287,52 @@ func (d *Deployer) CarryOutSelfRemoval(ctx context.Context, p *SelfRemovalPlan, 
 		run.Results = append(run.Results, r)
 	}
 	return run
+}
+
+// resolveOneShot settles whether job j exists after its create failed: the
+// first job, whose create is the point of no return, so that a create
+// Scheduler carried out but whose answer was lost is not taken for one that
+// failed. It retries the create once (made now, or a ConflictException: it
+// is there), after a heartbeat (beat), as every write is; and else, or when
+// that heartbeat fails (hbErr: no write then), reads the job
+// (scheduler:GetSchedule: there, or not found), each call on a fresh
+// context of budget. exists is true when the job is there, and also when
+// that cannot be told (known false): the run then goes on as if it were, as
+// a reaper left existing but no longer invoked is the lesser harm (`spawn
+// reaper teardown` finds it, and the run logs it), while rules left
+// invoking a function a job deleted would fail on every event, with no
+// reaper left to remove them. A create still in flight when the read finds
+// no job is the one case this cannot see.
+func (d *Deployer) resolveOneShot(ctx context.Context, p *SelfRemovalPlan, j OneShot, budget time.Duration, beat func(context.Context) error) (exists, known bool, how string, hbErr error) {
+	var err error
+	rctx, cancel := withBudget(context.WithoutCancel(ctx), budget)
+	if hbErr = beat(rctx); hbErr != nil {
+		cancel()
+		err = fmt.Errorf("not retried: %w", hbErr)
+	} else {
+		var already bool
+		already, err = createOneShot(rctx, d.Scheduler, j, TeardownInvokeRoleARN(p.AccountID))
+		cancel()
+		switch {
+		case err == nil && already:
+			return true, true, "a retry of the create found the job there (ConflictException)", nil
+		case err == nil:
+			return true, true, "a retry of the create made the job", nil
+		}
+	}
+	gctx, cancel := withBudget(context.WithoutCancel(ctx), budget)
+	defer cancel()
+	_, gerr := d.Scheduler.GetSchedule(gctx, &scheduler.GetScheduleInput{
+		Name: awssdk.String(j.Name), GroupName: awssdk.String(TeardownScheduleGroup),
+	})
+	switch {
+	case gerr == nil:
+		return true, true, fmt.Sprintf("a retry of the create failed (%v), and GetSchedule found the job there", err), hbErr
+	case isNotFound(gerr):
+		return false, true, fmt.Sprintf("a retry of the create failed too (%v), and GetSchedule does not find the job", err), hbErr
+	}
+	return true, false, fmt.Sprintf("a retry of the create failed (%v), and GetSchedule could not tell whether the job exists (%v), "+
+		"so the run goes on as if it did", err, gerr), hbErr
 }
 
 // ownStep says why st is not one of the reaper's own steps in p ("" when it
@@ -229,7 +381,7 @@ func ownJob(name string) bool {
 // to do.
 func (d *Deployer) selfRemovalStep(ctx context.Context, p *SelfRemovalPlan, st SelfRemovalStep, heartbeat func(string) error) (already bool, err error) {
 	if why := ownStep(p, st); why != "" {
-		return false, errors.New("reaperdeploy: self-removal refused: " + why)
+		return false, fmt.Errorf("%w: %s", errSelfRemovalRefused, why)
 	}
 	switch st.Step {
 	case "delete-artifact-bucket":

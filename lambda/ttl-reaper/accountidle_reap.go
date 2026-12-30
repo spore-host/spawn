@@ -664,12 +664,14 @@ func (r *reaper) endLease(ctx context.Context, acct account, tool, scope string,
 // an account in which calqueScope found no calque item: its teardown, under
 // its own lease, while the sweep holds spawn's global one. It returns what it
 // left for a later teardown ("" for nothing), and how many resources it
-// deleted: either keeps spawn's global lease from being finished.
-func (r *reaper) reapCalque(ctx context.Context, acct account, grace time.Duration, now time.Time, sum *Summary) (string, int) {
-	left := func(format string, a ...any) (string, int) {
+// deleted: either keeps spawn's global lease from being finished. And why
+// calque's lease, which it was to finish, was not (calqueUnfinished; "" for
+// none): that holds the reaper's own removal.
+func (r *reaper) reapCalque(ctx context.Context, acct account, grace time.Duration, now time.Time, sum *Summary) (string, int, string) {
+	left := func(format string, a ...any) (string, int, string) {
 		why := fmt.Sprintf(format, a...)
 		log.Printf("account-idle: account=%s tool=calque: %s", acct.accountID, why)
-		return "calque: " + why, 0
+		return "calque: " + why, 0, ""
 	}
 	if acct.calqueFor == nil || acct.calqueReaperFor == nil {
 		return left("no way to read or delete calque's footprint here; not reaped")
@@ -690,7 +692,7 @@ func (r *reaper) reapCalque(ctx context.Context, acct account, grace time.Durati
 	if deletable == 0 && !exists {
 		log.Printf("account-idle: account=%s tool=calque: nothing to reap (%d resource(s), none calque's to delete); its lease is not written",
 			acct.accountID, len(fp.Report.Resources))
-		return "", 0
+		return "", 0, ""
 	}
 	observed, _, err := acct.lease.Observe(ctx, tool, lifecycle.ScopeGlobal, false)
 	if err != nil {
@@ -715,8 +717,25 @@ func (r *reaper) reapCalque(ctx context.Context, acct account, grace time.Durati
 	}
 	sum.CalqueIdleClaimed++
 	end, turn, deleted := r.reapCalqueClaimed(ctx, acct, lease, now, sum)
-	r.endLease(ctx, acct, string(tool), lifecycle.ScopeGlobal, lease, end, false, sum)
-	return turn, deleted
+	err = r.endLease(ctx, acct, string(tool), lifecycle.ScopeGlobal, lease, end, false, sum)
+	return turn, deleted, calqueUnfinished(err)
+}
+
+// calqueUnfinished says why calque's lease, which its turn was to finish,
+// was not ("" for a lease finished, or not to be finished: spawn#1761):
+// lost at its finish (a calque creator, or `calque teardown`, took it after
+// the turn's last heartbeat), or a finish that failed, which leaves the
+// lease to go stale. calque is judged again either way, on its own item, so
+// the reaper must stay for it, as for a region whose lease it could not
+// finish (spawn#1832).
+func calqueUnfinished(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, lifecycle.ErrLeaseLost):
+		return fmt.Sprintf("calque: its lease was lost at its finish (a calque creator or teardown took it): %v; calque is judged again", err)
+	}
+	return fmt.Sprintf("calque: its lease could not be finished: %v; it goes stale and calque is judged again", err)
 }
 
 // calqueNotClaimed counts a claim of calque's item that failed
@@ -821,9 +840,12 @@ type calqueJudgment struct {
 	footprint string
 	// left is what calque leaves for a later teardown ("" for nothing), and
 	// deleted how many resources its turn deleted: spawn's global lease ends
-	// by both, as by reapCalque's.
-	left    string
-	deleted int
+	// by both, as by reapCalque's. unfinished is why its turn's lease was
+	// not finished as it was to be (calqueUnfinished), which holds the
+	// reaper's own removal.
+	left       string
+	deleted    int
+	unfinished string
 }
 
 // calqueScope judges calque's scope on its own lease item, and runs calque's
@@ -961,7 +983,7 @@ func (r *reaper) calqueScope(ctx context.Context, acct account, grace time.Durat
 	end, j.left, j.deleted = r.reapCalqueClaimed(ctx, acct, lease, now, sum)
 	// The table may close: no lease of spawn's is held in it now, and
 	// CloseTableIfEmpty keeps it while any tool's item is left.
-	r.endLease(ctx, acct, string(tool), lifecycle.ScopeGlobal, lease, end, true, sum)
+	j.unfinished = calqueUnfinished(r.endLease(ctx, acct, string(tool), lifecycle.ScopeGlobal, lease, end, true, sum))
 	return j
 }
 
