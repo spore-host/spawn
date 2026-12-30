@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A self-hosted reaper that may remove itself now judges every region
+  where spawn is marked, not only `REAPER_REGIONS`** (#1830, leave-no-trace
+  spore-host/spore-host#752). spawn marks the lifecycle item of each region
+  it launches in (`tool#spawn#<region>`), and spawn's CLI last mile never
+  declares a scope idle. An item in a region the reaper didn't scan was
+  never judged, so its table was never closed.
+  - Each run reads spawn's item in every enabled region outside
+    `REAPER_REGIONS`: one `GetItem` a region. A missing table is no item.
+  - A region whose item a creator has marked is judged for that run as a
+    scanned region is: its activity signals, its lease and grace, its
+    footprint and plan. The global scope counts its signals too.
+  - Under `REAPER_ACCOUNT_IDLE=reap` the reaper deletes what spawn's plan
+    for such a region deletes, by the same rules as in a scanned region,
+    finishes its lease, and closes the region's lifecycle table once it is
+    empty. In its own account it keeps the us-east-1 table (#1827).
+  - `REAPER_SELF_REMOVAL=off` turns this off.
+  - Only the reaper `spawn reaper deploy` made, in its own account, reads
+    these regions. The operated reaper, and any other, reads nothing more
+    than before.
+  - No new IAM: the reaper's role already grants the lease table and the
+    footprint reads in every region.
+
+### Fixed
+
+- **A self-hosted reaper no longer plans its own removal while spawn may
+  be marked in a region it doesn't scan** (#1830). Its removal waited only
+  for `REAPER_REGIONS` and global, so it would have left those regions'
+  lifecycle items and tables behind for good. Now a marked region is
+  judged, so the removal waits for it like any other scope.
+  - The removal is also held while a region's item can't be read, or the
+    enabled regions can't be listed: `reaper-selfremoval: account=<id>: not
+    planned: spawn's lease could not be read in <regions>, which this
+    reaper does not scan, so spawn may be marked there`. That hold is on
+    the removal only, not on the global scope's plan.
+  - A region spawn never marked still holds nothing (#1743).
+
 ## [0.189.0] - 2026-12-30
 
 ### Added
