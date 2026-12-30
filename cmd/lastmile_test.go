@@ -24,6 +24,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"github.com/aws/aws-sdk-go-v2/service/scheduler"
 	schedulertypes "github.com/aws/aws-sdk-go-v2/service/scheduler/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
@@ -33,6 +35,7 @@ import (
 	"github.com/spore-host/libs/lastmile"
 	"github.com/spore-host/libs/lifecycle"
 	"github.com/spore-host/libs/lifecycle/lifecycletest"
+	"github.com/spore-host/libs/permission"
 	"github.com/spore-host/libs/tags"
 
 	spawnaws "github.com/spore-host/spawn/pkg/aws"
@@ -67,11 +70,22 @@ type lmWorld struct {
 	regions []string
 	dir     string
 	roles   map[string]map[string]string // IAM role name -> tags
+	inline  map[string][]string          // IAM role name -> its inline policies
 	iamErr  error
 	groups  map[string]*lmGroup // region -> the reaper's teardown schedule group
-	report  *fp.Report
-	fpGaps  []spawnaws.FootprintGap // the footprint's gaps (spawn#1689)
-	planned []string                // ARNs the plan deleter re-checked
+	// functions are the regions where the self-hosted reaper's function is
+	// deployed; fnDelay delays each read of it.
+	functions map[string]bool
+	fnDelay   time.Duration
+	// deletes are the residue deletes made ("DeleteRole <name>",
+	// "DeleteScheduleGroup <region>"), probes the permission probes, and
+	// probeErr what every probe answers instead of its not-found.
+	deletes  []string
+	probes   []string
+	probeErr error
+	report   *fp.Report
+	fpGaps   []spawnaws.FootprintGap // the footprint's gaps (spawn#1689)
+	planned  []string                // ARNs the plan deleter re-checked
 
 	runs, regionCalls, fpCalls int
 	opts                       lastmile.Options
@@ -93,7 +107,8 @@ func newLMWorld(t *testing.T) *lmWorld {
 	w := &lmWorld{
 		t: t, now: lmT0, fakes: map[string]*lifecycletest.Fake{},
 		regions: []string{lmEast, lmWest}, dir: t.TempDir(),
-		roles: map[string]map[string]string{}, groups: map[string]*lmGroup{},
+		roles: map[string]map[string]string{}, inline: map[string][]string{}, groups: map[string]*lmGroup{},
+		functions: map[string]bool{},
 	}
 	w.report = &fp.Report{Schema: 1, Tool: tags.ToolSpawn, Account: lmAccount}
 
@@ -112,6 +127,8 @@ func newLMWorld(t *testing.T) *lmWorld {
 	restore(&lastMileTables)
 	restore(&lastMileFootprintOf)
 	restore(&lastMileDeleter)
+	restore(&lastMileReapDeleter)
+	restore(&lastMileReapOwner)
 	restore(&lastMileActivity)
 	restore(&lastMileInfraReadable)
 	restore(&lastMileReap)
@@ -142,12 +159,17 @@ func newLMWorld(t *testing.T) *lmWorld {
 		w.fpCalls++
 		return w.report, w.fpGaps
 	}
-	lastMileDeleter = func(sdkaws.Config, string, func() time.Time) fp.Deleter {
-		return lastmilespawn.ReportOnlyDeleter{
-			Residue: &lastmilespawn.ResidueChecker{Account: lmAccount, IAM: lmIAM{w}, Scheduler: func(r string) lastmilespawn.SchedulerAPI { return lmSched{w, r} }},
-			Plan:    lmPlan{w},
+	lastMileDeleter = func(_ sdkaws.Config, account string, regions []string, _ func() time.Time) fp.Deleter {
+		return lastmilespawn.ReportOnlyDeleter{Residue: w.checker(account, regions), Plan: lmPlan{w}}
+	}
+	lastMileReapDeleter = func(_ sdkaws.Config, account string, regions []string, _ func() time.Time) fp.Deleter {
+		return lastmilespawn.ReapDeleter{
+			Residue: &lastmilespawn.ResidueDeleter{Check: w.checker(account, regions), IAM: lmIAM{w},
+				Scheduler: func(r string) lastmilespawn.SchedulerDeleteAPI { return lmSched{w, r} }},
+			Plan: lmPlan{w},
 		}
 	}
+	lastMileReapOwner = func() string { return "spawn last mile/test" }
 	lastMileInfraReadable = func(context.Context) error { return errors.New("the infra probe must not run while Activity is nil") }
 	lastMileRun = func(ctx context.Context, o lastmile.Options) lastmile.Result {
 		res := lastmile.Run(ctx, o)
@@ -161,6 +183,52 @@ func newLMWorld(t *testing.T) *lmWorld {
 		return res
 	}
 	return w
+}
+
+// checker is the residue's re-check over the world's IAM, Scheduler and
+// Lambda.
+func (w *lmWorld) checker(account string, regions []string) *lastmilespawn.ResidueChecker {
+	return &lastmilespawn.ResidueChecker{Account: account, Regions: regions, IAM: lmIAM{w},
+		Scheduler: func(r string) lastmilespawn.SchedulerAPI { return lmSched{w, r} },
+		Lambda:    func(r string) lastmilespawn.LambdaAPI { return lmLambda{w, r} }}
+}
+
+// residueDeletes are the residue deletes made.
+func (w *lmWorld) residueDeletes() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]string(nil), w.deletes...)
+}
+
+// table makes region's lifecycle table, empty and active.
+func (w *lmWorld) table(region string) {
+	w.t.Helper()
+	f := w.fake(region)
+	if _, err := f.CreateTable(context.Background(), &dynamodb.CreateTableInput{
+		TableName:            sdkaws.String(lifecycle.TableName),
+		KeySchema:            []types.KeySchemaElement{{AttributeName: sdkaws.String("pk"), KeyType: types.KeyTypeHash}},
+		AttributeDefinitions: []types.AttributeDefinition{{AttributeName: sdkaws.String("pk"), AttributeType: types.ScalarAttributeTypeS}},
+		BillingMode:          types.BillingModePayPerRequest,
+	}); err != nil {
+		w.t.Fatal(err)
+	}
+	f.SetStatus(lifecycle.TableName, types.TableStatusActive, 0)
+}
+
+// hasTable reports whether region's lifecycle table is there.
+func (w *lmWorld) hasTable(region string) bool {
+	_, err := w.fake(region).DescribeTable(context.Background(), &dynamodb.DescribeTableInput{TableName: sdkaws.String(lifecycle.TableName)})
+	return err == nil
+}
+
+// residueLeft is the residue as the self-removal leaves it: the invoke role
+// with its one inline policy, and an empty group in every region.
+func (w *lmWorld) residueLeft() {
+	w.roles[reaperdeploy.TeardownInvokeRoleName] = lmManaged()
+	w.inline[reaperdeploy.TeardownInvokeRoleName] = []string{reaperdeploy.TeardownInvokePolicyName}
+	for _, r := range w.regions {
+		w.groups[r] = &lmGroup{tags: lmManaged()}
+	}
 }
 
 func lmConfig(region string) sdkaws.Config {
@@ -247,8 +315,103 @@ func (w *lmWorld) staleLease(region string) {
 	w.advance(lifecycle.DefaultStaleAfter + time.Minute)
 }
 
-// lmIAM, lmSched and lmPlan are the residue's and the plan's re-checks.
+// lmIAM, lmSched, lmLambda and lmPlan are the residue's and the plan's
+// re-checks, and the residue's deletes and their probes.
 type lmIAM struct{ w *lmWorld }
+
+func (f lmIAM) ListRolePolicies(_ context.Context, in *iam.ListRolePoliciesInput, _ ...func(*iam.Options)) (*iam.ListRolePoliciesOutput, error) {
+	f.w.mu.Lock()
+	defer f.w.mu.Unlock()
+	if f.w.iamErr != nil {
+		return nil, f.w.iamErr
+	}
+	return &iam.ListRolePoliciesOutput{PolicyNames: append([]string(nil), f.w.inline[sdkaws.ToString(in.RoleName)]...)}, nil
+}
+
+func (f lmIAM) ListAttachedRolePolicies(context.Context, *iam.ListAttachedRolePoliciesInput, ...func(*iam.Options)) (*iam.ListAttachedRolePoliciesOutput, error) {
+	f.w.mu.Lock()
+	defer f.w.mu.Unlock()
+	if f.w.iamErr != nil {
+		return nil, f.w.iamErr
+	}
+	return &iam.ListAttachedRolePoliciesOutput{}, nil
+}
+
+// probe records a probe on name and answers it: probeErr, or notFound.
+func (w *lmWorld) probe(call, name string, notFound error) (bool, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !permission.IsProbeName(name) {
+		return false, nil
+	}
+	w.probes = append(w.probes, call+" "+name)
+	if w.probeErr != nil {
+		return true, w.probeErr
+	}
+	return true, notFound
+}
+
+func (f lmIAM) DeleteRolePolicy(_ context.Context, in *iam.DeleteRolePolicyInput, _ ...func(*iam.Options)) (*iam.DeleteRolePolicyOutput, error) {
+	role := sdkaws.ToString(in.RoleName)
+	noSuch := &iamtypes.NoSuchEntityException{Message: sdkaws.String("no such role")}
+	if probed, err := f.w.probe("DeleteRolePolicy", role, noSuch); probed {
+		return nil, err
+	}
+	f.w.mu.Lock()
+	defer f.w.mu.Unlock()
+	f.w.deletes = append(f.w.deletes, "DeleteRolePolicy "+role)
+	if _, ok := f.w.roles[role]; !ok {
+		return nil, noSuch
+	}
+	delete(f.w.inline, role)
+	return &iam.DeleteRolePolicyOutput{}, nil
+}
+
+func (f lmIAM) DeleteRole(_ context.Context, in *iam.DeleteRoleInput, _ ...func(*iam.Options)) (*iam.DeleteRoleOutput, error) {
+	role := sdkaws.ToString(in.RoleName)
+	noSuch := &iamtypes.NoSuchEntityException{Message: sdkaws.String("no such role")}
+	if probed, err := f.w.probe("DeleteRole", role, noSuch); probed {
+		return nil, err
+	}
+	f.w.mu.Lock()
+	defer f.w.mu.Unlock()
+	f.w.deletes = append(f.w.deletes, "DeleteRole "+role)
+	if _, ok := f.w.roles[role]; !ok {
+		return nil, noSuch
+	}
+	if len(f.w.inline[role]) > 0 {
+		return nil, &iamtypes.DeleteConflictException{Message: sdkaws.String("the role has policies")}
+	}
+	delete(f.w.roles, role)
+	return &iam.DeleteRoleOutput{}, nil
+}
+
+type lmLambda struct {
+	w      *lmWorld
+	region string
+}
+
+func (f lmLambda) GetFunction(ctx context.Context, in *lambda.GetFunctionInput, _ ...func(*lambda.Options)) (*lambda.GetFunctionOutput, error) {
+	f.w.mu.Lock()
+	delay := f.w.fnDelay
+	f.w.mu.Unlock()
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	f.w.mu.Lock()
+	defer f.w.mu.Unlock()
+	if sdkaws.ToString(in.FunctionName) != reaperdeploy.FunctionName {
+		return nil, errors.New("asked for another function")
+	}
+	if f.w.functions[f.region] {
+		return &lambda.GetFunctionOutput{}, nil
+	}
+	return nil, &lambdatypes.ResourceNotFoundException{Message: sdkaws.String("no function")}
+}
 
 func (f lmIAM) GetRole(_ context.Context, in *iam.GetRoleInput, _ ...func(*iam.Options)) (*iam.GetRoleOutput, error) {
 	f.w.mu.Lock()
@@ -294,11 +457,30 @@ func (f lmSched) ListTagsForResource(context.Context, *scheduler.ListTagsForReso
 }
 
 func (f lmSched) ListSchedules(context.Context, *scheduler.ListSchedulesInput, ...func(*scheduler.Options)) (*scheduler.ListSchedulesOutput, error) {
+	g := f.group()
+	if g == nil {
+		return nil, &schedulertypes.ResourceNotFoundException{Message: sdkaws.String("no group")}
+	}
 	out := &scheduler.ListSchedulesOutput{}
-	for _, j := range f.group().jobs {
+	for _, j := range g.jobs {
 		out.Schedules = append(out.Schedules, schedulertypes.ScheduleSummary{Name: sdkaws.String(j)})
 	}
 	return out, nil
+}
+
+func (f lmSched) DeleteScheduleGroup(_ context.Context, in *scheduler.DeleteScheduleGroupInput, _ ...func(*scheduler.Options)) (*scheduler.DeleteScheduleGroupOutput, error) {
+	nf := &schedulertypes.ResourceNotFoundException{Message: sdkaws.String("no group")}
+	if probed, err := f.w.probe("DeleteScheduleGroup", sdkaws.ToString(in.Name), nf); probed {
+		return nil, err
+	}
+	f.w.mu.Lock()
+	defer f.w.mu.Unlock()
+	f.w.deletes = append(f.w.deletes, "DeleteScheduleGroup "+f.region)
+	if f.w.groups[f.region] == nil {
+		return nil, nf
+	}
+	delete(f.w.groups, f.region)
+	return &scheduler.DeleteScheduleGroupOutput{}, nil
 }
 
 type lmPlan struct{ w *lmWorld }
@@ -551,7 +733,7 @@ func TestLastMileModesAllReport(t *testing.T) {
 // reap says under --verbose that it ran as report, and says nothing when not
 // asked to reap.
 func TestLastMileReapDowngradeIsLogged(t *testing.T) {
-	const line = "debug: lastmile: " + lastmile.EnvVar + "=reap runs as report: spawn's last mile does not reap (lastMileReapEnabled is off, spore-host/libs#79)"
+	const line = "debug: lastmile: " + lastmile.EnvVar + "=reap runs as report: spawn's last mile does not reap in this release (lastMileReapEnabled is off, spawn#1824)"
 	for _, tc := range []struct {
 		env  string
 		want bool
@@ -1490,6 +1672,8 @@ var (
 	lmDefaultTables         = lastMileTables
 	lmDefaultFootprintOf    = lastMileFootprintOf
 	lmDefaultDeleter        = lastMileDeleter
+	lmDefaultReapDeleter    = lastMileReapDeleter
+	lmDefaultReapOwner      = lastMileReapOwner
 	lmDefaultActivity       = lastMileActivity
 	lmDefaultInfraReadable  = lastMileInfraReadable
 	lmDefaultFootprintTimer = 10 * time.Second
@@ -1512,12 +1696,22 @@ func TestLastMileDefaultSeams(t *testing.T) {
 	if c, ok := api.(*dynamodb.Client); err != nil || !ok || c.Options().Region != lmWest {
 		t.Errorf("table API = %T, %v; want a DynamoDB client in %s", api, err, lmWest)
 	}
-	d, ok := lmDefaultDeleter(cfg, lmAccount, time.Now).(lastmilespawn.ReportOnlyDeleter)
-	if !ok || d.Residue == nil || d.Plan == nil {
-		t.Fatalf("deleter = %T, want lastmilespawn.ReportOnlyDeleter", d)
+	d, ok := lmDefaultDeleter(cfg, lmAccount, []string{lmEast, lmWest}, time.Now).(lastmilespawn.ReportOnlyDeleter)
+	if !ok || d.Residue == nil || d.Plan == nil || !reflect.DeepEqual(d.Residue.Regions, []string{lmEast, lmWest}) {
+		t.Fatalf("deleter = %T, want lastmilespawn.ReportOnlyDeleter over the regions", d)
 	}
 	if err := d.Delete(ctx, fp.Resource{ARN: "arn:x"}); !errors.Is(err, lastmilespawn.ErrReportOnly) {
 		t.Errorf("Delete = %v", err)
+	}
+	rd, ok := lmDefaultReapDeleter(cfg, lmAccount, []string{lmEast, lmWest}, time.Now).(lastmilespawn.ReapDeleter)
+	if !ok || rd.Residue == nil || rd.Residue.Check == nil || rd.Plan == nil || !reflect.DeepEqual(rd.Residue.Check.Regions, []string{lmEast, lmWest}) {
+		t.Fatalf("reap deleter = %T, want lastmilespawn.ReapDeleter over the regions", rd)
+	}
+	if err := rd.Delete(ctx, fp.Resource{ARN: "arn:x"}); !errors.Is(err, lastmilespawn.ErrOnlyResidue) {
+		t.Errorf("reap Delete of what is not the residue = %v, want ErrOnlyResidue", err)
+	}
+	if o := lmDefaultReapOwner(); !strings.HasPrefix(o, lastmilespawn.ReapOwnerBase+"/") {
+		t.Errorf("reap owner = %q", o)
 	}
 	// Every read refused: the report, and its gaps (spawn#1689).
 	rep, gaps := lmDefaultFootprintOf(ctx, cfg, lmAccount, []string{lmWest}, lmT0)

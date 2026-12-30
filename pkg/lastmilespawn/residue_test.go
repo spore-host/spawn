@@ -12,10 +12,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"github.com/aws/aws-sdk-go-v2/service/scheduler"
 	schedulertypes "github.com/aws/aws-sdk-go-v2/service/scheduler/types"
 	"github.com/spore-host/libs/footprint"
 	"github.com/spore-host/libs/lifecycle"
+	"github.com/spore-host/libs/permission"
 	"github.com/spore-host/libs/tags"
 
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
@@ -78,10 +81,23 @@ func TestResidueIsTheReapersTeardownLeftovers(t *testing.T) {
 // ---- fakes -----------------------------------------------------------------
 
 type iamFake struct {
-	mu    sync.Mutex
-	roles map[string]map[string]string // name -> tags
-	err   map[string]error
-	n     int
+	mu       sync.Mutex
+	roles    map[string]map[string]string // name -> tags
+	inline   map[string][]string          // role -> inline policy names
+	attached map[string][]string          // role -> managed policy ARNs
+	err      map[string]error             // GetRole's, by role name
+	listErr  error                        // ListRolePolicies' and ListAttachedRolePolicies'
+	// delErr are the deletes' errors, by call ("DeleteRole",
+	// "DeleteRolePolicy"); probeErr, the probes' (a role name ProbeName
+	// made).
+	delErr   map[string]error
+	probeErr error
+	n        int
+	calls    []string // every delete and probe, "DeleteRole <role>"
+}
+
+func noSuchEntity(what string) error {
+	return &iamtypes.NoSuchEntityException{Message: aws.String("no " + what)}
 }
 
 func (f *iamFake) GetRole(_ context.Context, in *iam.GetRoleInput, _ ...func(*iam.Options)) (*iam.GetRoleOutput, error) {
@@ -94,7 +110,7 @@ func (f *iamFake) GetRole(_ context.Context, in *iam.GetRoleInput, _ ...func(*ia
 	}
 	t, ok := f.roles[name]
 	if !ok {
-		return nil, &iamtypes.NoSuchEntityException{Message: aws.String("no role " + name)}
+		return nil, noSuchEntity("role " + name)
 	}
 	var ts []iamtypes.Tag
 	for k, v := range t {
@@ -103,15 +119,150 @@ func (f *iamFake) GetRole(_ context.Context, in *iam.GetRoleInput, _ ...func(*ia
 	return &iam.GetRoleOutput{Role: &iamtypes.Role{RoleName: aws.String(name), Tags: ts}}, nil
 }
 
+func (f *iamFake) ListRolePolicies(_ context.Context, in *iam.ListRolePoliciesInput, _ ...func(*iam.Options)) (*iam.ListRolePoliciesOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.n++
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	name := aws.ToString(in.RoleName)
+	if _, ok := f.roles[name]; !ok {
+		return nil, noSuchEntity("role " + name)
+	}
+	return &iam.ListRolePoliciesOutput{PolicyNames: append([]string(nil), f.inline[name]...)}, nil
+}
+
+func (f *iamFake) ListAttachedRolePolicies(_ context.Context, in *iam.ListAttachedRolePoliciesInput, _ ...func(*iam.Options)) (*iam.ListAttachedRolePoliciesOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.n++
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	name := aws.ToString(in.RoleName)
+	if _, ok := f.roles[name]; !ok {
+		return nil, noSuchEntity("role " + name)
+	}
+	out := &iam.ListAttachedRolePoliciesOutput{}
+	for _, a := range f.attached[name] {
+		out.AttachedPolicies = append(out.AttachedPolicies, iamtypes.AttachedPolicy{PolicyArn: aws.String(a)})
+	}
+	return out, nil
+}
+
+// write is a delete or its probe: a probe name answers probeErr or
+// NoSuchEntity; a real one delErr[call], or else what do says.
+func (f *iamFake) write(call, role string, do func() error) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, call+" "+role)
+	if permission.IsProbeName(role) {
+		if f.probeErr != nil {
+			return f.probeErr
+		}
+		return noSuchEntity("role " + role)
+	}
+	if err := f.delErr[call]; err != nil {
+		return err
+	}
+	return do()
+}
+
+func (f *iamFake) DeleteRolePolicy(_ context.Context, in *iam.DeleteRolePolicyInput, _ ...func(*iam.Options)) (*iam.DeleteRolePolicyOutput, error) {
+	role, policy := aws.ToString(in.RoleName), aws.ToString(in.PolicyName)
+	return &iam.DeleteRolePolicyOutput{}, f.write("DeleteRolePolicy", role, func() error {
+		for i, p := range f.inline[role] {
+			if p == policy {
+				f.inline[role] = append(f.inline[role][:i:i], f.inline[role][i+1:]...)
+				return nil
+			}
+		}
+		return noSuchEntity("policy " + policy)
+	})
+}
+
+func (f *iamFake) DeleteRole(_ context.Context, in *iam.DeleteRoleInput, _ ...func(*iam.Options)) (*iam.DeleteRoleOutput, error) {
+	role := aws.ToString(in.RoleName)
+	return &iam.DeleteRoleOutput{}, f.write("DeleteRole", role, func() error {
+		if _, ok := f.roles[role]; !ok {
+			return noSuchEntity("role " + role)
+		}
+		if len(f.inline[role])+len(f.attached[role]) > 0 {
+			return &iamtypes.DeleteConflictException{Message: aws.String("the role has policies")}
+		}
+		delete(f.roles, role)
+		return nil
+	})
+}
+
+// deleted are the real (not probe) deletes made, in order.
+func (f *iamFake) deleted() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, c := range f.calls {
+		if !permission.IsProbeName(c[strings.LastIndexByte(c, ' ')+1:]) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// lambdaFake is GetFunction in each region: deployed[region] says whether
+// the reaper's function is there, err[region] fails the read.
+type lambdaFake struct {
+	mu       sync.Mutex
+	deployed map[string]bool
+	err      map[string]error
+	delay    time.Duration
+	asked    []string
+}
+
+func (f *lambdaFake) in(region string) LambdaAPI { return lambdaIn{f, region} }
+
+type lambdaIn struct {
+	f      *lambdaFake
+	region string
+}
+
+func (l lambdaIn) GetFunction(ctx context.Context, in *lambda.GetFunctionInput, _ ...func(*lambda.Options)) (*lambda.GetFunctionOutput, error) {
+	f := l.f
+	if f.delay > 0 {
+		select {
+		case <-time.After(f.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.asked = append(f.asked, l.region)
+	if aws.ToString(in.FunctionName) != reaperdeploy.FunctionName {
+		return nil, errors.New("asked for another function")
+	}
+	if err := f.err[l.region]; err != nil {
+		return nil, err
+	}
+	if f.deployed[l.region] {
+		return &lambda.GetFunctionOutput{}, nil
+	}
+	return nil, &lambdatypes.ResourceNotFoundException{Message: aws.String("no function")}
+}
+
 type schedFake struct {
-	mu      sync.Mutex
-	exists  bool
-	tags    map[string]string
-	jobs    []string
-	getErr  error
-	tagErr  error
-	listErr error
-	n       int
+	mu       sync.Mutex
+	exists   bool
+	deleting bool
+	tags     map[string]string
+	jobs     []string
+	getErr   error
+	tagErr   error
+	listErr  error
+	delErr   error
+	probeErr error
+	n        int
+	calls    []string // DeleteScheduleGroup's, "<group>"
 }
 
 func (f *schedFake) count() {
@@ -128,7 +279,46 @@ func (f *schedFake) GetScheduleGroup(_ context.Context, in *scheduler.GetSchedul
 	if !f.exists || aws.ToString(in.Name) != reaperdeploy.TeardownScheduleGroup {
 		return nil, &schedulertypes.ResourceNotFoundException{Message: aws.String("no group")}
 	}
-	return &scheduler.GetScheduleGroupOutput{Name: in.Name}, nil
+	out := &scheduler.GetScheduleGroupOutput{Name: in.Name, State: schedulertypes.ScheduleGroupStateActive}
+	if f.deleting {
+		out.State = schedulertypes.ScheduleGroupStateDeleting
+	}
+	return out, nil
+}
+
+func (f *schedFake) DeleteScheduleGroup(_ context.Context, in *scheduler.DeleteScheduleGroupInput, _ ...func(*scheduler.Options)) (*scheduler.DeleteScheduleGroupOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	name := aws.ToString(in.Name)
+	f.calls = append(f.calls, name)
+	notFound := &schedulertypes.ResourceNotFoundException{Message: aws.String("no group " + name)}
+	switch {
+	case permission.IsProbeName(name) && f.probeErr != nil:
+		return nil, f.probeErr
+	case permission.IsProbeName(name):
+		return nil, notFound
+	case name != reaperdeploy.TeardownScheduleGroup:
+		return nil, errors.New("deleted another group")
+	case f.delErr != nil:
+		return nil, f.delErr
+	case !f.exists:
+		return nil, notFound
+	}
+	f.exists, f.jobs = false, nil
+	return &scheduler.DeleteScheduleGroupOutput{}, nil
+}
+
+// deleted are the real (not probe) group deletes made.
+func (f *schedFake) deleted() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, c := range f.calls {
+		if !permission.IsProbeName(c) {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func (f *schedFake) ListTagsForResource(context.Context, *scheduler.ListTagsForResourceInput, ...func(*scheduler.Options)) (*scheduler.ListTagsForResourceOutput, error) {
@@ -151,6 +341,8 @@ func (f *schedFake) ListSchedules(_ context.Context, in *scheduler.ListSchedules
 	if aws.ToString(in.GroupName) != reaperdeploy.TeardownScheduleGroup {
 		return nil, errors.New("listed another group")
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	out := &scheduler.ListSchedulesOutput{}
 	for _, j := range f.jobs {
 		out.Schedules = append(out.Schedules, schedulertypes.ScheduleSummary{Name: aws.String(j)})
@@ -158,13 +350,23 @@ func (f *schedFake) ListSchedules(_ context.Context, in *scheduler.ListSchedules
 	return out, nil
 }
 
+// checker is a ResidueChecker over the fakes, in regions, with no reaper
+// function deployed anywhere.
 func checker(i *iamFake, s map[string]*schedFake) *ResidueChecker {
-	return &ResidueChecker{Account: testAccount, IAM: i, Scheduler: func(region string) SchedulerAPI {
+	return checkerWith(i, s, &lambdaFake{})
+}
+
+func checkerWith(i *iamFake, s map[string]*schedFake, l *lambdaFake) *ResidueChecker {
+	c := &ResidueChecker{Account: testAccount, Regions: regions, Scheduler: func(region string) SchedulerAPI {
 		if f, ok := s[region]; ok {
 			return f
 		}
 		return &schedFake{}
-	}}
+	}, Lambda: l.in}
+	if i != nil {
+		c.IAM = i
+	}
+	return c
 }
 
 func roleRes() footprint.Resource { return Residue(testAccount, regions)[0] }
@@ -211,7 +413,7 @@ func TestResidueCheckerRole(t *testing.T) {
 
 	// Errors are returned, and a refusal stops the asking.
 	i = &iamFake{err: map[string]error{reaperdeploy.TeardownInvokeRoleName: accessDenied}}
-	c = NewResidueChecker(aws.Config{Region: "us-east-1"}, testAccount)
+	c = NewResidueChecker(aws.Config{Region: "us-east-1"}, testAccount, regions)
 	c.IAM = i
 	for k := 0; k < 3; k++ {
 		if _, err := c.Describe(ctx, roleRes()); err == nil || !NotPermitted(err.Error()) {
@@ -369,12 +571,18 @@ func TestReportOnlyDeleter(t *testing.T) {
 
 	// The production one: the residue through IAM/Scheduler clients, the
 	// rest through pkg/teardown's report-only deleter, deleting nothing.
-	prod := NewReportOnlyDeleter(aws.Config{Region: "us-east-1"}, testAccount, time.Now)
-	if prod.Residue == nil || prod.Residue.IAM == nil || prod.Residue.Scheduler == nil || prod.Plan == nil {
+	prod := NewReportOnlyDeleter(aws.Config{Region: "us-east-1"}, testAccount, regions, time.Now)
+	if prod.Residue == nil || prod.Residue.IAM == nil || prod.Residue.Scheduler == nil || prod.Residue.Lambda == nil || prod.Plan == nil {
 		t.Fatalf("NewReportOnlyDeleter = %+v", prod)
+	}
+	if !reflect.DeepEqual(prod.Residue.Regions, regions) {
+		t.Errorf("the checker's regions = %v, want %v", prod.Residue.Regions, regions)
 	}
 	if c, ok := prod.Residue.Scheduler("eu-west-1").(*scheduler.Client); !ok || c.Options().Region != "eu-west-1" {
 		t.Errorf("the Scheduler client is not regional: %T", prod.Residue.Scheduler("eu-west-1"))
+	}
+	if c, ok := prod.Residue.Lambda("eu-west-1").(*lambda.Client); !ok || c.Options().Region != "eu-west-1" {
+		t.Errorf("the Lambda client is not regional: %T", prod.Residue.Lambda("eu-west-1"))
 	}
 	if _, ok := prod.Plan.(footprint.ByType); !ok {
 		t.Errorf("Plan is %T, want pkg/teardown's footprint.ByType", prod.Plan)
@@ -408,5 +616,134 @@ func TestHoldingDeleterHoldsWhatAGapHolds(t *testing.T) {
 	held = nil
 	if _, err := d.Describe(context.Background(), residue[0]); err != nil && strings.Contains(err.Error(), "held:") {
 		t.Errorf("nothing known held, the residue was held: %v", err)
+	}
+}
+
+// spawn#1824: the invoke role is kept while any region still needs it (the
+// reaper's function deployed, or a self-removal job left in a group), and
+// while it holds a policy spawn did not put there; a group while its own
+// region's reaper is deployed. A reaper in another region keeps a group no
+// longer. Each Lambda read the caller is refused stops the asking.
+func TestResidueCheckerKeepsWhatAReaperNeeds(t *testing.T) {
+	ctx := context.Background()
+	role := func() *iamFake {
+		return &iamFake{
+			roles:  map[string]map[string]string{reaperdeploy.TeardownInvokeRoleName: managed()},
+			inline: map[string][]string{reaperdeploy.TeardownInvokeRoleName: {reaperdeploy.TeardownInvokePolicyName}},
+		}
+	}
+	empty := func() map[string]*schedFake {
+		return map[string]*schedFake{"us-east-1": {exists: true, tags: managed()}, "us-west-2": {exists: true, tags: managed()}}
+	}
+
+	// Its own inline policy only, nothing deployed, no job: residue.
+	if live, err := checker(role(), empty()).Describe(ctx, roleRes()); err != nil || live.Class != footprint.ClassResidue {
+		t.Errorf("the role, nothing needing it: %+v, %v; want residue", live, err)
+	}
+
+	// The reaper's function in one region: the role in use, naming it; that
+	// region's group in use; the other region's group not.
+	l := &lambdaFake{deployed: map[string]bool{"us-west-2": true}}
+	live, err := checkerWith(role(), empty(), l).Describe(ctx, roleRes())
+	if !errors.Is(err, teardown.ErrInUse) || live.Class != footprint.ClassActive || !strings.Contains(err.Error(), "us-west-2: the self-hosted reaper's function") {
+		t.Errorf("the role with a reaper deployed in us-west-2: %+v, %v; want in use, naming the region", live, err)
+	}
+	if _, err := checkerWith(nil, empty(), l).Describe(ctx, groupRes("us-west-2")); !errors.Is(err, teardown.ErrInUse) {
+		t.Errorf("the us-west-2 group with its reaper deployed: %v, want in use", err)
+	}
+	if live, err := checkerWith(nil, empty(), l).Describe(ctx, groupRes("us-east-1")); err != nil || live.Class != footprint.ClassResidue {
+		t.Errorf("the us-east-1 group with a reaper only in us-west-2: %+v, %v; want residue", live, err)
+	}
+
+	// A job left in a group: the role in use, read from that region, not
+	// only through the plan's DependsOn (a resumed teardown of the global
+	// scope plans the role with no group).
+	busy := empty()
+	busy["us-west-2"].jobs = []string{reaperdeploy.JobLogGroup}
+	live, err = checker(role(), busy).Describe(ctx, roleRes())
+	if !errors.Is(err, teardown.ErrInUse) || !strings.Contains(err.Error(), reaperdeploy.JobLogGroup) {
+		t.Errorf("the role with a job left in us-west-2: %+v, %v; want in use, naming the job", live, err)
+	}
+
+	// A policy spawn did not put there: refused (kept for now), not in use.
+	for name, f := range map[string]func(*iamFake){
+		"another inline policy": func(i *iamFake) {
+			i.inline[reaperdeploy.TeardownInvokeRoleName] = append(i.inline[reaperdeploy.TeardownInvokeRoleName], "extra")
+		},
+		"a managed policy": func(i *iamFake) {
+			i.attached = map[string][]string{reaperdeploy.TeardownInvokeRoleName: {"arn:aws:iam::aws:policy/ReadOnlyAccess"}}
+		},
+	} {
+		i := role()
+		f(i)
+		_, err := checker(i, empty()).Describe(ctx, roleRes())
+		var re *footprint.RefusalError
+		if !errors.As(err, &re) || errors.Is(err, teardown.ErrInUse) || !strings.Contains(err.Error(), "spawn did not put there") {
+			t.Errorf("%s: %v, want a refusal naming it", name, err)
+		}
+	}
+
+	// Unreadable: an error, never in use or gone.
+	i := role()
+	i.listErr = errors.New("throttled")
+	if _, err := checker(i, empty()).Describe(ctx, roleRes()); err == nil || errors.Is(err, teardown.ErrInUse) || errors.Is(err, footprint.ErrNotFound) {
+		t.Errorf("unreadable policies: %v, want an error", err)
+	}
+	l = &lambdaFake{err: map[string]error{"us-west-2": errors.New("throttled")}}
+	if _, err := checkerWith(role(), empty(), l).Describe(ctx, roleRes()); err == nil || errors.Is(err, teardown.ErrInUse) {
+		t.Errorf("an unreadable function: %v, want an error", err)
+	}
+	c := checker(role(), empty())
+	c.Regions = nil
+	if _, err := c.Describe(ctx, roleRes()); err == nil {
+		t.Error("no regions to look in, and the role was judged")
+	}
+
+	// A refused Lambda read: one request, then no more in any region or
+	// for any resource.
+	l = &lambdaFake{err: map[string]error{"us-east-1": accessDenied, "us-west-2": accessDenied}}
+	c = checkerWith(role(), empty(), l)
+	for k := 0; k < 3; k++ {
+		if _, err := c.Describe(ctx, roleRes()); err == nil || !NotPermitted(err.Error()) {
+			t.Errorf("a denied function read = %v", err)
+		}
+		if _, err := c.Describe(ctx, groupRes("us-west-2")); err == nil || !NotPermitted(err.Error()) {
+			t.Errorf("a denied function read (group) = %v", err)
+		}
+	}
+	if len(l.asked) != 1 {
+		t.Errorf("%d Lambda request(s) after a refusal, want 1", len(l.asked))
+	}
+
+	// Only spawn's account: never the infra account, never none.
+	for _, account := range []string{fs.InfraAccountID, ""} {
+		c := checker(role(), empty())
+		c.Account = account
+		r := Residue(account, regions)[0]
+		if _, err := c.Describe(ctx, r); err == nil || !strings.Contains(err.Error(), "refusing") {
+			t.Errorf("account %q: %v, want refused", account, err)
+		}
+	}
+}
+
+// The role check reads every region at once after the first, a few at a
+// time, so many regions fit the last mile's budget.
+func TestResidueCheckerReadsRegionsConcurrently(t *testing.T) {
+	many := make([]string, 16)
+	for k := range many {
+		many[k] = "region-" + string(rune('a'+k))
+	}
+	l := &lambdaFake{delay: 50 * time.Millisecond}
+	c := checkerWith(&iamFake{roles: map[string]map[string]string{reaperdeploy.TeardownInvokeRoleName: managed()}}, nil, l)
+	c.Regions = many
+	start := time.Now()
+	if _, err := c.Describe(context.Background(), roleRes()); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 600*time.Millisecond {
+		t.Errorf("16 regions at 50ms each took %s: not concurrent", d)
+	}
+	if len(l.asked) != len(many) || l.asked[0] != many[0] {
+		t.Errorf("asked %v, want every region, the first first", l.asked)
 	}
 }
