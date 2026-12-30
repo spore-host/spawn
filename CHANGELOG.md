@@ -56,8 +56,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   over-approximation of the shared teardown executor, under `spawn
   teardown`, which makes none of them. A read the caller is not allowed is
   skipped as before: no new permission is needed.
+- **`github.com/spore-host/libs` v0.64.0 → v0.65.0** (spore-host/libs#116),
+  in the root module, `lambda/ttl-reaper` and `lambda/sweep-orchestrator`.
+  The last mile now judges the us-east-1 lifecycle table once, in the global
+  scope, after its residue, and keeps the table while any of spawn's residue
+  (the reaper's teardown schedule groups and invoke role) is left. Before,
+  the us-east-1 scope closed an empty table first, and the global scope
+  could then never take the lease it removes the residue under. The close of
+  that table now reports `Scope: global`.
 
 ### Fixed
+
+- **A self-hosted reaper no longer closes the us-east-1 lifecycle table in
+  its own account** (#1827). That table holds the global lease under which
+  spawn's last mile removes what the reaper's self-removal leaves (the
+  `spawn-reaper-teardown` schedule groups and the
+  `spawn-reaper-teardown-invoke` role), and the last mile never creates a
+  table. A reaper that closed it once the global lease finished, as its
+  self-removal runs, would strand that residue. The lease still finishes; the
+  log says the table stays. An empty table costs nothing, and the last mile
+  closes it once the residue is gone. Every other table, and every table in
+  an account the reaper isn't self-hosted in, closes as before. Stranding
+  needed self-removal's reap, which isn't on yet (#1761).
 
 - **`spawn cleanup` no longer offers what another spawn command removes, or
   what it cannot remove** (#1821).
