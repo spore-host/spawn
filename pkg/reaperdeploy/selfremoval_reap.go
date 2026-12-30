@@ -149,6 +149,27 @@ func withBudget(ctx context.Context, d time.Duration) (context.Context, context.
 	return context.WithTimeout(ctx, d)
 }
 
+// phaseBudget is the context of the run's current phase: each phase's budget
+// starts from base, never from the phase before it.
+type phaseBudget struct {
+	base   context.Context
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// start ends the current phase, if any, and starts one of d from base.
+func (b *phaseBudget) start(d time.Duration) {
+	b.end()
+	b.ctx, b.cancel = withBudget(b.base, d)
+}
+
+// end cancels the current phase's context.
+func (b *phaseBudget) end() {
+	if b.cancel != nil {
+		b.cancel()
+	}
+}
+
 // CarryOutSelfRemoval carries out p, which PlanSelfRemoval made in this run,
 // step by step in its order, with beat (the global lease's heartbeat,
 // lifecycle.Lease.Step) before every call that changes anything, within lim.
@@ -197,21 +218,21 @@ func withBudget(ctx context.Context, d time.Duration) (context.Context, context.
 func (d *Deployer) CarryOutSelfRemoval(ctx context.Context, p *SelfRemovalPlan, beat func(ctx context.Context, step string) error, lim SelfRemovalLimits) *SelfRemovalRun {
 	run := &SelfRemovalRun{}
 	base := context.WithoutCancel(ctx)
-	phase, cancel := withBudget(base, lim.PreCommit)
-	defer func() { cancel() }()
+	phase := &phaseBudget{base: base}
+	phase.start(lim.PreCommit)
+	defer phase.end()
 	commit := func() {
 		if run.Committed {
 			return
 		}
 		run.Committed = true
-		cancel()
-		phase, cancel = withBudget(base, lim.PostCommit)
+		phase.start(lim.PostCommit)
 	}
 	heartbeat := func(what string) error {
 		if beat == nil || run.HeartbeatErr != nil {
 			return nil
 		}
-		err := beat(phase, "self-removal: "+what)
+		err := beat(phase.ctx, "self-removal: "+what)
 		if err != nil && run.Committed {
 			run.HeartbeatErr = err
 			return nil
@@ -234,7 +255,7 @@ func (d *Deployer) CarryOutSelfRemoval(ctx context.Context, p *SelfRemovalPlan, 
 				lim.Left().Round(time.Second), (2*lim.Resolve + lim.PostCommit).Round(time.Second))
 			run.Stopped = r.Err
 		default:
-			already, err := d.selfRemovalStep(phase, p, st, heartbeat)
+			already, err := d.selfRemovalStep(phase.ctx, p, st, heartbeat)
 			var hb heartbeatError
 			switch {
 			case errors.As(err, &hb):
