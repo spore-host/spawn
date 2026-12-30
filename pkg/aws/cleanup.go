@@ -594,10 +594,18 @@ func parseARN(arn string) (service, resourceType, id string) {
 // the same region: shared infra (security group, key pair, IAM role/profile) is
 // only an orphan once nothing is running. EBS volumes in 'available' state are
 // orphans regardless (nothing is attached to them), unless kept (IsKeptByTag).
+// A resource another spawn command removes (ComponentRemoverOf) is never an
+// orphan.
 func IsLikelyOrphan(r ManagedResource, hasRunningInstance bool) bool {
 	switch {
 	case IsKeptByTag(r):
 		return false // kept on purpose; never an orphan (spawn#1686)
+	case isComponentRemoved(r):
+		// "Nothing is running" is all the IAM case below can see, and it
+		// says nothing of these: the reaper runs while nothing else does,
+		// and the portal's onboard role serves no instance. Their own
+		// command removes them (spawn#1821).
+		return false
 	case isOtherTools(r):
 		return false // another tool's, not spawn's (spawn#1800, spawn#1658)
 	case r.ResourceType == "address":
@@ -676,6 +684,157 @@ func DeletionOrder(resources []ManagedResource) []ManagedResource {
 	return out
 }
 
+// removalKind is which of RemoveResource's removers handles a resource, or
+// removalNone when it has none. RemoveResource dispatches on it and CanRemove
+// reports it, so what `spawn cleanup` counts and offers as removable is what
+// RemoveResource can remove (spawn#1821).
+type removalKind int
+
+const (
+	removalNone removalKind = iota
+	removalInstance
+	removalSecurityGroup
+	removalPlacementGroup
+	removalKeyPair
+	removalVolume
+	removalAddress
+	removalInstanceProfile
+	removalRole
+	removalLogGroup
+	removalTable
+)
+
+// removalKindOf is r's removalKind.
+func removalKindOf(r ManagedResource) removalKind {
+	switch {
+	case r.ResourceType == "instance":
+		return removalInstance
+	case r.ResourceType == "security-group":
+		return removalSecurityGroup
+	case r.ResourceType == "placement-group":
+		return removalPlacementGroup
+	case r.ResourceType == "key-pair":
+		return removalKeyPair
+	case r.ResourceType == "volume":
+		return removalVolume
+	case r.ResourceType == "address":
+		return removalAddress
+	case r.Service == "iam" && r.ResourceType == "instance-profile":
+		return removalInstanceProfile
+	case r.Service == "iam" && r.ResourceType == "role":
+		return removalRole
+	case r.Service == "logs":
+		return removalLogGroup
+	case r.Service == "dynamodb":
+		return removalTable
+	}
+	return removalNone
+}
+
+// CanRemove reports whether RemoveResource has a remover for r's kind: an
+// EC2 instance, security group, placement group, key pair, volume or
+// address, an IAM instance profile or role, a CloudWatch Logs log group, or
+// a DynamoDB table. Anything else discovery finds (a managed policy, a
+// Lambda function, an EventBridge rule, an AMI, a snapshot, a bucket, ...)
+// RemoveResource cannot remove, so `spawn cleanup` reports it and never
+// counts it as removable (spawn#1821). It says only that a remover exists,
+// not that r may be removed: RemoveResource's refusals come first.
+func CanRemove(r ManagedResource) bool {
+	return removalKindOf(r) != removalNone
+}
+
+// cannotRemoveError is RemoveResource's answer for a resource CanRemove
+// rejects.
+func cannotRemoveError(r ManagedResource) error {
+	return fmt.Errorf("cleanup does not remove %s %s %q", r.Service, r.ResourceType, r.ID)
+}
+
+// ComponentRemover is a spawn component whose resources a spawn command
+// other than cleanup removes. They are spawn's (spore-host:managed-by=spawn),
+// but cleanup reports them, RemoveResource refuses them and they are never
+// orphans (spawn#1821).
+//
+// This is not IsKeptByTag. That one keeps what no teardown removes
+// (spore-host:permanent=true, spore-host:role=service); these have a
+// remover, and it is not cleanup.
+type ComponentRemover struct {
+	// Component is the spore-host:component (or legacy spawn:component)
+	// value that marks the resources.
+	Component string
+	// What the resources are, for a person.
+	What string
+	// Command is the spawn command that removes them, and Note, when set,
+	// how it does.
+	Command, Note string
+}
+
+// Removal says what removes the resource: "'<Command>' removes it", and
+// Note.
+func (c ComponentRemover) Removal() string {
+	s := "'" + c.Command + "' removes it"
+	if c.Note != "" {
+		s += " " + c.Note
+	}
+	return s
+}
+
+// componentRemovers are the components ComponentRemoverOf knows.
+//
+//   - The self-hosted TTL reaper: everything `spawn reaper deploy` creates
+//     (pkg/reaperdeploy), its function, EventBridge rules, log group, role,
+//     the spawn-reaper-teardown-invoke role, artifact bucket and the
+//     self-removal's schedule group. `spawn reaper teardown`, or the reaper's
+//     own self-removal, removes them together and in order; removing some
+//     of them leaves the reaper half removed (a log group deleted under a
+//     running reaper comes back untagged). The operated reaper in
+//     spore.host's infra account carries the same component and
+//     spore-host:role=service, so IsKeptByTag keeps it first.
+//   - The spore-portal-onboard role `spawn onboard` creates: the portal's
+//     access to the account and the record that the account consented to
+//     it, removed only when asked, by `spawn setup-account --remove
+//     --offboard`.
+var componentRemovers = []ComponentRemover{
+	{Component: sporetags.ReaperComponent,
+		What:    "part of the self-hosted TTL reaper `spawn reaper deploy` made",
+		Command: "spawn reaper teardown", Note: "with the rest of the reaper, in order"},
+	{Component: sporetags.PortalOnboardComponent,
+		What:    "the spore.host portal's access to this account, which `spawn onboard` made",
+		Command: "spawn setup-account --remove --offboard"},
+}
+
+// ComponentRemoverOf reports the ComponentRemover of r's component: the
+// entry whose Component r's spore-host:component, or else its legacy
+// spawn:component, names.
+func ComponentRemoverOf(r ManagedResource) (ComponentRemover, bool) {
+	for _, k := range []string{libtags.Component, sporetags.LegacyComponentKey} {
+		v := r.Tags[k]
+		if v == "" {
+			continue
+		}
+		for _, c := range componentRemovers {
+			if c.Component == v {
+				return c, true
+			}
+		}
+	}
+	return ComponentRemover{}, false
+}
+
+// isComponentRemoved is ComponentRemoverOf's verdict alone.
+func isComponentRemoved(r ManagedResource) bool {
+	_, ok := ComponentRemoverOf(r)
+	return ok
+}
+
+// componentTagKey is the key of the tag that names component on r:
+// spore-host:component, else spawn:component.
+func componentTagKey(r ManagedResource, component string) string {
+	if r.Tags[libtags.Component] == component {
+		return libtags.Component
+	}
+	return sporetags.LegacyComponentKey
+}
+
 // RemoveResource deletes one discovered resource. It is best-effort and
 // idempotent: an already-deleted resource is treated as success. It refuses to
 // remove a running/pending EC2 instance — cleanup never terminates live compute
@@ -683,6 +842,9 @@ func DeletionOrder(resources []ManagedResource) []ManagedResource {
 // call, a resource that is not spawn's: one whose spore-host:managed-by names
 // another tool (spawn#1800), and one not tagged spore-host:managed-by=spawn at
 // all, such as an older spawn's tagged spawn:managed=true alone (spawn#1658).
+// It then refuses, also before any call, a resource another spawn command
+// removes (ComponentRemoverOf: the self-hosted reaper's, `spawn onboard`'s
+// role), and any resource it has no remover for (CanRemove), spawn#1821.
 func (c *Client) RemoveResource(ctx context.Context, r ManagedResource) error {
 	cfg := c.regionalConfig(r.Region)
 
@@ -709,21 +871,25 @@ func (c *Client) RemoveResource(ctx context.Context, r ManagedResource) error {
 			"tag it there with 'spawn footprint --adopt' if it is spawn's",
 			r.ResourceType, r.ID, libtags.ManagedBy, libtags.ToolSpawn)
 	}
+	if rm, ok := ComponentRemoverOf(r); ok {
+		return fmt.Errorf("refusing to remove %s %s %s: it is tagged %s=%s, %s; %s (spawn#1821)",
+			r.Service, r.ResourceType, r.ID, componentTagKey(r, rm.Component), rm.Component, rm.What, rm.Removal())
+	}
 
-	switch {
-	case r.ResourceType == "instance":
+	switch removalKindOf(r) {
+	case removalInstance:
 		// stopped/stopping instances: terminate. Tolerate NotFound like every
 		// other branch here — an instance already gone (e.g. tag-mapping
 		// residue that slipped past the removable/alreadyGone split) is a
 		// satisfied request, not a failure (spawn#516).
 		return ignoreNotFound(c.Terminate(ctx, cfg.Region, r.ID), "InvalidInstanceID.NotFound")
 
-	case r.ResourceType == "security-group":
+	case removalSecurityGroup:
 		ec2c := ec2.NewFromConfig(cfg)
 		_, err := ec2c.DeleteSecurityGroup(ctx, &ec2.DeleteSecurityGroupInput{GroupId: aws.String(r.ID)})
 		return ignoreNotFound(err, "InvalidGroup.NotFound")
 
-	case r.ResourceType == "placement-group":
+	case removalPlacementGroup:
 		// r.ID is the group NAME — a placement group has no id. The retrying
 		// delete is used here too: cleanup commonly follows a terminate, and
 		// TerminateInstances is asynchronous, so the same race applies (#685).
@@ -731,18 +897,18 @@ func (c *Client) RemoveResource(ctx context.Context, r ManagedResource) error {
 			c.DeletePlacementGroupWithRetry(ctx, r.ID, cfg.Region),
 			"InvalidPlacementGroup.Unknown")
 
-	case r.ResourceType == "key-pair":
+	case removalKeyPair:
 		ec2c := ec2.NewFromConfig(cfg)
 		// r.ID is the key-pair id (key-xxxx); delete by id.
 		_, err := ec2c.DeleteKeyPair(ctx, &ec2.DeleteKeyPairInput{KeyPairId: aws.String(r.ID)})
 		return ignoreNotFound(err, "InvalidKeyPair.NotFound")
 
-	case r.ResourceType == "volume":
+	case removalVolume:
 		ec2c := ec2.NewFromConfig(cfg)
 		_, err := ec2c.DeleteVolume(ctx, &ec2.DeleteVolumeInput{VolumeId: aws.String(r.ID)})
 		return ignoreNotFound(err, "InvalidVolume.NotFound")
 
-	case r.ResourceType == "address":
+	case removalAddress:
 		// The Elastic IP a multi-interface EFA launch allocated (#661), left
 		// behind by an instance that ended without `spawn terminate`
 		// (IsOrphanedSpawnAddress, checked above). Ours, and billing while
@@ -751,26 +917,27 @@ func (c *Client) RemoveResource(ctx context.Context, r ManagedResource) error {
 		_, err := ec2c.ReleaseAddress(ctx, &ec2.ReleaseAddressInput{AllocationId: aws.String(r.ID)})
 		return ignoreNotFound(err, "InvalidAllocationID.NotFound")
 
-	case r.Service == "iam" && r.ResourceType == "instance-profile":
+	case removalInstanceProfile:
 		return c.deleteInstanceProfile(ctx, cfg, r.ID)
 
-	case r.Service == "iam" && r.ResourceType == "role":
+	case removalRole:
 		return c.deleteRole(ctx, cfg, r.ID)
 
-	case r.Service == "logs":
+	case removalLogGroup:
 		// r.ID for a log-group ARN tail is "log-group:<name>[:*]"; normalize.
 		name := strings.TrimSuffix(strings.TrimPrefix(r.ID, "log-group:"), ":*")
 		logc := cwl.NewFromConfig(cfg)
 		_, err := logc.DeleteLogGroup(ctx, &cwl.DeleteLogGroupInput{LogGroupName: aws.String(name)})
 		return ignoreNotFound(err, "ResourceNotFoundException")
 
-	case r.Service == "dynamodb":
+	case removalTable:
 		ddb := dynamodb.NewFromConfig(cfg)
 		_, err := ddb.DeleteTable(ctx, &dynamodb.DeleteTableInput{TableName: aws.String(r.ID)})
 		return ignoreNotFound(err, "ResourceNotFoundException")
 
 	default:
-		return fmt.Errorf("don't know how to remove %s resource %q", r.Service, r.ResourceType)
+		// removalNone: CanRemove(r) is false.
+		return cannotRemoveError(r)
 	}
 }
 

@@ -128,10 +128,10 @@ func EnvVars(regions string, dryRun bool) map[string]string {
 // so it carries no spore-host:role (pkg/sporetags).
 func Tags(version string) map[string]string {
 	t := sporetags.For("", "")
-	t[libtags.Component] = "ttl-reaper"
+	t[libtags.Component] = sporetags.ReaperComponent
 	t["spawn:managed"] = "true"
 	t["spawn:created-by"] = "spawn reaper deploy"
-	t["spawn:component"] = "ttl-reaper"
+	t[sporetags.LegacyComponentKey] = sporetags.ReaperComponent
 	t["spawn:version"] = strings.TrimPrefix(strings.TrimSpace(version), "v")
 	return t
 }

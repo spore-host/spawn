@@ -68,6 +68,30 @@ const (
 	PermanentValue = "true"
 )
 
+// ReaperComponent is the spore-host:component of everything `spawn reaper
+// deploy` creates for a self-hosted TTL reaper (pkg/reaperdeploy): its
+// function, its EventBridge rules, its log group, its role, the
+// spawn-reaper-teardown-invoke role, its artifact bucket and the
+// self-removal's schedule group. The deploy writes the same value under
+// [LegacyComponentKey]. `spawn reaper teardown`, or the reaper's own
+// self-removal, removes them together and in order, so `spawn cleanup`
+// and `spawn orphans` leave them to it (spawn#1821). The operated reaper in
+// spore.host's infra account carries the same component and
+// spore-host:role=service.
+const ReaperComponent = "ttl-reaper"
+
+// PortalOnboardComponent is the spore-host:component of the
+// spore-portal-onboard role `spawn onboard` creates: the spore.host portal's
+// access to the account, and the record that the account consented to it.
+// Only `spawn setup-account --remove --offboard` removes it, so
+// `spawn cleanup` and `spawn orphans` leave it alone (spawn#1821).
+const PortalOnboardComponent = "portal-onboard"
+
+// LegacyComponentKey is spawn:component, the component tag spawn wrote
+// before spore-host:component. `spawn reaper deploy` still writes it beside
+// spore-host:component, with the same value.
+const LegacyComponentKey = "spawn:component"
+
 // Now is the clock the spore-host:created tag is stamped from; a variable so
 // tests can pin it.
 var Now = time.Now

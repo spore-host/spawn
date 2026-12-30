@@ -376,7 +376,7 @@ func ensurePortalOnboardRole(ctx context.Context, client onboardIAMAPI, progress
 // stays false, so the cleanup paths that select on it leave the role alone.
 func portalOnboardSporeTags() map[string]string {
 	t := sporetags.For(sporetags.ScopeGlobal, "")
-	t[libtags.Component] = "portal-onboard"
+	t[libtags.Component] = sporetags.PortalOnboardComponent
 	return t
 }
 

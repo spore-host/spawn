@@ -181,6 +181,10 @@ field CapacityReservation.ReservationID string
 field CapacityReservation.ReservationType string
 field CapacityReservation.StartDate string
 field CapacityReservation.State string
+field ComponentRemover.Command string
+field ComponentRemover.Component string
+field ComponentRemover.Note string
+field ComponentRemover.What string
 field ControlPlaneResource.ARN string
 field ControlPlaneResource.Created time.Time
 field ControlPlaneResource.Detail string
@@ -782,6 +786,7 @@ func (BPACheck) Warning() string
 func (BlockPublicAccess) On() bool
 func (BoundaryStatus) Current() bool
 func (BoundaryStatus) Newer() bool
+func (ComponentRemover) Removal() string
 func (DisplayPrice) Origin() truffleaws.PriceOrigin
 func (DisplayPrice) SourceLabel() string
 func (EFACapacity) ResolveInterfaces(requested int) (int, error)
@@ -808,6 +813,7 @@ func AccountBase36(accountID string) string
 func AnchorLaunchTags(tags []types.Tag, launchAt time.Time) ([]types.Tag, error)
 func AttachDeviceName(i int) string
 func BuildLaunchTags(lc LaunchConfig, accountID, userARN, accountNameSlug string) ([]types.Tag, error)
+func CanRemove(r ManagedResource) bool
 func CheckCallerRoleName(source, role string) error
 func CheckCostLimitEnforceable(cfg LaunchConfig, windows bool) error
 func CheckElasticIPHeadroom(q ElasticIPQuota, region string, need int) error
@@ -816,6 +822,7 @@ func CheckPrivateNetwork(n PrivateNetwork, cfg LaunchConfig, internet []string) 
 func CheckSweepRoleAccounts(ctx context.Context, computeAccount, orchestratorAccount string, mgmt ManagementAccountLookup, warn func(string)) error
 func CheckSweepRoleTrust(ctx context.Context, computeAccount, orchestratorAccount string, computeMgmt, orchestratorMgmt ManagementAccountLookup) error
 func CheckUserDataSize(encoded string) error
+func ComponentRemoverOf(r ManagedResource) (ComponentRemover, bool)
 func DNSInvokePolicyName(functionARN string) string
 func DecodeLaunchSettings(raw interface{}) (LaunchSettings, error)
 func DecryptWindowsPassword(passwordData, privateKeyPath string) (string, error)
@@ -965,6 +972,7 @@ type BuildSnapshotResult struct
 type CapacityBlockOffering struct
 type CapacityReservation struct
 type Client struct
+type ComponentRemover struct
 type ControlPlaneResource struct
 type CopyAMIInput struct
 type CopyAMIResult struct
