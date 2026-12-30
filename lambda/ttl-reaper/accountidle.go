@@ -86,9 +86,15 @@ import (
 //     creates its roles with spawn's IAM (the cross-tool hold, calque#254;
 //     accountidle_reap.go).
 //
-// The global scope (IAM) is active when any scanned region is, or when a
-// spawn instance is live in any region enabled in the account, scanned or
+// The global scope (IAM) is active when any judged region is, or when a
+// spawn instance is live in any region enabled in the account, judged or
 // not: a role is in use wherever its instance runs.
+//
+// The regions judged are REAPER_REGIONS and, while the self-hosted reaper may
+// remove itself from the account (selfRemovalApplies), every other enabled
+// region in which spawn's lifecycle item is marked (spawn#1830,
+// selfremoval.go). Each is judged as a scanned region is, in every step
+// below: its signals, its lease, its grace, its footprint and its plan.
 //
 // # The lease
 //
@@ -538,14 +544,15 @@ func (v verdict) anyActive() bool {
 // pending through stopped.
 var liveInstanceStates = []string{"pending", "running", "shutting-down", "stopping", "stopped"}
 
-// accountVerdict reads every activity signal of acct, for each scanned region
+// accountVerdict reads every activity signal of acct, for each region judged
+// (regions: REAPER_REGIONS, and the regions the self-removal adds, spawn#1830)
 // and the global scope. calque, when not nil, is what calque's footprint said
 // of its activity earlier in this run (calqueScope, "" for idle), used
 // instead of reading the footprint again; nil reads it afresh, as the
 // re-check after a claim does.
-func (r *reaper) accountVerdict(ctx context.Context, acct account, infra infraActivity, now time.Time, calque *string) verdict {
+func (r *reaper) accountVerdict(ctx context.Context, acct account, regions []string, infra infraActivity, now time.Time, calque *string) verdict {
 	v := verdict{scopes: map[string][]string{lifecycle.ScopeGlobal: nil}}
-	for _, region := range r.regions {
+	for _, region := range regions {
 		v.scopes[region] = nil
 	}
 	everywhere := func(why string) {
@@ -563,7 +570,7 @@ func (r *reaper) accountVerdict(ctx context.Context, acct account, infra infraAc
 	var enabled []string
 	if acct.regionsFor == nil {
 		inUseErr = errors.New("no way to list the account's enabled regions")
-	} else if enabled, inUseErr = instancerole.EnabledRegions(ctx, acct.regionsFor(), r.regions...); inUseErr == nil {
+	} else if enabled, inUseErr = instancerole.EnabledRegions(ctx, acct.regionsFor(), regions...); inUseErr == nil {
 		regs := make(map[string]instancerole.EC2Describer, len(enabled))
 		for _, region := range enabled {
 			regs[region] = acct.ec2For(region)
@@ -575,7 +582,7 @@ func (r *reaper) accountVerdict(ctx context.Context, acct account, infra infraAc
 	}
 
 	scanned := map[string]bool{}
-	for _, region := range r.regions {
+	for _, region := range regions {
 		scanned[region] = true
 		for _, why := range r.regionSignals(ctx, acct, region, inUse, inUseErr == nil, now) {
 			v.add(region, why)
@@ -583,7 +590,7 @@ func (r *reaper) accountVerdict(ctx context.Context, acct account, infra infraAc
 		}
 	}
 	// The global scope also sees instances in regions the reaper does not
-	// scan: IAM is used wherever an instance runs. (A failed region listing
+	// judge: IAM is used wherever an instance runs. (A failed region listing
 	// already made every scope active, above.)
 	for _, region := range enabled {
 		if scanned[region] {
@@ -807,8 +814,19 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 	if cq.read {
 		calqueSeen = &cq.footprint
 	}
-	v := r.accountVerdict(ctx, acct, infra.get(ctx), now, calqueSeen)
-	scopes := append(append([]string{}, r.regions...), lifecycle.ScopeGlobal)
+	// The regions judged: REAPER_REGIONS and, while the reaper may remove
+	// itself from this account, every other enabled region spawn has marked
+	// (spawn#1830, selfremoval.go), so that its removal leaves no lease
+	// behind. Any other reaper judges REAPER_REGIONS alone, as before.
+	selfRemoval := r.selfRemovalApplies(acct)
+	regions := r.regions
+	var unscanned unscannedRegions
+	if selfRemoval {
+		unscanned = r.readUnscanned(ctx, acct)
+		regions = append(append([]string{}, r.regions...), unscanned.marked...)
+	}
+	v := r.accountVerdict(ctx, acct, regions, infra.get(ctx), now, calqueSeen)
+	scopes := append(append([]string{}, regions...), lifecycle.ScopeGlobal)
 
 	// First every scope's observation, then the claims: the self-hosted
 	// reaper's own removal (selfremoval.go) needs every scope judged before
@@ -872,7 +890,6 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 		judged = append(judged, j)
 	}
 
-	selfRemoval := r.selfRemovalApplies(acct)
 	held, waiting := false, []string(nil)
 	if selfRemoval {
 		held, waiting = holdForSelfRemoval(judged)
@@ -930,7 +947,7 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 		}
 		// Re-read every signal now that the lease stops new creators: activity
 		// that started since the verdict above releases the claim.
-		recheck := r.accountVerdict(ctx, acct, infra.fresh(ctx), now, nil)
+		recheck := r.accountVerdict(ctx, acct, regions, infra.fresh(ctx), now, nil)
 		if scope == lifecycle.ScopeGlobal {
 			// The cross-tool hold, read again: a calque creator that marked
 			// since calque's scope was judged.
@@ -946,7 +963,7 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 		}
 		if fp == nil && acct.footprintFor != nil {
 			refs := r.roleReferences(ctx)
-			f := acct.footprintFor(ctx, r.regions, refs, now)
+			f := acct.footprintFor(ctx, regions, refs, now)
 			if r.spawnReaps() && acct.reaperFor != nil {
 				// One deleter for every scope's plan (spawn#1743), built
 				// with the footprint, once a plan is needed.
@@ -1045,6 +1062,11 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 				case why != "":
 					sum.SelfRemovalBlocked++
 					log.Printf("reaper-selfremoval: account=%s: not planned: %s", acct.accountID, why)
+				case unscanned.blocker() != "":
+					// A region outside REAPER_REGIONS that could not be read
+					// (spawn#1830): it is not judged, so it holds the removal.
+					sum.SelfRemovalBlocked++
+					log.Printf("reaper-selfremoval: account=%s: not planned: %s", acct.accountID, unscanned.blocker())
 				case leaseWhy != "":
 					sum.SelfRemovalBlocked++
 					log.Printf("reaper-selfremoval: account=%s: not planned: %s", acct.accountID, leaseWhy)

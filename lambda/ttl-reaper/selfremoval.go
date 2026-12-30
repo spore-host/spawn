@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/spore-host/libs/lifecycle"
 
+	fs "github.com/spore-host/spawn/pkg/footprintspawn"
 	"github.com/spore-host/spawn/pkg/instancerole"
 	"github.com/spore-host/spawn/pkg/reaperconfig"
 	"github.com/spore-host/spawn/pkg/reaperdeploy"
@@ -27,7 +29,8 @@ import (
 // those are the service, or a stack's to delete.
 //
 // When: the account-idle sweep (accountidle.go) has, in one run, claimed,
-// re-checked and reported EVERY scope it judges (each scanned region and
+// re-checked and reported EVERY scope it judges (each scanned region, each
+// region outside REAPER_REGIONS that spawn has marked (spawn#1830, below), and
 // global; a scope no creator has marked counts when nothing in it is active,
 // and since spawn#1743 it no longer holds the global scope; while any covered
 // region's lease cannot be read the global scope is held, so the removal is
@@ -47,6 +50,27 @@ import (
 // turn deleted nothing. A run in which calque deleted something restarts the
 // global grace in either mode, so that a later run plans the global scope
 // from a footprint read after the deletes.
+//
+// The regions the reaper does not scan (spawn#1830). spawn marks the
+// lifecycle item of every region it launches in (tool#spawn#<region>, in that
+// region's spore-host-lifecycle table), and its CLI last mile never declares
+// a scope idle, so an item in a region outside REAPER_REGIONS outlives a
+// reaper that judged only those: its removal would leave the item, and the
+// table, for good. So while the self-removal applies (selfRemovalApplies),
+// each run reads spawn's item in every region enabled in the account that
+// the reaper does not scan (readUnscanned: one GetItem a region; a missing
+// table is no item), before the verdict. A region whose item a creator has
+// marked (Epoch > 0, the sweep's own rule) is judged with the scanned ones
+// for the run: its signals, its footprint, its lease, the same grace, and in
+// reap mode its finish and its table's close (keepsControlTable's rule for
+// us-east-1). It then holds the removal as any scope does, until it is
+// reported in the same run. A region whose item cannot be read, and a run in
+// which the enabled regions cannot be listed, hold the removal itself
+// (unscannedRegions.blocker), not the global scope's plan: such a region is
+// not judged, and no region outside REAPER_REGIONS held the global scope
+// before. A region no creator has marked holds nothing (spawn#1743). Any
+// other reaper, and this one with REAPER_SELF_REMOVAL=off, reads nothing
+// more than before.
 //
 // What: reaperdeploy.PlanSelfRemoval. One-shot Scheduler jobs, run as
 // spawn-reaper-teardown-invoke (made at deploy), delete the function at +2m,
@@ -220,6 +244,70 @@ func selfRemovalBlocker(js []scopeJudgment, reported, held map[string]bool) stri
 		}
 	}
 	return strings.Join(why, "; ")
+}
+
+// unscannedRegions is what spawn's lifecycle items say of the regions enabled
+// in the account that the reaper does not scan (spawn#1830), read by
+// readUnscanned.
+type unscannedRegions struct {
+	// marked are the regions whose item a spawn creator has marked: the
+	// sweep judges them with the scanned regions.
+	marked []string
+	// unreadable are the regions whose item could not be read. Counted as
+	// marked: they hold the self-removal, and are not judged.
+	unreadable []string
+	// err is why the enabled regions could not be listed: then no region
+	// outside REAPER_REGIONS was read, and the self-removal is held.
+	err error
+}
+
+// readUnscanned reads spawn's lifecycle item in each region enabled in acct
+// that the reaper does not scan. A table that does not exist has no item
+// (lifecycle Get: not found is no item), and an item no creator has marked
+// (none, or epoch 0) is not marked, as the sweep judges a scanned region.
+func (r *reaper) readUnscanned(ctx context.Context, acct account) unscannedRegions {
+	var u unscannedRegions
+	if acct.regionsFor == nil {
+		u.err = errors.New("no way to list the account's enabled regions")
+		return u
+	}
+	enabled, err := instancerole.EnabledRegions(ctx, acct.regionsFor(), r.regions...)
+	if err != nil {
+		u.err = err
+		return u
+	}
+	for _, region := range enabled {
+		if slices.Contains(r.regions, region) {
+			continue
+		}
+		it, exists, err := acct.lease.Get(ctx, fs.Tool, region)
+		switch {
+		case err != nil:
+			log.Printf("account-idle: account=%s region=%s: spawn's lease in this region, which the reaper does not scan, "+
+				"could not be read (%s): %v; the reaper's own removal is held until it can be", acct.accountID, region, classifyScanError(err), err)
+			u.unreadable = append(u.unreadable, region)
+		case exists && it.Epoch > 0:
+			log.Printf("account-idle: account=%s region=%s: spawn is marked in this region, which the reaper does not scan: "+
+				"judged with the scanned regions, so that the reaper's own removal does not leave its lease behind (spawn#1830)", acct.accountID, region)
+			u.marked = append(u.marked, region)
+		}
+	}
+	return u
+}
+
+// blocker says why the self-removal is not planned for a region the reaper
+// does not judge ("" for none): one whose item could not be read, or the
+// enabled regions not listed.
+func (u unscannedRegions) blocker() string {
+	switch {
+	case u.err != nil:
+		return "the account's enabled regions could not be listed, so whether spawn is marked in a region this reaper " +
+			"does not scan cannot be told: " + u.err.Error()
+	case len(u.unreadable) > 0:
+		return fmt.Sprintf("spawn's lease could not be read in %s, which this reaper does not scan, so spawn may be marked there",
+			strings.Join(u.unreadable, ", "))
+	}
+	return ""
 }
 
 // selfRemovalLeaseBlocker says why the global lease, as this run ends it,
