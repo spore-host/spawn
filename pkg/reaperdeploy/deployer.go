@@ -274,11 +274,11 @@ type reapSwitch struct {
 	env, confirmEnv, flag, carried string
 }
 
-// reapSwitches are the account-idle sweep's two: spawn's and, since #1761,
-// calque's. Both are gated alike: only a deploy that sets one to reap writes
-// its confirmation, a later deploy carries it while the switch stays reap
-// and drops it otherwise, and a reap no deploy confirmed is not carried
-// unasked (refuseCarriedReap).
+// reapSwitches are the account-idle sweep's two, spawn's and, since #1761,
+// calque's, and (#1761) the self-removal's. All are gated alike: only a
+// deploy that sets one to reap writes its confirmation, a later deploy
+// carries it while the switch stays reap and drops it otherwise, and a reap
+// no deploy confirmed is not carried unasked (refuseCarriedReap).
 var reapSwitches = []reapSwitch{
 	{reaperconfig.EnvAccountIdle, reaperconfig.EnvAccountIdleReapConfirmed, "account-idle",
 		"from this release reap DELETES spawn's footprint in a scope idle past the grace (spawn#1657); before it, " +
@@ -287,6 +287,10 @@ var reapSwitches = []reapSwitch{
 		"no deploy confirmed it (" + reaperconfig.EnvCalqueIdleReapConfirmed + " is unset or confirms nothing), so the reaper runs it " +
 			"as report; a confirmed reap DELETES calque's footprint once calque has been idle past the grace " +
 			"(calque#229), so this deploy will not confirm it unasked"},
+	{reaperconfig.EnvSelfRemoval, reaperconfig.EnvSelfRemovalReapConfirmed, "self-removal",
+		"from this release reap REMOVES the reaper itself once the account it scans is idle (spawn#1761): its " +
+			"artifact bucket, rules and invoke permissions, and through one-shot jobs its function, role and log group; " +
+			"before it, reap only reported, so this deploy will not carry it over unasked"},
 }
 
 // explicitReap reports whether this deploy sets the switch to reap.
@@ -596,6 +600,22 @@ func (d *Deployer) Deploy(ctx context.Context, opts Options) (*Result, error) {
 			"once calque has been idle past the grace (its queues, worker roles and instance profiles, and "+
 			"calque-nfs-sg; never its instances, AMIs, snapshots or S3 objects); --calque-idle report keeps it reporting",
 			reaperconfig.EnvCalqueIdle, live))
+	}
+	if selfRemovalSettings(merged) == reaperconfig.ModeReap {
+		removes := "REMOVES ITSELF"
+		switch {
+		case sweep != reaperconfig.ModeReap:
+			// The self-removal acts only while spawn's sweep reaps (the
+			// reaper's selfRemovalMode): one that only reports
+			// would leave spawn's footprint behind it.
+			removes = "will remove itself, once --account-idle reap deletes spawn's footprint first,"
+		case dryRun:
+			removes = "will remove itself, once `spawn reaper arm` arms the reaper,"
+		}
+		res.Actions = append(res.Actions, fmt.Sprintf("!!! %s=reap: the reaper %s once every scope it scans has been "+
+			"idle past the grace and its account-idle reap has finished: its artifact bucket, rules and invoke "+
+			"permissions, then through one-shot jobs its function, role and log group (spawn#1761); "+
+			"--self-removal report keeps it reporting", reaperconfig.EnvSelfRemoval, removes))
 	}
 
 	if opts.Schedule == "" {
@@ -1478,6 +1498,18 @@ func calqueIdleSettings(env map[string]string) string {
 		mode = reaperconfig.ModeReport
 	}
 	return reaperconfig.ConfirmedMode(mode, env[reaperconfig.EnvCalqueIdleReapConfirmed])
+}
+
+// selfRemovalSettings reads the self-removal's switch (REAPER_SELF_REMOVAL)
+// from a reaper's environment the way the reaper does: report for an unset
+// or unrecognised value, and for a reap that is not confirmed
+// (reaperconfig.ConfirmedMode).
+func selfRemovalSettings(env map[string]string) string {
+	mode, ok := reaperconfig.ParseMode(env[reaperconfig.EnvSelfRemoval])
+	if !ok {
+		mode = reaperconfig.ModeReport
+	}
+	return reaperconfig.ConfirmedMode(mode, env[reaperconfig.EnvSelfRemovalReapConfirmed])
 }
 
 // accountIdleSettings reads the account-idle sweep's settings from a reaper's

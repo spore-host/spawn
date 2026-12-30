@@ -280,8 +280,10 @@ type reaper struct {
 
 	// The self-hosted reaper's removal of itself (spawn#1655,
 	// selfremoval.go): one of selfRemovalOff / selfRemovalReport /
-	// selfRemovalReap, from REAPER_SELF_REMOVAL, default report; reap
-	// reports too: the account-idle reap (spawn#1657) does not arm the
+	// selfRemovalReap, from REAPER_SELF_REMOVAL, default report; a reap
+	// only when REAPER_SELF_REMOVAL_REAP_CONFIRMED confirms it (spawn#1761),
+	// and it acts only while spawn's account-idle sweep reaps too
+	// (selfRemovalMode): the account-idle reap (spawn#1657) does not arm the
 	// self-removal, which has a switch of its own. self is set only for
 	// the reaper `spawn reaper deploy` made; nil means this reaper never
 	// removes itself.
@@ -514,6 +516,7 @@ func configure() {
 	schedParamsClients := schedulesweep.NewClients(cfg)
 	accountIdle, spawnUnconfirmed := accountIdleModeFromEnv()
 	calqueIdle, calqueUnconfirmed := calqueIdleModeFromEnv()
+	selfRemoval, selfUnconfirmed := selfRemovalModeFromEnv()
 	r = &reaper{
 		accounts:     resolveAccounts(ctx, cfg),
 		regions:      parseRegions(os.Getenv("REAPER_REGIONS")),
@@ -546,11 +549,12 @@ func configure() {
 		// infra) account, in pkg/scheduler.TableRegion; base creds.
 		accountIdle:      accountIdle,
 		calqueIdle:       calqueIdle,
-		reapUnconfirmed:  slices.DeleteFunc([]string{spawnUnconfirmed, calqueUnconfirmed}, func(w string) bool { return w == "" }),
+		reapUnconfirmed:  slices.DeleteFunc([]string{spawnUnconfirmed, calqueUnconfirmed, selfUnconfirmed}, func(w string) bool { return w == "" }),
 		accountIdleGrace: parseAccountIdleGrace(os.Getenv("REAPER_ACCOUNT_IDLE_GRACE")),
 		infraTables:      dynamodb.NewFromConfig(regionalCopy(cfg, scheduler.TableRegion)),
-		// #1655: the self-hosted reaper's removal of itself.
-		selfRemoval: selfRemovalModeFromEnv(),
+		// #1655: the self-hosted reaper's removal of itself; its reap
+		// confirmed (#1761).
+		selfRemoval: selfRemoval,
 	}
 	r.self = selfHostedFrom(cfg, r.accounts)
 	r.netResources, r.elasticIPs = netSweepModesFromEnv()
@@ -1018,15 +1022,22 @@ type Summary struct {
 	// item.
 	CalqueIdleStaleTakeovers int `json:"calque_idle_stale_takeovers"`
 
-	// The self-hosted reaper's removal of itself (#1655), report mode:
-	// Planned counts plans logged, OneShots their jobs, Blocked the runs
-	// whose global scope was reported but whose plan was not made (another
-	// scope not reported; under reap, a global lease that was not finished;
-	// calque leaving or deleting anything in the run (spawn#1761); or the
-	// artifact bucket unreadable or repurposed).
+	// The self-hosted reaper's removal of itself (#1655): Planned counts
+	// plans logged, OneShots their jobs, Blocked the runs whose global scope
+	// was reported but whose plan was not made (another scope not reported;
+	// under reap, a global lease that was not finished; calque leaving or
+	// deleting anything in the run (spawn#1761); or the artifact bucket
+	// unreadable or repurposed). Under REAPER_SELF_REMOVAL=reap (spawn#1761)
+	// Removed counts removals carried past the point of no return (the
+	// one-shot jobs exist: the reaper is going), and Failed those with a
+	// step that failed, before that point (nothing pending: the reaper
+	// stays) or after it (something is left), or not carried out for want of
+	// time.
 	SelfRemovalPlanned  int `json:"self_removal_planned"`
 	SelfRemovalOneShots int `json:"self_removal_one_shots"`
 	SelfRemovalBlocked  int `json:"self_removal_blocked"`
+	SelfRemovalRemoved  int `json:"self_removal_removed"`
+	SelfRemovalFailed   int `json:"self_removal_failed"`
 
 	// DNS sweep (#438): orphaned Route53 A-records reconciled against live IPs.
 	DNSScanned int `json:"dns_scanned"` // A-records examined under the account subdomains

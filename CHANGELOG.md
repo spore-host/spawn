@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`REAPER_SELF_REMOVAL=reap` now removes the self-hosted reaper** (#1761,
+  leave-no-trace spore-host/spore-host#752). Until now reap only reported.
+  The run that plans the removal carries it out, under the global lease,
+  with a heartbeat before every call.
+  - It acts only when `REAPER_SELF_REMOVAL_REAP_CONFIRMED` confirms it, and
+    only while spawn's own sweep deletes (`REAPER_ACCOUNT_IDLE=reap`,
+    confirmed, not `REAPER_DRY_RUN`). A reaper that only reports spawn's
+    footprint would leave it behind. Otherwise it reports and logs why.
+    `--account-idle reap` alone doesn't arm it.
+  - Only `spawn reaper deploy --self-removal reap` writes the confirmation.
+    A deploy onto a function that carries `REAPER_SELF_REMOVAL=reap` with no
+    confirmation is refused before anything is written, until you pass
+    `--self-removal reap` or `--self-removal report`.
+  - The order: the artifact bucket, then the schedule group and the one-shot
+    jobs, then the rules' targets, the rules and the invoke permissions.
+    The first job is the point of no return: it deletes the function at +2m,
+    before the schedule's next run, and the reaper's role can't delete a
+    job.
+  - Before that point, a step that fails or is refused, or a lease a creator
+    took, stops the run. No job exists, the rules still invoke the reaper,
+    and the global lease is released, not finished, so the removal is
+    planned again a grace later.
+  - After it, every remaining step is attempted, so no rule is left
+    invoking a deleted function. A step that fails is logged, and `spawn
+    reaper teardown` removes what it left.
+  - Every step is idempotent: not found, or a group or job that exists, is
+    success.
+  - The bucket is read again right before its deletes. One written into,
+    re-tagged or unreadable since the plan is refused, not emptied. Only
+    `ttl-reaper/` objects are deleted, and never in a bucket that isn't
+    tagged `spore-host:managed-by=spawn` or is tagged
+    `spore-host:role=service`.
+  - The removal runs only with 90 s of the invocation left.
+  - Each step is logged as `reaper-selfremoval REAP account=<id>
+    region=<r> step=<i>/<n> action=... result=... name=... resource=...`.
+    New counters: `self_removal_removed`, `self_removal_failed`.
+  - New IAM on `spawn reaper deploy`'s role only: `s3:DeleteBucket` on the
+    artifact bucket and `s3:DeleteObject` on its `ttl-reaper/*`;
+    `events:RemoveTargets` and `events:DeleteRule` on the reaper's two
+    rules; `lambda:RemovePermission` on its function; and an explicit Deny
+    of those on anything tagged `spore-host:role=service`. It still can't
+    delete a job, its function, its log group or its role.
+
 ### Changed
 
 - **The reaper's calque check is built on calque v0.14.0** (was v0.13.0),
@@ -55,6 +100,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after calque's scope, after judging, as each due scope's turn starts,
   and at the end.
 
+- **The self-removal plan now starts with the artifact bucket** (#1761).
+  The jobs come second and the rules last, so a step that fails before the
+  first job leaves nothing pending. `reaper-selfremoval REPORT` lines
+  follow the new order.
+
 ## [0.190.0] - 2026-12-30
 
 ### Changed
@@ -91,7 +141,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   would then plan the removal, and the region's rows and lifecycle item would
   stay for good. A regional lease released or lost mid-reap now holds the
   removal, and the log names the region. Report mode is unchanged. Stranding
-  needed self-removal's reap, which isn't on yet (#1761).
+  needed self-removal's reap, which this release adds (#1761).
+
+- **A regional lease the reap couldn't finish now holds the self-removal**
+  (#1761, #1832). A finish that failed, because a creator took the lease
+  after the reap's last heartbeat or the write failed, was logged, and the
+  region still counted as finished. The region is judged again, so the
+  reaper now stays for it.
 
 - **A self-hosted reaper no longer plans its own removal while spawn may
   be marked in a region it doesn't scan** (#1830). Its removal waited only

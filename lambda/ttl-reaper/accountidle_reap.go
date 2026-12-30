@@ -312,14 +312,18 @@ func calqueIdleModeFromEnv() (mode, unconfirmed string) {
 }
 
 // reapSwitch is a switch whose reap deletes, the variable that confirms it,
-// and how a deploy confirms it.
-type reapSwitch struct{ env, confirmEnv, how string }
+// how a deploy confirms it, and the issue from which its reap deletes.
+type reapSwitch struct{ env, confirmEnv, how, since string }
 
 var (
 	spawnReapSwitch = reapSwitch{"REAPER_ACCOUNT_IDLE", reaperconfig.EnvAccountIdleReapConfirmed,
-		"`spawn reaper deploy --account-idle reap`, or `make deploy ACCOUNT_IDLE=reap`"}
+		"`spawn reaper deploy --account-idle reap`, or `make deploy ACCOUNT_IDLE=reap`", "spawn#1657"}
 	calqueReapSwitch = reapSwitch{"REAPER_CALQUE_IDLE", reaperconfig.EnvCalqueIdleReapConfirmed,
-		"`spawn reaper deploy --calque-idle reap`, or `make deploy CALQUE_IDLE=reap`"}
+		"`spawn reaper deploy --calque-idle reap`, or `make deploy CALQUE_IDLE=reap`", "spawn#1657"}
+	// selfRemovalReapSwitch is the self-removal's (selfremoval.go), which
+	// only `spawn reaper deploy`'s reaper reads.
+	selfRemovalReapSwitch = reapSwitch{reaperconfig.EnvSelfRemoval, reaperconfig.EnvSelfRemovalReapConfirmed,
+		"`spawn reaper deploy --self-removal reap`", "spawn#1761"}
 )
 
 // confirmed is mode as the reaper runs it (reaperconfig.ConfirmedMode): a
@@ -337,8 +341,8 @@ func (s reapSwitch) confirmed(mode, confirmation string) (string, string) {
 		set = fmt.Sprintf("%q, which confirms nothing", confirmation)
 	}
 	return accountIdleReport, fmt.Sprintf("REAP NOT CONFIRMED: %s=reap, but %s is %s, so this reaper runs it as "+
-		"report and deletes nothing (spawn#1657). Before spawn#1657 reap only reported; only a deploy that asks "+
-		"for reap confirms it: %s", s.env, s.confirmEnv, set, s.how)
+		"report and deletes nothing (%s). Before %s reap only reported; only a deploy that asks "+
+		"for reap confirms it: %s", s.env, s.confirmEnv, set, s.since, s.since, s.how)
 }
 
 // spawnReaps reports whether the sweep deletes spawn's footprint: reap asked
@@ -369,6 +373,13 @@ func (r *reaper) logReapModes() {
 	}
 	if r.calqueReaps() {
 		log.Printf("account-idle: REAPER_CALQUE_IDLE=reap: calque's footprint in an account idle past the grace is deleted (calque#229)")
+	}
+	if r.self != nil && r.selfRemoval == selfRemovalReap {
+		if mode, reports := r.selfRemovalMode(); mode == selfRemovalReap {
+			log.Printf("reaper-selfremoval: REAPER_SELF_REMOVAL=reap: the reaper removes itself once every scope it judges is idle past the grace and reaped (spawn#1761)")
+		} else {
+			log.Printf("reaper-selfremoval: REAPER_SELF_REMOVAL=reap, but it reports: %s", reports)
+		}
 	}
 }
 
@@ -595,8 +606,10 @@ func endFresh(ctx context.Context) (context.Context, context.CancelFunc) {
 // endLease ends a lease the reap ran under. tableRegion is where the item's
 // table is: the scope's region, or the control region for the global scope.
 // closeTable is false for a lease whose table another of the account's
-// leases still uses this run (calque's global, ended before spawn's).
-func (r *reaper) endLease(ctx context.Context, acct account, tool, scope string, lease *lifecycle.Lease, end leaseEnd, closeTable bool, sum *Summary) {
+// leases still uses this run (calque's global, ended before spawn's). It
+// returns why a lease it was to finish was not (nil otherwise): such a
+// scope is judged again, so it holds the self-removal (spawn#1832).
+func (r *reaper) endLease(ctx context.Context, acct account, tool, scope string, lease *lifecycle.Lease, end leaseEnd, closeTable bool, sum *Summary) error {
 	ectx, cancel := endFresh(ctx)
 	defer cancel()
 	who := ""
@@ -605,16 +618,16 @@ func (r *reaper) endLease(ctx context.Context, acct account, tool, scope string,
 	}
 	switch end {
 	case endLost:
-		return
+		return nil
 	case endRelease:
 		if err := lease.Release(ectx); err != nil {
 			log.Printf("account-idle:%s account=%s region=%s: release the lease: %v", who, acct.accountID, scope, err)
 		}
-		return
+		return nil
 	}
 	if err := lease.Finish(ectx); err != nil {
 		log.Printf("account-idle:%s account=%s region=%s: finish the lease: %v; it goes stale and the scope is judged again", who, acct.accountID, scope, err)
-		return
+		return err
 	}
 	if tool == string(calquefootprint.Tool) {
 		sum.CalqueIdleFinished++
@@ -627,13 +640,13 @@ func (r *reaper) endLease(ctx context.Context, acct account, tool, scope string,
 	}
 	if !closeTable {
 		log.Printf("account-idle:%s account=%s region=%s: finished: the lease item is deleted", who, acct.accountID, scope)
-		return
+		return nil
 	}
 	if r.keepsControlTable(acct, tableRegion) {
 		log.Printf("account-idle:%s account=%s region=%s: finished: the lease item is deleted; the lifecycle table in %s stays: "+
 			"in a self-hosted reaper's own account it holds the global lease under which spawn's last mile removes the reaper's "+
 			"teardown residue (spawn#1827)", who, acct.accountID, scope, tableRegion)
-		return
+		return nil
 	}
 	closed, err := acct.lease.CloseTableIfEmpty(ectx, tableRegion)
 	switch {
@@ -644,6 +657,7 @@ func (r *reaper) endLease(ctx context.Context, acct account, tool, scope string,
 	default:
 		log.Printf("account-idle:%s account=%s region=%s: finished: the lease item is deleted; the lifecycle table in %s stays (an item is left in it)", who, acct.accountID, scope, tableRegion)
 	}
+	return nil
 }
 
 // reapCalque is calque's turn on spawn's global turn (see calque above), for

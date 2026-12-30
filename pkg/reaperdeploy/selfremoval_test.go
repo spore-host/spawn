@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -262,15 +263,28 @@ func TestPlanSelfRemovalOrderAndOffsets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The bucket first, then the jobs (the first one the point of no
+	// return), then the triggers (spawn#1761, CarryOutSelfRemoval).
 	want := strings.Join([]string{
+		"direct:delete-artifact-bucket+0s",
 		"direct:create-schedule-group+0s",
 		"one-shot:one-shot+2m0s", "one-shot:one-shot+4m0s", "one-shot:one-shot+4m0s", "one-shot:one-shot+5m0s", "one-shot:one-shot+15m0s",
-		"direct:delete-artifact-bucket+0s",
 		"direct:remove-target+0s", "direct:delete-rule+0s", "direct:remove-permission+0s",
 		"direct:remove-target+0s", "direct:delete-rule+0s", "direct:remove-permission+0s",
 	}, ",")
 	if got := stepsOf(p); got != want {
 		t.Errorf("plan\n got %s\nwant %s", got, want)
+	}
+	// Each step names exactly what it acts on.
+	var names []string
+	for _, s := range p.Steps {
+		names = append(names, s.Name)
+	}
+	wantNames := []string{"spawn-reaper-artifacts-" + srAcct + "-us-east-1", TeardownScheduleGroup,
+		JobFunctionDelete, JobRoleInline, JobRoleManaged, JobRole, JobLogGroup,
+		RuleName, RuleName, RuleName, InstanceEventRuleName, InstanceEventRuleName, InstanceEventRuleName}
+	if !slices.Equal(names, wantNames) {
+		t.Errorf("names\n got %v\nwant %v", names, wantNames)
 	}
 	if p.Version != "0.170.0" || p.RoleKept != "" || len(p.OneShots()) != 5 {
 		t.Errorf("plan %+v", p)
@@ -732,7 +746,49 @@ func TestSelfRemovalStatementsReach(t *testing.T) {
 		{"s3:GetBucketTagging", "arn:aws:s3:::" + DefaultBucketName(srAcct, "eu-west-1"), nil, true},
 		{"s3:ListBucket", "arn:aws:s3:::my-own-bucket", nil, true},
 		{"s3:ListBucket", "arn:aws:s3:::someone-elses-bucket", nil, false},
-		{"s3:DeleteBucket", "arn:aws:s3:::" + DefaultBucketName(srAcct, "us-east-1"), nil, false},
+
+		// The direct steps of a reap (spawn#1761), on exactly the reaper's
+		// own: its artifact bucket (the default in any region, and the one
+		// it was deployed with) and only its ttl-reaper/ objects...
+		{"s3:DeleteBucket", "arn:aws:s3:::" + DefaultBucketName(srAcct, "us-east-1"), nil, true},
+		{"s3:DeleteBucket", "arn:aws:s3:::" + DefaultBucketName(srAcct, "eu-west-1"), nil, true},
+		{"s3:DeleteBucket", "arn:aws:s3:::my-own-bucket", nil, true},
+		{"s3:DeleteObject", "arn:aws:s3:::" + DefaultBucketName(srAcct, "us-east-1") + "/ttl-reaper/v0.190.0.zip", nil, true},
+		{"s3:DeleteObject", "arn:aws:s3:::my-own-bucket/ttl-reaper/v0.190.0.zip", nil, true},
+		{"s3:DeleteObject", "arn:aws:s3:::my-own-bucket/results/run.json", nil, false},
+		{"s3:DeleteObject", "arn:aws:s3:::" + DefaultBucketName(srAcct, "us-east-1") + "/other/key", nil, false},
+		{"s3:DeleteBucket", "arn:aws:s3:::someone-elses-bucket", nil, false},
+		{"s3:DeleteBucket", "arn:aws:s3:::" + DefaultBucketName("999999999999", "us-east-1"), nil, false},
+		{"s3:DeleteObject", "arn:aws:s3:::someone-elses-bucket/ttl-reaper/x.zip", nil, false},
+		{"s3:PutBucketPolicy", "arn:aws:s3:::my-own-bucket", nil, false},
+		// ...its two rules and their target, in any region...
+		{"events:RemoveTargets", ruleARN("us-east-1", srAcct, RuleName), nil, true},
+		{"events:DeleteRule", ruleARN("us-east-1", srAcct, RuleName), nil, true},
+		{"events:RemoveTargets", ruleARN("eu-west-1", srAcct, InstanceEventRuleName), nil, true},
+		{"events:DeleteRule", ruleARN("eu-west-1", srAcct, InstanceEventRuleName), nil, true},
+		{"events:DeleteRule", ruleARN("us-east-1", srAcct, "spawn-ttl-reaper-schedule"), nil, false},
+		{"events:DeleteRule", ruleARN("us-east-1", srAcct, "spawn-ttl-reaper-production-schedule"), nil, false},
+		{"events:DeleteRule", ruleARN("us-east-1", srAcct, RuleName+"-x"), nil, false},
+		{"events:DeleteRule", ruleARN("us-east-1", "999999999999", RuleName), nil, false},
+		{"events:PutTargets", ruleARN("us-east-1", srAcct, RuleName), nil, false},
+		// ...and its function's invoke permissions.
+		{"lambda:RemovePermission", FunctionARN("us-east-1", srAcct), nil, true},
+		{"lambda:RemovePermission", FunctionARN("eu-west-1", srAcct), nil, true},
+		{"lambda:RemovePermission", "arn:aws:lambda:us-east-1:" + srAcct + ":function:spawn-ttl-reaper", nil, false},
+		{"lambda:RemovePermission", "arn:aws:lambda:us-east-1:" + srAcct + ":function:dashboard-api", nil, false},
+		{"lambda:RemovePermission", "arn:aws:lambda:us-east-1:999999999999:function:" + FunctionName, nil, false},
+		{"lambda:AddPermission", FunctionARN("us-east-1", srAcct), nil, false},
+		// Never anything tagged as the service, the reaper's own included.
+		{"events:DeleteRule", ruleARN("us-east-1", srAcct, RuleName), map[string]string{"aws:ResourceTag/spore-host:role": "service"}, false},
+		{"events:RemoveTargets", ruleARN("us-east-1", srAcct, RuleName), map[string]string{"aws:ResourceTag/spore-host:role": "service"}, false},
+		{"lambda:RemovePermission", FunctionARN("us-east-1", srAcct), map[string]string{"aws:ResourceTag/spore-host:role": "service"}, false},
+		{"s3:DeleteBucket", "arn:aws:s3:::my-own-bucket", map[string]string{"aws:ResourceTag/spore-host:role": "service"}, false},
+		{"s3:DeleteObject", "arn:aws:s3:::my-own-bucket/ttl-reaper/x.zip", map[string]string{"aws:ResourceTag/spore-host:role": "service"}, false},
+		// Nor the boundary, an AMI or a snapshot.
+		{"iam:DeletePolicy", boundaryPolicyARN(srAcct), nil, false},
+		{"iam:CreatePolicyVersion", boundaryPolicyARN(srAcct), nil, false},
+		{"ec2:DeregisterImage", "arn:aws:ec2:us-east-1::image/ami-0123456789abcdef0", nil, false},
+		{"ec2:DeleteSnapshot", "arn:aws:ec2:us-east-1::snapshot/snap-0123456789abcdef0", nil, false},
 	} {
 		if got := allows(st, c.action, c.resource, c.req); got != c.want {
 			t.Errorf("%s on %s (%v): allowed=%t, want %t", c.action, c.resource, c.req, got, c.want)

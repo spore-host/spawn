@@ -19,9 +19,9 @@ const selfRemovalEntry = "(*github.com/spore-host/spawn/lambda/ttl-reaper.reaper
 // TestSelfRemovalCallsAreGranted: every AWS action the self-removal can call,
 // discovered from the reaper's code (internal/iamcoverage), is granted by the
 // self-hosted reaper's policy; and every action SelfRemovalStatements adds is
-// one it calls, so the new grants are exactly what the code needs. The calls
-// a reap would make (spawn#1657's one-shot jobs) are in the code already,
-// behind effectiveSelfRemovalMode, so their grants are counted here.
+// one it calls, so the new grants are exactly what the code needs. A reap's
+// calls (spawn#1761: CarryOutSelfRemoval's direct steps and one-shot jobs)
+// are reached from removeSelf, so their grants are counted here.
 func TestSelfRemovalCallsAreGranted(t *testing.T) {
 	prog, err := iamcoverage.Load(iamcoverage.LoadConfig{
 		Dir: "../../lambda/ttl-reaper", GOOS: "linux", GOARCH: "arm64", Patterns: []string{"."}, Root: "../..",

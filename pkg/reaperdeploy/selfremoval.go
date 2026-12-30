@@ -43,11 +43,11 @@ import (
 // and holds nothing but ttl-reaper/ objects (the rules removeArtifactBucket applies for
 // `spawn reaper teardown`).
 //
-// This release only REPORTS the plan (REAPER_SELF_REMOVAL=report, the
-// default; reap reports too: the account-idle sweep's reap, spawn#1657,
-// does not arm it). The invoke role and the
-// schedule group are what is left once the jobs have run: residue the lazy
-// last mile (libs#78) reports.
+// PlanSelfRemoval makes the plan and changes nothing; REAPER_SELF_REMOVAL=report
+// (the default) logs it. Under reap (spawn#1761) the reaper carries it out with
+// CarryOutSelfRemoval. The invoke role and the schedule group are what is
+// left once the jobs have run: residue spawn's last mile (pkg/lastmilespawn)
+// removes.
 //
 // The design mirrors lagotto's pkg/idle (lagotto#335): fixed job names, so a
 // run that crashed half-way creates the same jobs again, and a
@@ -228,25 +228,57 @@ func isConflict(err error) bool {
 	return errors.As(err, &c)
 }
 
-// CreateOneShots creates TeardownScheduleGroup, tagged, and then each job in
-// it. Both are idempotent: a ConflictException (the group or the job already
-// exists, from a run that crashed after creating it) counts as success, so a
-// resumed removal carries on where it stopped. before, when set, runs before
-// each job is created (the lease heartbeat); its error stops the creation.
-func CreateOneShots(ctx context.Context, api SchedulerAPI, region, accountID, version string, jobs []OneShot,
-	before func(ctx context.Context, step string) error) (created []string, err error) {
-	if len(jobs) == 0 {
-		return nil, nil
-	}
+// errNoScheduler is a Deployer with no Scheduler client asked for the jobs.
+var errNoScheduler = errors.New("reaperdeploy: no Scheduler client, so the one-shot jobs cannot be created")
+
+// createTeardownGroup creates TeardownScheduleGroup, tagged. A
+// ConflictException (it exists) is success, reported as already.
+func createTeardownGroup(ctx context.Context, api SchedulerAPI, version, region string) (already bool, err error) {
 	if api == nil {
-		return nil, errors.New("reaperdeploy: no Scheduler client, so the one-shot jobs cannot be created")
+		return false, errNoScheduler
 	}
 	_, err = api.CreateScheduleGroup(ctx, &scheduler.CreateScheduleGroupInput{
 		Name: awssdk.String(TeardownScheduleGroup),
 		Tags: schedulertags.FromMap(scopedTags(version, region)),
 	})
-	if err != nil && !isConflict(err) {
-		return nil, fmt.Errorf("create schedule group %s: %w", TeardownScheduleGroup, err)
+	switch {
+	case err == nil:
+		return false, nil
+	case isConflict(err):
+		return true, nil
+	}
+	return false, fmt.Errorf("create schedule group %s: %w", TeardownScheduleGroup, err)
+}
+
+// createOneShot creates job j in TeardownScheduleGroup, run as invoke. A
+// ConflictException (the job exists) is success, reported as already.
+func createOneShot(ctx context.Context, api SchedulerAPI, j OneShot, invoke string) (already bool, err error) {
+	if api == nil {
+		return false, errNoScheduler
+	}
+	_, err = api.CreateSchedule(ctx, ScheduleInput(j, invoke))
+	switch {
+	case err == nil:
+		return false, nil
+	case isConflict(err):
+		return true, nil
+	}
+	return false, fmt.Errorf("create one-shot teardown job %s: %w", j.Name, err)
+}
+
+// CreateOneShots creates TeardownScheduleGroup, tagged, and then each job in
+// it. Both are idempotent: a ConflictException (the group or the job already
+// exists, from a run that crashed after creating it) counts as success, so a
+// resumed removal carries on where it stopped. before, when set, runs before
+// each job is created (the lease heartbeat); its error stops the creation.
+// CarryOutSelfRemoval makes the same calls, step by step.
+func CreateOneShots(ctx context.Context, api SchedulerAPI, region, accountID, version string, jobs []OneShot,
+	before func(ctx context.Context, step string) error) (created []string, err error) {
+	if len(jobs) == 0 {
+		return nil, nil
+	}
+	if _, err := createTeardownGroup(ctx, api, version, region); err != nil {
+		return nil, err
 	}
 	invoke := TeardownInvokeRoleARN(accountID)
 	for _, j := range jobs {
@@ -255,8 +287,8 @@ func CreateOneShots(ctx context.Context, api SchedulerAPI, region, accountID, ve
 				return created, err
 			}
 		}
-		if _, err := api.CreateSchedule(ctx, ScheduleInput(j, invoke)); err != nil && !isConflict(err) {
-			return created, fmt.Errorf("create one-shot teardown job %s: %w", j.Name, err)
+		if _, err := createOneShot(ctx, api, j, invoke); err != nil {
+			return created, err
 		}
 		created = append(created, j.Name)
 	}
@@ -280,6 +312,10 @@ type SelfRemovalStep struct {
 	// "delete-artifact-bucket").
 	Step string
 	How  string
+	// Name is what the step acts on, by name: the bucket, the schedule
+	// group, the job, the rule, or the permission's statement id (a rule's
+	// name). CarryOutSelfRemoval acts on it and on nothing else.
+	Name string
 	// Offset is when it happens, from the plan: zero for a direct step.
 	Offset time.Duration
 	// Target is the API call: "events:RemoveTargets", or a one-shot's
@@ -418,17 +454,25 @@ func (p *SelfRemovalPlan) Count(how string) int {
 // was deployed from), the bucket, and, in the account's other enabled
 // regions, whether a reaper there shares the role.
 //
-// The order is the order a reap would carry it out in (spawn#1657), chosen so
-// a failure part-way leaves a reaper that runs again and resumes:
+// The order is the order a reap carries it out in (CarryOutSelfRemoval,
+// spawn#1761), so that a run that stops part-way never leaves the function
+// without the jobs that delete it, nor the jobs without a reaper that has
+// stopped being invoked:
 //
-//  1. the schedule group and the one-shot jobs, first: if they cannot be
-//     created, the rules still invoke the reaper, whose next run tries again
-//     with the same job names;
-//  2. the artifact bucket, emptied and deleted, when it is tagged
-//     spore-host:managed-by=spawn (a Lambda keeps its own copy of the code,
-//     so the function does not need it);
+//  1. the artifact bucket, emptied and deleted, when it is tagged
+//     spore-host:managed-by=spawn: first, as the one step a reaper that
+//     stays does not need (a Lambda keeps its own copy of the code). It
+//     fails for reasons a later run may not have (an object written since
+//     the plan, a refused delete), and before the jobs exist such a failure
+//     leaves nothing pending;
+//  2. the schedule group and the one-shot jobs. The first job created is
+//     the point of no return: it deletes the function at +2m, before the
+//     schedule's next run (rate(10 minutes) by default), and the reaper's
+//     role cannot delete a job (TestTheReaperCannotDeleteItself). Up to it,
+//     a failure leaves the rules invoking the reaper, and nothing pending;
 //  3. last, the two rules' targets, the rules and the invoke permissions,
-//     which stop the reaper being invoked again.
+//     which stop the reaper being invoked: once the jobs exist they must go,
+//     and they go only once the jobs exist.
 //
 // It returns an error, and no plan, when the bucket cannot be read or holds
 // an object spawn never wrote (ErrRepurposedBucket).
@@ -453,28 +497,9 @@ func (d *Deployer) PlanSelfRemoval(ctx context.Context, in SelfRemovalInput) (*S
 		role, p.RoleKept = false, "the reaper in "+strings.Join(others, ", ")+" runs as it too"
 	}
 
-	// 1. The jobs.
-	p.Steps = append(p.Steps, SelfRemovalStep{
-		Step: "create-schedule-group", How: HowDirect, Target: "scheduler:CreateScheduleGroup",
-		Resource: TeardownScheduleGroupARN(in.Region, in.AccountID),
-		Reason:   "holds the one-shot jobs; residue once they have run (libs#78)",
-	})
-	for _, j := range OneShots(in.Region, in.AccountID, in.Now, role) {
-		p.Steps = append(p.Steps, SelfRemovalStep{
-			Step: "one-shot", How: HowOneShot, Offset: j.Offset, Target: j.Target, Resource: j.Resource,
-			Reason: j.Why, Job: &j,
-		})
-	}
-	if !role {
-		p.Steps = append(p.Steps, SelfRemovalStep{
-			Step: "delete-role", How: HowKept, Target: sdkTarget("iam", "deleteRole"),
-			Resource: RoleARN(in.AccountID), Reason: p.RoleKept,
-		})
-	}
-
-	// 2. The bucket.
+	// 1. The bucket.
 	bs := SelfRemovalStep{Step: "delete-artifact-bucket", How: HowDirect, Target: "s3:DeleteBucket",
-		Resource: "arn:aws:s3:::" + b.Name}
+		Resource: "arn:aws:s3:::" + b.Name, Name: b.Name}
 	switch {
 	case !b.Exists:
 		bs.How, bs.Reason = HowKept, "already gone"
@@ -491,14 +516,33 @@ func (d *Deployer) PlanSelfRemoval(ctx context.Context, in SelfRemovalInput) (*S
 	}
 	p.Steps = append(p.Steps, bs)
 
+	// 2. The jobs.
+	p.Steps = append(p.Steps, SelfRemovalStep{
+		Step: "create-schedule-group", How: HowDirect, Target: "scheduler:CreateScheduleGroup",
+		Resource: TeardownScheduleGroupARN(in.Region, in.AccountID), Name: TeardownScheduleGroup,
+		Reason: "holds the one-shot jobs; residue once they have run (libs#78)",
+	})
+	for _, j := range OneShots(in.Region, in.AccountID, in.Now, role) {
+		p.Steps = append(p.Steps, SelfRemovalStep{
+			Step: "one-shot", How: HowOneShot, Offset: j.Offset, Target: j.Target, Resource: j.Resource,
+			Name: j.Name, Reason: j.Why, Job: &j,
+		})
+	}
+	if !role {
+		p.Steps = append(p.Steps, SelfRemovalStep{
+			Step: "delete-role", How: HowKept, Target: sdkTarget("iam", "deleteRole"),
+			Resource: RoleARN(in.AccountID), Name: RoleName, Reason: p.RoleKept,
+		})
+	}
+
 	// 3. The triggers, last.
 	for _, rule := range []string{RuleName, InstanceEventRuleName} {
 		arn := ruleARN(in.Region, in.AccountID, rule)
 		p.Steps = append(p.Steps,
-			SelfRemovalStep{Step: "remove-target", How: HowDirect, Target: "events:RemoveTargets", Resource: arn},
-			SelfRemovalStep{Step: "delete-rule", How: HowDirect, Target: "events:DeleteRule", Resource: arn},
+			SelfRemovalStep{Step: "remove-target", How: HowDirect, Target: "events:RemoveTargets", Resource: arn, Name: rule},
+			SelfRemovalStep{Step: "delete-rule", How: HowDirect, Target: "events:DeleteRule", Resource: arn, Name: rule},
 			SelfRemovalStep{Step: "remove-permission", How: HowDirect, Target: "lambda:RemovePermission",
-				Resource: FunctionARN(in.Region, in.AccountID), Reason: "statement " + rule},
+				Resource: FunctionARN(in.Region, in.AccountID), Name: rule, Reason: "statement " + rule},
 		)
 	}
 	return p, nil
@@ -664,34 +708,56 @@ func (d *Deployer) ensureTeardownInvokeRole(ctx context.Context, opts Options) (
 }
 
 // SelfRemovalStatements are what the self-hosted reaper's own role needs, on
-// top of pkg/reaperiam's scan-self set, to plan its removal and (spawn#1657)
-// hand the last steps to the one-shot jobs. Only `spawn reaper deploy`'s role
-// carries them: the operated reaper and the member accounts' role never
-// remove themselves, so they are not in reaperiam.ScanSelfStatements, which
-// those share.
+// top of pkg/reaperiam's scan-self set, to plan its removal and (spawn#1761)
+// carry it out: its direct steps, and the last ones handed to the one-shot
+// jobs. Only `spawn reaper deploy`'s role carries them: the operated reaper
+// and the member accounts' role never remove themselves, so they are not in
+// reaperiam.ScanSelfStatements, which those share. The role is account-wide
+// (a reaper deployed in two regions shares it), so a region is '*' and
+// every name is exact:
 //
 //   - lambda:GetFunction on the reaper function, in any region: its own tags
 //     (the artifact bucket) and whether another region's reaper shares the
-//     role;
-//   - s3:ListBucket (HeadBucket, ListObjectsV2) and s3:GetBucketTagging on the
-//     artifact bucket: the default spawn-reaper-artifacts-<account>-<region>
-//     in any region, and bucket when it is another (--bucket);
+//     role; and lambda:RemovePermission on it, its two invoke permissions;
+//   - s3:ListBucket (HeadBucket, ListObjectsV2), s3:GetBucketTagging and
+//     s3:DeleteBucket on the artifact bucket, and s3:DeleteObject on its
+//     ttl-reaper/ objects only: the default
+//     spawn-reaper-artifacts-<account>-<region> in any region, and bucket
+//     when it is another (--bucket). The code deletes it only as the plan
+//     allows (tagged spore-host:managed-by=spawn, not role=service, nothing
+//     but ttl-reaper/ objects), read again right before the deletes;
+//   - events:RemoveTargets and events:DeleteRule on its two rules,
+//     RuleName and InstanceEventRuleName;
 //   - scheduler:CreateSchedule in TeardownScheduleGroup only, and
 //     scheduler:CreateScheduleGroup and scheduler:TagResource on that group;
-//   - iam:PassRole on TeardownInvokeRoleName only, to Scheduler only.
+//   - iam:PassRole on TeardownInvokeRoleName only, to Scheduler only;
+//   - an explicit Deny of those deletes on anything tagged
+//     spore-host:role=service, as the invoke role's NeverTheService: spawn
+//     never tags the reaper or its bucket so, and the Deny stops a later,
+//     wider grant reaching the service. (The code refuses such a bucket
+//     itself, spawnsBucket, whether or not S3 evaluates the tag.)
 //
-// None of them deletes anything. The reaper's role can delete neither its own
-// function, nor its log group, nor itself (TestTheReaperCannotDeleteItself).
+// Nothing here reaches a resource of the service, the boundary, an AMI or a
+// snapshot, and the reaper's role can delete neither its own function, nor
+// its log group, nor itself, nor a one-shot job (TestTheReaperCannotDeleteItself).
 func SelfRemovalStatements(accountID, bucket string) []reaperiam.Statement {
-	out := []reaperiam.Statement{
-		{Effect: "Allow", Action: []string{"lambda:GetFunction"},
-			Resource: fmt.Sprintf("arn:aws:lambda:*:%s:function:%s", accountID, FunctionName)},
-		{Effect: "Allow", Action: []string{"s3:ListBucket", "s3:GetBucketTagging"},
-			Resource: "arn:aws:s3:::" + DefaultBucketName(accountID, "*")},
+	bucketStatements := func(arn string) []reaperiam.Statement {
+		return []reaperiam.Statement{
+			{Effect: "Allow", Action: []string{"s3:ListBucket", "s3:GetBucketTagging", "s3:DeleteBucket"}, Resource: arn},
+			{Effect: "Allow", Action: []string{"s3:DeleteObject"}, Resource: arn + "/" + artifactKeyPrefix + "*"},
+		}
 	}
+	out := []reaperiam.Statement{
+		{Effect: "Allow", Action: []string{"lambda:GetFunction", "lambda:RemovePermission"},
+			Resource: fmt.Sprintf("arn:aws:lambda:*:%s:function:%s", accountID, FunctionName)},
+	}
+	out = append(out, bucketStatements("arn:aws:s3:::"+DefaultBucketName(accountID, "*"))...)
 	if bucket != "" && !strings.HasPrefix(bucket, DefaultBucketName(accountID, "")) {
-		out = append(out, reaperiam.Statement{Effect: "Allow", Action: []string{"s3:ListBucket", "s3:GetBucketTagging"},
-			Resource: "arn:aws:s3:::" + bucket})
+		out = append(out, bucketStatements("arn:aws:s3:::"+bucket)...)
+	}
+	for _, rule := range []string{RuleName, InstanceEventRuleName} {
+		out = append(out, reaperiam.Statement{Effect: "Allow", Action: []string{"events:RemoveTargets", "events:DeleteRule"},
+			Resource: ruleARN("*", accountID, rule)})
 	}
 	return append(out,
 		reaperiam.Statement{Effect: "Allow", Action: []string{"scheduler:CreateSchedule"},
@@ -701,6 +767,10 @@ func SelfRemovalStatements(accountID, bucket string) []reaperiam.Statement {
 		reaperiam.Statement{Effect: "Allow", Action: []string{"iam:PassRole"},
 			Resource:  TeardownInvokeRoleARN(accountID),
 			Condition: map[string]map[string]string{"StringEquals": {"iam:PassedToService": "scheduler.amazonaws.com"}}},
+		reaperiam.Statement{Effect: "Deny", Action: []string{"events:RemoveTargets", "events:DeleteRule", "lambda:RemovePermission",
+			"s3:DeleteObject", "s3:DeleteBucket"},
+			Resource:  "*",
+			Condition: map[string]map[string]string{"StringEquals": {"aws:ResourceTag/" + libtags.Role: libtags.RoleService}}},
 	)
 }
 
