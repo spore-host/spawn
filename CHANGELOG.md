@@ -71,6 +71,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `spore-host:managed-by=spawn`. `DiscoverManagedResources` and the
     placement-group scan read both tags.
 
+- **`github.com/spore-host/libs` v0.62.0 → v0.64.0**, in the root module,
+  `lambda/ttl-reaper` and `lambda/sweep-orchestrator` (spore-host/libs#87,
+  step 4). `footprint.Deletable` now refuses a resource another tool also
+  claims, and names that tool ("also claimed by <tool> (<key>)");
+  `spore-host:managed-by` is the claim, and a legacy tag counts only on a
+  resource with no `managed-by`. Nothing spawn deleted before is kept now;
+  only the reason a `teardown` re-check gives for a row retagged after the
+  plan is new.
+
 ### Fixed
 
 - **`spawn footprint` gives every listed S3 bucket its real region**
