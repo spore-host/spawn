@@ -18,7 +18,9 @@ with --mode reap, deletes what the report marks deletable.
 
 Resources are found two ways, and each row says which:
 
-  tag          the spawn:managed tag — authoritative, and what 'spawn cleanup' acts on
+  tag          the spawn:managed or spore-host:managed-by tag (only
+               spore-host:managed-by=spawn makes a resource spawn's, and is
+               what 'spawn cleanup' acts on)
   name         a spawn/spore/spored/lagotto/truffle/calque name prefix — needed because
                most of the control plane predates being tagged
   target       a schedule whose target is a spore.host Lambda
@@ -44,8 +46,19 @@ named like spore.host's, spawn-pipeline-* SNS topics, anything tagged
 spore-host:managed-by by any tool, and calque's queues, NFS security group and
 AMIs (calque's, so never spawn's to delete).
 
-  ownership  tagged (spore-host:managed-by=spawn), legacy-name (only the name or
-             spawn:managed matched; never deleted), foreign (another tool's)
+  ownership  tagged: spore-host:managed-by=spawn, the only thing that makes
+             a resource spawn's (spawn#1658). foreign: everything else
+             listed, never deleted: another tool's (its spore-host:managed-by,
+             or a calque-/lagotto-/truffle- name), and what only spawn's name
+             or its legacy spawn:managed tag matched (an older spawn's, or
+             anyone's). Those are listed because they hold a name or tag
+             spawn uses, a user's AMIs, snapshots, keys and results among
+             them, and because a plan keeps what they depend on; --adopt
+             tags the ones that are spawn's. A resource tagged
+             spore-host:role=service is spore.host's own service and never
+             spawn's: it is not listed (one that also carries spawn's tag,
+             or that something listed depends on, is listed as foreign).
+             The legacy-name ownership is no longer reported.
   class      permanent (the two pieces of account setup: the boundary and the
              user lifecycle policy; spore-host:permanent, role=service, the
              infra account; anything a CloudFormation stack made, which the
@@ -65,19 +78,24 @@ failures under "Incomplete", and -o json as "gaps", and 'spawn teardown
 Only tagged resources of a type spawn's teardown can delete, whose class is
 not permanent or user-data, are deletable.
 
---adopt tags the legacy-name rows a person has reviewed, so that spawn can
-manage them from then on (spawn#1811). It is the human-run path, and nothing
-automated runs it: no reaper or Lambda can. Without --yes it is a DRY RUN that
-writes nothing: it lists every row it would adopt, with the tags it would
-write, and every legacy-name row it skips, with why. Run it, review each row,
+--adopt tags the rows with spawn's name but not its tag that a person has
+reviewed, so that spawn can manage them from then on (spawn#1811). It is the
+human-run path, and nothing automated runs it: no reaper or Lambda can.
+Without --yes it is a DRY RUN that writes nothing: it lists every row it would
+adopt, with the tags it would write, and every row no tool claims that it
+skips, with why. Run it, review each row,
 then run it again with --only naming each row to adopt, by its ARN or its
 name, and --yes. --yes without --only is refused before anything is read:
 the review decides each row, and there is no way to adopt every candidate at
 once (a name match is no proof a row is spawn's: it can be another service's,
-such as a cross-account role a live service assumes). Run it in each account
-before name-only matching is retired (spawn#1658).
+such as a cross-account role a live service assumes).
 
-  candidates  ownership legacy-name, class residue or litter
+  candidates  ownership foreign with no spore-host:managed-by and no other
+              tool's claim, a name spawn registers for the type (one
+              'spawn teardown' may delete, such as spawn-instance-*,
+              spored-instance-role or spawn-pool-*, or the self-hosted
+              reaper's artifact bucket under its default name), class
+              residue or litter
   never       user-data and permanent rows (user data stays human-only),
               active ones (run again when they are not in use), the
               boundary and the user lifecycle policy, anything tagged
@@ -85,8 +103,13 @@ before name-only matching is retired (spawn#1658).
               spore-host:managed-by, anything another tool claims
               (lagotto:managed, calque:managed=true), CloudFormation stacks
               (their tags change only by updating the stack: redeploy it
-              with the tags), Scheduler schedules (they take no tags), and
-              instances (litter only once terminated)
+              with the tags), Scheduler schedules (they take no tags),
+              instances (litter only once terminated), a name spawn does
+              not register (a spore-* role, SpawnSweepCrossAccountRole),
+              and types spawn registers no names for (Lambda functions,
+              log groups, tables, event buses and rules, SNS topics, FSx,
+              spot requests: a self-hosted reaper's are tagged by
+              redeploying it)
   tags        spore-host:managed-by=spawn, spore-host:scope (the region, or
               global for IAM), spore-host:schema=1, spore-host:created (the
               resource's creation time where its listing or re-read has one,
@@ -128,8 +151,8 @@ spawn footprint [flags]
   spawn footprint -o json > plan.json
   spawn teardown --plan plan.json
 
-  # Review the legacy name-only rows adopt would tag, then tag the ones
-  # you have reviewed, each by ARN or name
+  # Review the rows with spawn's name but not its tag that adopt would
+  # tag, then tag the ones you have reviewed, each by ARN or name
   spawn footprint --all-regions --adopt
   spawn footprint --all-regions --adopt --only spored-instance-role \
     --only arn:aws:ec2:us-east-1:123456789012:volume/vol-0123456789abcdef0
@@ -140,7 +163,7 @@ spawn footprint [flags]
 
 | Flag | Short | Type | Default | Description |
 |------|-------|------|---------|-------------|
-| `--adopt` |  | bool |  | Tag the reviewed legacy-name residue and litter rows spore-host:managed-by=spawn (a dry run without --yes) |
+| `--adopt` |  | bool |  | Tag spore-host:managed-by=spawn on the reviewed residue and litter rows that have spawn's name and no tool's tag (a dry run without --yes) |
 | `--all-regions` |  | bool |  | Scan every region enabled in this account (DescribeRegions), not just the configured one |
 | `--only` |  | stringSlice |  | With --adopt: the reviewed rows to adopt, each by ARN or name (repeatable, or a comma list; IAM names match without regard to case). --yes requires it |
 | `--region` |  | string |  | AWS region (default: configured region) |

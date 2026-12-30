@@ -18,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/scheduler"
 	schedulertypes "github.com/aws/aws-sdk-go-v2/service/scheduler/types"
 	"github.com/aws/smithy-go"
+	libtags "github.com/spore-host/libs/tags"
 	"github.com/spore-host/libs/tags/schedulertags"
 
 	"github.com/spore-host/spawn/pkg/reaperiam"
@@ -38,8 +39,8 @@ import (
 //
 // The reaper's other pieces it removes directly: its two EventBridge rules,
 // their targets and its two invoke permissions, and its artifact bucket, which
-// it empties and deletes only when it is tagged spawn:managed=true and holds
-// nothing but ttl-reaper/ objects (the rules removeArtifactBucket applies for
+// it empties and deletes only when it is tagged spore-host:managed-by=spawn
+// and holds nothing but ttl-reaper/ objects (the rules removeArtifactBucket applies for
 // `spawn reaper teardown`).
 //
 // This release only REPORTS the plan (REAPER_SELF_REMOVAL=report, the
@@ -294,7 +295,8 @@ type SelfRemovalStep struct {
 type ArtifactBucket struct {
 	Name   string
 	Exists bool
-	// Tagged: spawn:managed=true, positive evidence spawn made it.
+	// Tagged: spore-host:managed-by=spawn, positive evidence spawn made it
+	// (spawnsBucket; spawn:managed=true alone is no claim, spawn#1658).
 	Tagged bool
 	// Keys are its objects, all under ttl-reaper/ (a bucket holding anything
 	// else is ErrRepurposedBucket).
@@ -324,11 +326,7 @@ func (d *Deployer) inspectArtifactBucket(ctx context.Context, bucket string) (Ar
 	if err != nil {
 		b.TagErr = err
 	} else {
-		for _, t := range out.TagSet {
-			if awssdk.ToString(t.Key) == "spawn:managed" && awssdk.ToString(t.Value) == "true" {
-				b.Tagged = true
-			}
-		}
+		b.Tagged = spawnsBucket(out.TagSet)
 	}
 	var token *string
 	for {
@@ -427,8 +425,8 @@ func (p *SelfRemovalPlan) Count(how string) int {
 //     created, the rules still invoke the reaper, whose next run tries again
 //     with the same job names;
 //  2. the artifact bucket, emptied and deleted, when it is tagged
-//     spawn:managed=true (a Lambda keeps its own copy of the code, so the
-//     function does not need it);
+//     spore-host:managed-by=spawn (a Lambda keeps its own copy of the code,
+//     so the function does not need it);
 //  3. last, the two rules' targets, the rules and the invoke permissions,
 //     which stop the reaper being invoked again.
 //
@@ -481,7 +479,9 @@ func (d *Deployer) PlanSelfRemoval(ctx context.Context, in SelfRemovalInput) (*S
 	case !b.Exists:
 		bs.How, bs.Reason = HowKept, "already gone"
 	case !b.Tagged:
-		why := "not tagged spawn:managed=true, so it cannot be confirmed as spawn's; 'spawn reaper teardown --force-artifacts' removes it"
+		why := "not tagged " + libtags.ManagedBy + "=" + string(libtags.ToolSpawn) + " (or tagged " + libtags.Role + "=" +
+			libtags.RoleService + "), so it cannot be confirmed as spawn's (spawn:managed=true alone is no claim, spawn#1658); " +
+			notSpawnsBucketHint(b.Name) + ", or 'spawn reaper teardown --force-artifacts' removes it"
 		if b.TagErr != nil {
 			why += " (tags unreadable: " + b.TagErr.Error() + ")"
 		}

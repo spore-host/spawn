@@ -53,9 +53,9 @@ func TestEnrichVolumeStatePerID_DeletedDoesNotBlankSurvivors(t *testing.T) {
 		// vol-gone is absent -> deleted
 	}}
 	resources := []ManagedResource{
-		{ResourceType: "volume", ID: "vol-live1"},
-		{ResourceType: "volume", ID: "vol-gone"},
-		{ResourceType: "volume", ID: "vol-live2"},
+		{ResourceType: "volume", ID: "vol-live1", Tags: spawnT()},
+		{ResourceType: "volume", ID: "vol-gone", Tags: spawnT()},
+		{ResourceType: "volume", ID: "vol-live2", Tags: spawnT()},
 	}
 	idx := map[string]int{"vol-live1": 0, "vol-gone": 1, "vol-live2": 2}
 
@@ -132,26 +132,42 @@ func TestIsLikelyOrphan(t *testing.T) {
 		hasRunning bool
 		want       bool
 	}{
-		{"available volume", ManagedResource{ResourceType: "volume", State: "available"}, true, true},
-		{"in-use volume", ManagedResource{ResourceType: "volume", State: "in-use"}, true, false},
+		{"available volume", ManagedResource{ResourceType: "volume", State: "available", Tags: spawnT()}, true, true},
+		{"in-use volume", ManagedResource{ResourceType: "volume", State: "in-use", Tags: spawnT()}, true, false},
 		// #262: unknown/deleted volume state must NOT be treated as an orphan —
 		// that false positive made 'orphans' report already-deleted volumes.
-		{"blank-state volume not orphan", ManagedResource{ResourceType: "volume", State: ""}, true, false},
-		{"deleted volume not orphan", ManagedResource{ResourceType: "volume", State: "deleted"}, true, false},
-		{"SG with running instance", ManagedResource{ResourceType: "security-group"}, true, false},
-		{"SG with no instances", ManagedResource{ResourceType: "security-group"}, false, true},
-		{"key-pair no instances", ManagedResource{ResourceType: "key-pair"}, false, true},
-		{"iam role no instances", ManagedResource{Service: "iam", ResourceType: "role"}, false, true},
-		{"iam role with instances", ManagedResource{Service: "iam", ResourceType: "role"}, true, false},
-		{"instance never orphan", ManagedResource{ResourceType: "instance", State: "stopped"}, false, false},
-		{"table never orphan", ManagedResource{Service: "dynamodb", ResourceType: "table"}, false, false},
+		{"blank-state volume not orphan", ManagedResource{ResourceType: "volume", State: "", Tags: spawnT()}, true, false},
+		{"deleted volume not orphan", ManagedResource{ResourceType: "volume", State: "deleted", Tags: spawnT()}, true, false},
+		{"SG with running instance", ManagedResource{ResourceType: "security-group", Tags: spawnT()}, true, false},
+		{"SG with no instances", ManagedResource{ResourceType: "security-group", Tags: spawnT()}, false, true},
+		{"key-pair no instances", ManagedResource{ResourceType: "key-pair", Tags: spawnT()}, false, true},
+		{"iam role no instances", ManagedResource{Service: "iam", ResourceType: "role", Tags: spawnT()}, false, true},
+		{"iam role with instances", ManagedResource{Service: "iam", ResourceType: "role", Tags: spawnT()}, true, false},
+		{"instance never orphan", ManagedResource{ResourceType: "instance", State: "stopped", Tags: spawnT()}, false, false},
+		{"table never orphan", ManagedResource{Service: "dynamodb", ResourceType: "table", Tags: spawnT()}, false, false},
 		// spawn#1686: tagged to be kept (a `snapshot mount --keep` volume) is never an orphan.
 		{"kept available volume not orphan", ManagedResource{ResourceType: "volume", State: "available",
-			Tags: map[string]string{"spore-host:permanent": "true"}}, true, false},
+			Tags: spawnT("spore-host:permanent", "true")}, true, false},
 		{"permanent=false volume still orphan", ManagedResource{ResourceType: "volume", State: "available",
-			Tags: map[string]string{"spore-host:permanent": "false"}}, true, true},
+			Tags: spawnT("spore-host:permanent", "false")}, true, true},
 		{"role=service SG not orphan", ManagedResource{ResourceType: "security-group",
 			Tags: map[string]string{"spore-host:role": "service"}}, false, false},
+		// spawn#1658: only spore-host:managed-by=spawn makes a resource
+		// spawn's. Found by the legacy spawn:managed tag alone, or carrying
+		// another tool's managed-by, it is no orphan of spawn's.
+		{"spawn:managed-only volume not orphan", ManagedResource{ResourceType: "volume", State: "available",
+			Tags: map[string]string{"spawn:managed": "true"}}, false, false},
+		{"spawn:managed-only SG not orphan", ManagedResource{ResourceType: "security-group",
+			Tags: map[string]string{"spawn:managed": "true", "spawn:created-by": "spawn"}}, false, false},
+		{"spawn:managed-only key pair not orphan", ManagedResource{ResourceType: "key-pair",
+			Tags: map[string]string{"spawn:managed": "true"}}, false, false},
+		{"untagged role not orphan", ManagedResource{Service: "iam", ResourceType: "role"}, false, false},
+		{"calque's volume not orphan", ManagedResource{ResourceType: "volume", State: "available",
+			Tags: map[string]string{"spawn:managed": "true", "spore-host:managed-by": "calque"}}, false, false},
+		{"empty managed-by SG not orphan", ManagedResource{ResourceType: "security-group",
+			Tags: map[string]string{"spawn:managed": "true", "spore-host:managed-by": ""}}, false, false},
+		// An Elastic IP is reported whoever's it is (#262): visibility, never a release.
+		{"user's unassociated address still reported", ManagedResource{ResourceType: "address", State: "unassociated"}, false, true},
 	}
 	for _, c := range cases {
 		if got := IsLikelyOrphan(c.r, c.hasRunning); got != c.want {

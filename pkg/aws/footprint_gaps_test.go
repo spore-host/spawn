@@ -139,7 +139,7 @@ func TestFootprintStacksWarningNamesListStacks(t *testing.T) {
 
 // A tag read that fails part-way leaves the resource untagged, not with the
 // pages read before the failure: a later page could hold the permanent tag.
-// Untagged is legacy-name, never deleted, which is why it is not a gap.
+// Untagged is foreign, never deleted, which is why it is not a gap.
 func TestFootprintTagsReadPartWayAreDropped(t *testing.T) {
 	f := fpAccount(t)
 	c := NewClientFromConfig(sdkanswer.Config("us-east-1", func(service, op string, in any) (any, error) {
@@ -175,7 +175,7 @@ func TestFootprintTagsReadPartWayAreDropped(t *testing.T) {
 		fs.TypeRole + " spawn-instance-idle",
 		fs.TypeInstanceProfile + " spawn-instance-busy",
 	} {
-		wantRes(t, by, k, footprint.OwnershipLegacyName, by[k].Class, false)
+		wantRes(t, by, k, footprint.OwnershipForeign, by[k].Class, false)
 	}
 }
 

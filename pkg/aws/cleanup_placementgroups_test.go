@@ -3,11 +3,14 @@ package aws
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	libtags "github.com/spore-host/libs/tags"
 )
 
 // fakePGAPI scripts DescribePlacementGroups and DescribeInstances, and records
@@ -17,17 +20,47 @@ type fakePGAPI struct {
 	groups    []ec2types.PlacementGroup
 	instances []ec2types.Instance
 	pgFilters []ec2types.Filter
+	pgQueries [][]ec2types.Filter
 	inFilters []ec2types.Filter
 	pgErr     error
 	inErr     error
 }
 
+// DescribePlacementGroups answers as EC2 does: a group is returned when it
+// matches every tag:<key> filter of the call. Each call's filters are
+// recorded in pgQueries, and all of them in pgFilters.
 func (f *fakePGAPI) DescribePlacementGroups(_ context.Context, in *ec2.DescribePlacementGroupsInput, _ ...func(*ec2.Options)) (*ec2.DescribePlacementGroupsOutput, error) {
-	f.pgFilters = in.Filters
+	f.pgFilters = append(f.pgFilters, in.Filters...)
+	f.pgQueries = append(f.pgQueries, in.Filters)
 	if f.pgErr != nil {
 		return nil, f.pgErr
 	}
-	return &ec2.DescribePlacementGroupsOutput{PlacementGroups: f.groups}, nil
+	var out []ec2types.PlacementGroup
+	for _, g := range f.groups {
+		if pgMatches(g, in.Filters) {
+			out = append(out, g)
+		}
+	}
+	return &ec2.DescribePlacementGroupsOutput{PlacementGroups: out}, nil
+}
+
+func pgMatches(g ec2types.PlacementGroup, filters []ec2types.Filter) bool {
+	for _, f := range filters {
+		key, ok := strings.CutPrefix(aws.ToString(f.Name), "tag:")
+		if !ok {
+			continue
+		}
+		hit := false
+		for _, t := range g.Tags {
+			if aws.ToString(t.Key) == key && slices.Contains(f.Values, aws.ToString(t.Value)) {
+				hit = true
+			}
+		}
+		if !hit {
+			return false
+		}
+	}
+	return true
 }
 
 func (f *fakePGAPI) DescribeInstances(_ context.Context, in *ec2.DescribeInstancesInput, _ ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
@@ -40,15 +73,18 @@ func (f *fakePGAPI) DescribeInstances(_ context.Context, in *ec2.DescribeInstanc
 	}, nil
 }
 
+// pg is a group spawn made: both of spawn's tags, as every spawn since
+// v0.168.0 writes them.
 func pg(name string) ec2types.PlacementGroup {
-	return ec2types.PlacementGroup{
-		GroupName: aws.String(name),
-		State:     ec2types.PlacementGroupStateAvailable,
-		Tags: []ec2types.Tag{
-			{Key: aws.String("spawn:managed"), Value: aws.String("true")},
-			{Key: aws.String("spawn:purpose"), Value: aws.String("mpi")},
-		},
+	return pgTagged(name, "spawn:managed", "true", libtags.ManagedBy, "spawn", "spawn:purpose", "mpi")
+}
+
+func pgTagged(name string, kv ...string) ec2types.PlacementGroup {
+	g := ec2types.PlacementGroup{GroupName: aws.String(name), State: ec2types.PlacementGroupStateAvailable}
+	for i := 0; i+1 < len(kv); i += 2 {
+		g.Tags = append(g.Tags, ec2types.Tag{Key: aws.String(kv[i]), Value: aws.String(kv[i+1])})
 	}
+	return g
 }
 
 func instIn(group string) ec2types.Instance {
@@ -129,13 +165,55 @@ func TestScanPlacementGroupsFiltersToSpawnManaged(t *testing.T) {
 		t.Fatalf("scan: %v", err)
 	}
 
-	vals, ok := filterValues(api.pgFilters, "tag:spawn:managed")
-	if !ok {
-		t.Fatal("DescribePlacementGroups was not filtered by tag:spawn:managed — the sweep " +
-			"would offer up groups spawn never created, and cleanup DELETES what it reports")
+	// One call per tag, each filtered by it alone: an unfiltered call would
+	// offer up groups spawn never created, and cleanup DELETES what it reports.
+	if len(api.pgQueries) != 2 {
+		t.Fatalf("DescribePlacementGroups called %d time(s) with %v; want one call per spawn tag", len(api.pgQueries), api.pgQueries)
 	}
-	if len(vals) != 1 || vals[0] != "true" {
-		t.Errorf("tag:spawn:managed values = %v, want [true]", vals)
+	for i, want := range [][2]string{{"tag:spawn:managed", "true"}, {"tag:" + libtags.ManagedBy, "spawn"}} {
+		q := api.pgQueries[i]
+		if len(q) != 1 || aws.ToString(q[0].Name) != want[0] || len(q[0].Values) != 1 || q[0].Values[0] != want[1] {
+			t.Errorf("call %d filters = %v, want only %s=[%s]", i, q, want[0], want[1])
+		}
+	}
+}
+
+// spawn#1658: the scan lists what either of spawn's tags marks, once each,
+// and nothing else; which of them are spawn's orphans is OwnedBySpawn's to
+// say. A group an older spawn tagged spawn:managed alone is listed and is
+// no orphan of spawn's; one tagged only spore-host:managed-by=spawn is.
+func TestScanPlacementGroupsListsBothTagsOnce(t *testing.T) {
+	api := &fakePGAPI{groups: []ec2types.PlacementGroup{
+		pg("spawn-mpi-both-us-east-1a"),
+		pgTagged("spawn-mpi-legacy-us-east-1a", "spawn:managed", "true"),
+		pgTagged("spawn-mpi-new-us-east-1a", libtags.ManagedBy, "spawn"),
+		pgTagged("spawn-mpi-calque-us-east-1a", "spawn:managed", "true", libtags.ManagedBy, "calque"),
+		pgTagged("someone-elses", "team", "vision"),
+	}}
+	got, err := scanPlacementGroupsWith(context.Background(), api, "us-east-1")
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	orphan := map[string]bool{}
+	for _, r := range got {
+		if _, dup := orphan[r.ID]; dup {
+			t.Errorf("%s listed twice", r.ID)
+		}
+		orphan[r.ID] = IsLikelyOrphan(r, false)
+	}
+	want := map[string]bool{
+		"spawn-mpi-both-us-east-1a":   true,
+		"spawn-mpi-legacy-us-east-1a": false,
+		"spawn-mpi-new-us-east-1a":    true,
+		"spawn-mpi-calque-us-east-1a": false,
+	}
+	if len(orphan) != len(want) {
+		t.Errorf("listed %v, want %v", orphan, want)
+	}
+	for id, w := range want {
+		if o, ok := orphan[id]; !ok || o != w {
+			t.Errorf("%s: listed %v, orphan %v; want listed, orphan %v", id, ok, o, w)
+		}
 	}
 }
 

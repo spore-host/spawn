@@ -47,11 +47,41 @@ type ManagedResource struct {
 }
 
 // IsSpawnAllocatedAddress reports whether an address is an Elastic IP spawn
-// allocated for a multi-interface EFA launch (#661): tagged spawn:managed=true
-// and with the instance it was allocated for. Only these are spawn's to
-// release; every other Elastic IP is the user's (#262).
+// allocated for a multi-interface EFA launch (#661) and spawn's to release:
+// a launch address (IsLaunchAddress) tagged spore-host:managed-by=spawn
+// (OwnedBySpawn). Only these are spawn's to release. A launch address
+// tagged spawn:managed=true alone (allocated by a spawn before v0.168.0) is
+// no claim of spawn's (spawn#1658), and one carrying another tool's
+// spore-host:managed-by is that tool's launch's; every other Elastic IP is
+// the user's (#262).
 func IsSpawnAllocatedAddress(r ManagedResource) bool {
-	return r.ResourceType == "address" && r.Tags["spawn:managed"] == "true" && r.Tags[ElasticIPInstanceTagKey] != ""
+	return IsLaunchAddress(r) && OwnedBySpawn(r)
+}
+
+// IsLaunchAddress reports whether an address has the shape of one a launch
+// allocated (#661): it names the instance it was allocated for and carries
+// spawn's tag, spawn:managed=true or spore-host:managed-by=spawn, or another
+// tool's spore-host:managed-by, which a launch through spawn's library copies
+// from its instance. It says what the address is, not whose:
+// IsSpawnAllocatedAddress is whether spawn may release it.
+func IsLaunchAddress(r ManagedResource) bool {
+	if r.ResourceType != "address" || r.Tags[ElasticIPInstanceTagKey] == "" {
+		return false
+	}
+	return r.Tags["spawn:managed"] == "true" || r.Tags[libtags.ManagedBy] != ""
+}
+
+// OwnedBySpawn reports whether r is spawn's: tagged
+// spore-host:managed-by=spawn, the only tag that makes a resource spawn's
+// (spawn#1658). The legacy spawn:managed=true is no claim: spawn's library
+// stamped it on what it launched for other tools, and an older spawn's
+// resources carry it alone. Neither name nor spawn:created-by counts either.
+// `spawn cleanup` removes, and `spawn orphans` reports as orphans, only
+// these; whatever else discovery finds (it also reads spawn:managed=true, so
+// that a running instance any tool launched through spawn keeps the shared
+// infrastructure) is left as it is.
+func OwnedBySpawn(r ManagedResource) bool {
+	return libtags.IsManagedBy(r.Tags, libtags.ToolSpawn)
 }
 
 // IsRunningInstance reports whether this is an EC2 instance still running or
@@ -65,7 +95,7 @@ type DiscoverOptions struct {
 	// Region to search. Empty uses the client's configured region.
 	Region string
 	// OnlyMine excludes resources tagged for a DIFFERENT principal. When false,
-	// every spawn:managed resource in the account/region is returned.
+	// every resource discovery finds in the account/region is returned.
 	//
 	// Note what it does NOT do: a resource with no spawn:iam-user tag is
 	// INCLUDED. See ownedByCaller for why — in short, spawn only stamps that tag
@@ -111,20 +141,35 @@ func ownedByCaller(tags map[string]string, callerARN string) bool {
 	return owner == "" || owner == callerARN
 }
 
-// managedResourceTagFilters is the Resource Groups Tagging API query that
-// defines "spawn-managed" for DiscoverManagedResources, and so for `spawn
-// footprint`, `spawn orphans` and `spawn cleanup`. A creation path whose tags
-// do not satisfy it is invisible to all three.
-func managedResourceTagFilters() []rgttypes.TagFilter {
-	return []rgttypes.TagFilter{{Key: aws.String("spawn:managed"), Values: []string{"true"}}}
+// managedResourceTagQueries are the Resource Groups Tagging API queries
+// whose union is what DiscoverManagedResources finds, and so what `spawn
+// footprint`, `spawn orphans` and `spawn cleanup` see: resources tagged
+// spawn:managed=true, and resources tagged spore-host:managed-by=spawn. A
+// creation path whose tags satisfy neither is invisible to all three.
+//
+// Finding is not owning (spawn#1658). Of what is found, only what carries
+// spore-host:managed-by=spawn is spawn's (OwnedBySpawn): cleanup removes
+// nothing else and orphans reports nothing else as an orphan. spawn:managed
+// is still read so that the footprint lists an older spawn's resources (as
+// foreign rows, for `spawn footprint --adopt`), and so that a running
+// instance another tool launched through spawn's library, which carries
+// spawn:managed=true and that tool's spore-host:managed-by, keeps the shared
+// infrastructure from being cleaned up under it.
+func managedResourceTagQueries() [][]rgttypes.TagFilter {
+	return [][]rgttypes.TagFilter{
+		{{Key: aws.String("spawn:managed"), Values: []string{"true"}}},
+		{{Key: aws.String(libtags.ManagedBy), Values: []string{string(libtags.ToolSpawn)}}},
+	}
 }
 
-// DiscoverManagedResources finds spawn-created resources in one region via the
-// Resource Groups Tagging API (a single tag query across all taggable services),
-// then enriches EC2 instances with their state so cleanup can refuse running
-// ones. Results are scoped to spawn:managed=true and, when OnlyMine is set, to
-// the caller's spawn:iam-user — the identity already stamped on every resource
-// (#259), so cleanup acts only on what the caller owns.
+// DiscoverManagedResources finds spawn's and spawn-tagged resources in one
+// region via the Resource Groups Tagging API (managedResourceTagQueries: a
+// tag query across all taggable services for each of spawn's two tags,
+// merged by ARN), then enriches EC2 instances with their state so cleanup
+// can refuse running ones. Results are scoped, when OnlyMine is set, to the
+// caller's spawn:iam-user — the identity already stamped on every resource
+// (#259), so cleanup acts only on what the caller owns. Which of them are
+// spawn's is OwnedBySpawn's to say, not discovery's.
 // Returns the resources and, separately, how many were excluded by OnlyMine.
 // The count is reported rather than inferred because a scope that hides
 // everything used to be indistinguishable from an account that is genuinely
@@ -143,65 +188,72 @@ func (c *Client) DiscoverManagedResources(ctx context.Context, opts DiscoverOpti
 	}
 
 	rgtClient := rgt.NewFromConfig(cfg)
-	filters := managedResourceTagFilters()
 
 	var resources []ManagedResource
 	// Counted so "nothing here" is never the whole story when it is not true
 	// (#708): a scope that hid everything used to be indistinguishable from an
 	// account that was genuinely clean.
 	skippedByScope := 0
-	paginator := rgt.NewGetResourcesPaginator(rgtClient, &rgt.GetResourcesInput{
-		TagFilters: filters,
-	})
-	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(ctx)
-		if err != nil {
-			return nil, 0, fmt.Errorf("list tagged resources in %s: %w", region, err)
-		}
-		for _, m := range page.ResourceTagMappingList {
-			arn := aws.ToString(m.ResourceARN)
-			tags := map[string]string{}
-			for _, t := range m.Tags {
-				tags[aws.ToString(t.Key)] = aws.ToString(t.Value)
+	// A resource carrying both tags comes back from both queries: taken once.
+	seenARN := map[string]bool{}
+	for _, filters := range managedResourceTagQueries() {
+		paginator := rgt.NewGetResourcesPaginator(rgtClient, &rgt.GetResourcesInput{
+			TagFilters: filters,
+		})
+		for paginator.HasMorePages() {
+			page, err := paginator.NextPage(ctx)
+			if err != nil {
+				return nil, 0, fmt.Errorf("list tagged resources in %s: %w", region, err)
 			}
-			if opts.OnlyMine && !ownedByCaller(tags, callerARN) {
-				skippedByScope++
-				continue
-			}
-			svc, rtype, id := parseARN(arn)
+			for _, m := range page.ResourceTagMappingList {
+				arn := aws.ToString(m.ResourceARN)
+				if seenARN[arn] {
+					continue
+				}
+				seenARN[arn] = true
+				tags := map[string]string{}
+				for _, t := range m.Tags {
+					tags[aws.ToString(t.Key)] = aws.ToString(t.Value)
+				}
+				if opts.OnlyMine && !ownedByCaller(tags, callerARN) {
+					skippedByScope++
+					continue
+				}
+				svc, rtype, id := parseARN(arn)
 
-			// Drop RGT's placement-group rows; scanPlacementGroups supersedes them.
-			//
-			// I claimed in #706 that RGT does not return placement groups at all.
-			// That was wrong — it returns them keyed by GROUP ID:
-			//
-			//	arn:aws:ec2:us-east-1:…:placement-group/pg-040e64301b7f056f7
-			//
-			// and the probe I based the claim on was inconclusive because the
-			// account had none at the time. Two bugs followed. Every managed group
-			// was reported TWICE, once by id with no state and once by name with
-			// one. And the id-keyed copy is undeletable: EC2's
-			// DeletePlacementGroup takes a GroupName, so it fails with
-			// InvalidPlacementGroup.Unknown — which RemoveResource's
-			// ignoreNotFound then swallowed as success, so cleanup reported
-			// deleting a group it had not touched.
-			//
-			// The dedicated scan is kept rather than RGT's row because RGT
-			// supplies neither of the two things needed here: the NAME (required
-			// to delete) and whether the group still has members (required to
-			// know it is an orphan at all).
-			if supersededByDedicatedScan(svc, rtype) {
-				continue
-			}
+				// Drop RGT's placement-group rows; scanPlacementGroups supersedes them.
+				//
+				// I claimed in #706 that RGT does not return placement groups at all.
+				// That was wrong — it returns them keyed by GROUP ID:
+				//
+				//	arn:aws:ec2:us-east-1:…:placement-group/pg-040e64301b7f056f7
+				//
+				// and the probe I based the claim on was inconclusive because the
+				// account had none at the time. Two bugs followed. Every managed group
+				// was reported TWICE, once by id with no state and once by name with
+				// one. And the id-keyed copy is undeletable: EC2's
+				// DeletePlacementGroup takes a GroupName, so it fails with
+				// InvalidPlacementGroup.Unknown — which RemoveResource's
+				// ignoreNotFound then swallowed as success, so cleanup reported
+				// deleting a group it had not touched.
+				//
+				// The dedicated scan is kept rather than RGT's row because RGT
+				// supplies neither of the two things needed here: the NAME (required
+				// to delete) and whether the group still has members (required to
+				// know it is an orphan at all).
+				if supersededByDedicatedScan(svc, rtype) {
+					continue
+				}
 
-			resources = append(resources, ManagedResource{
-				ARN:          arn,
-				Service:      svc,
-				ResourceType: rtype,
-				ID:           id,
-				Region:       region,
-				Tags:         tags,
-			})
+				resources = append(resources, ManagedResource{
+					ARN:          arn,
+					Service:      svc,
+					ResourceType: rtype,
+					ID:           id,
+					Region:       region,
+					Tags:         tags,
+				})
+			}
 		}
 	}
 
@@ -224,18 +276,19 @@ func (c *Client) DiscoverManagedResources(ctx context.Context, opts DiscoverOpti
 		return nil, 0, err
 	}
 	for _, a := range addrs {
-		// A spawn-allocated Elastic IP (#661) carries its launcher's
-		// spawn:iam-user, so --mine scopes it like an instance. User-owned
-		// addresses carry no such tag and are reported regardless, as before.
-		if opts.OnlyMine && IsSpawnAllocatedAddress(a) && !ownedByCaller(a.Tags, callerARN) {
+		// A launch Elastic IP (#661) carries its launcher's spawn:iam-user,
+		// so --mine scopes it like an instance. User-owned addresses carry
+		// no such tag and are reported regardless, as before.
+		if opts.OnlyMine && IsLaunchAddress(a) && !ownedByCaller(a.Tags, callerARN) {
 			skippedByScope++
 			continue
 		}
 		resources = append(resources, a)
 	}
 
-	// Placement groups are tagged spawn:managed=true but the tagging API does not
-	// return them either, so they were invisible to orphans and cleanup alike
+	// Placement groups are tagged spawn:managed=true and
+	// spore-host:managed-by=spawn, but the tagging API does not return them
+	// usefully either, so they were invisible to orphans and cleanup alike
 	// (#685). Scanned separately, like addresses.
 	pgs, err := c.scanPlacementGroups(ctx, cfg, region)
 	if err != nil {
@@ -545,8 +598,19 @@ func IsLikelyOrphan(r ManagedResource, hasRunningInstance bool) bool {
 	switch {
 	case IsKeptByTag(r):
 		return false // kept on purpose; never an orphan (spawn#1686)
-	case isOtherToolsIAM(r):
-		return false // another tool's role or profile, not spawn's (spawn#1800)
+	case isOtherTools(r):
+		return false // another tool's, not spawn's (spawn#1800, spawn#1658)
+	case r.ResourceType == "address":
+		// scanAddresses only ever emits billable-leak EIPs (unassociated, or
+		// attached to a non-running instance discovery found), so any address
+		// that made it this far is a leak worth surfacing, whoever's it is.
+		// spawn releases only its own (IsOrphanedSpawnAddress); any other
+		// it reports and never releases (#262).
+		return true
+	case !OwnedBySpawn(r):
+		// Found by the legacy spawn:managed tag alone, which is no claim of
+		// spawn's (spawn#1658): not spawn's orphan to report or remove.
+		return false
 	case r.ResourceType == "instance":
 		return false // instances aren't orphans; they're the thing infra serves
 	case r.ResourceType == "volume":
@@ -570,12 +634,6 @@ func IsLikelyOrphan(r ManagedResource, hasRunningInstance bool) bool {
 		return false
 	case r.Service == "iam":
 		return !hasRunningInstance
-	case r.ResourceType == "address":
-		// scanAddresses only ever emits billable-leak EIPs (unassociated, or
-		// attached to a non-running spawn instance), so any address that made it
-		// this far is a leak worth surfacing. spawn reports it but never releases
-		// it — the user owns the address (#262).
-		return true
 	default:
 		// Tables/log groups are long-lived control-plane state, not per-run
 		// orphans — don't flag them here.
@@ -621,15 +679,39 @@ func DeletionOrder(resources []ManagedResource) []ManagedResource {
 // RemoveResource deletes one discovered resource. It is best-effort and
 // idempotent: an already-deleted resource is treated as success. It refuses to
 // remove a running/pending EC2 instance — cleanup never terminates live compute
-// (#259); callers must stop/terminate those explicitly.
+// (#259); callers must stop/terminate those explicitly. It refuses, before any
+// call, a resource that is not spawn's: one whose spore-host:managed-by names
+// another tool (spawn#1800), and one not tagged spore-host:managed-by=spawn at
+// all, such as an older spawn's tagged spawn:managed=true alone (spawn#1658).
 func (c *Client) RemoveResource(ctx context.Context, r ManagedResource) error {
 	cfg := c.regionalConfig(r.Region)
 
+	if r.IsRunningInstance() {
+		return fmt.Errorf("refusing to remove running instance %s — stop or terminate it first", r.ID)
+	}
+	if r.ResourceType == "address" && !IsOrphanedSpawnAddress(r) {
+		// Any Elastic IP but an orphaned one spawn allocated is not spawn's
+		// to release here. cleanup reports it (via orphans) but must not
+		// destroy it: releasing an EIP is irreversible (#262).
+		return fmt.Errorf("refusing to release Elastic IP %s (%s) — spawn does not own it; "+
+			"release it yourself with 'aws ec2 release-address --allocation-id %s' if unneeded", r.ID, r.PublicIP, r.ID)
+	}
+	if tool, ok := OtherTool(r); ok {
+		// Found by spawn's legacy spawn:managed tag, which spawn's library
+		// stamped on what it created for another tool (spawn#1800). That
+		// tool's spore-host:managed-by is the owner.
+		return fmt.Errorf("refusing to remove %s %s: it is tagged %s=%s, so it is %s's, not spawn's (spawn#1800)",
+			r.ResourceType, r.ID, libtags.ManagedBy, tool, tool)
+	}
+	if !OwnedBySpawn(r) {
+		return fmt.Errorf("refusing to remove %s %s: it is not tagged %s=%s, the only tag that makes a resource spawn's; "+
+			"spawn:managed=true alone is no claim of spawn's (spawn#1658). Review it in 'spawn footprint', and "+
+			"tag it there with 'spawn footprint --adopt' if it is spawn's",
+			r.ResourceType, r.ID, libtags.ManagedBy, libtags.ToolSpawn)
+	}
+
 	switch {
 	case r.ResourceType == "instance":
-		if r.IsRunningInstance() {
-			return fmt.Errorf("refusing to remove running instance %s — stop or terminate it first", r.ID)
-		}
 		// stopped/stopping instances: terminate. Tolerate NotFound like every
 		// other branch here — an instance already gone (e.g. tag-mapping
 		// residue that slipped past the removable/alreadyGone split) is a
@@ -660,28 +742,14 @@ func (c *Client) RemoveResource(ctx context.Context, r ManagedResource) error {
 		_, err := ec2c.DeleteVolume(ctx, &ec2.DeleteVolumeInput{VolumeId: aws.String(r.ID)})
 		return ignoreNotFound(err, "InvalidVolume.NotFound")
 
-	case IsOrphanedSpawnAddress(r):
+	case r.ResourceType == "address":
 		// The Elastic IP a multi-interface EFA launch allocated (#661), left
-		// behind by an instance that ended without `spawn terminate`. Ours, and
-		// billing while attached to nothing.
+		// behind by an instance that ended without `spawn terminate`
+		// (IsOrphanedSpawnAddress, checked above). Ours, and billing while
+		// attached to nothing.
 		ec2c := ec2.NewFromConfig(cfg)
 		_, err := ec2c.ReleaseAddress(ctx, &ec2.ReleaseAddressInput{AllocationId: aws.String(r.ID)})
 		return ignoreNotFound(err, "InvalidAllocationID.NotFound")
-
-	case r.ResourceType == "address":
-		// Any other Elastic IP is the user's. cleanup reports it (via orphans)
-		// but must not destroy it: releasing an EIP is irreversible and it isn't
-		// ours (#262).
-		return fmt.Errorf("refusing to release Elastic IP %s (%s) — spawn does not own it; "+
-			"release it yourself with 'aws ec2 release-address --allocation-id %s' if unneeded", r.ID, r.PublicIP, r.ID)
-
-	case isOtherToolsIAM(r):
-		// Found by spawn's legacy spawn:managed tag, which spawn's library
-		// stamped on IAM it created for another tool (spawn#1800). That
-		// tool's spore-host:managed-by is the owner.
-		tool, _ := OtherToolsIAM(r)
-		return fmt.Errorf("refusing to remove IAM %s %s: it is tagged %s=%s, so it is %s's, not spawn's (spawn#1800)",
-			r.ResourceType, r.ID, libtags.ManagedBy, tool, tool)
 
 	case r.Service == "iam" && r.ResourceType == "instance-profile":
 		return c.deleteInstanceProfile(ctx, cfg, r.ID)
@@ -805,6 +873,24 @@ func isSharedSporedIdentity(id string) bool {
 // and `spawn cleanup` and `spawn orphans` must keep them too.
 func IsKeptByTag(r ManagedResource) bool {
 	return libtags.IsPermanent(r.Tags) || libtags.IsService(r.Tags)
+}
+
+// OtherTool reports the tool that owns r when r's spore-host:managed-by
+// names a tool other than spawn (sporetags.OtherOwner), whatever r is.
+// spawn's library writes spawn:managed=true on every instance it launches,
+// for any tool, and the launch's Elastic IP copies the instance's tags, so
+// discovery finds those by it; and it stamped spawn:managed=true on IAM it
+// created for other tools before spawn#1800 (OtherToolsIAM). Such a
+// resource is neither an orphan nor removable here, and its tags are left
+// as they are.
+func OtherTool(r ManagedResource) (libtags.Tool, bool) {
+	return sporetags.OtherOwner(r.Tags)
+}
+
+// isOtherTools is OtherTool's verdict alone.
+func isOtherTools(r ManagedResource) bool {
+	_, ok := OtherTool(r)
+	return ok
 }
 
 // OtherToolsIAM reports the tool that owns r when r is an IAM resource

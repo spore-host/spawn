@@ -71,8 +71,9 @@ import (
 // spawn-instance-boundary and spore-host/spawn-user-lifecycle, which `spawn
 // setup-account --remove` alone removes (pkg/footprintspawn classes them
 // permanent, and the member role's DeletePolicy is denied on
-// policy/spore-host/spawn-*); a resource of a legacy name or another tool's
-// (the name patterns); volumes (above); AMIs, snapshots and the objects in a
+// policy/spore-host/spawn-*); a resource not tagged
+// spore-host:managed-by=spawn (found by its name or the legacy spawn:managed
+// tag alone, foreign since spawn#1658) or another tool's; volumes (above); AMIs, snapshots and the objects in a
 // results or staging bucket (not in spawn's footprint; an empty bucket goes
 // only after pkg/bucketsweep's grace, as REAPER_EMPTY_BUCKETS deletes it).
 //

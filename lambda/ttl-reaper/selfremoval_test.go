@@ -171,7 +171,12 @@ func (f *selfAWS) GetBucketTagging(context.Context, *s3.GetBucketTaggingInput, .
 	if !f.tagged {
 		return nil, errors.New("NoSuchTagSet")
 	}
-	return &s3.GetBucketTaggingOutput{TagSet: []s3types.Tag{{Key: aws.String("spawn:managed"), Value: aws.String("true")}}}, nil
+	// As `spawn reaper deploy` tags the bucket it creates: spawn:managed and
+	// spore-host:managed-by=spawn, which alone makes it spawn's (spawn#1658).
+	return &s3.GetBucketTaggingOutput{TagSet: []s3types.Tag{
+		{Key: aws.String("spawn:managed"), Value: aws.String("true")},
+		{Key: aws.String("spore-host:managed-by"), Value: aws.String("spawn")},
+	}}, nil
 }
 func (f *selfAWS) ListObjectsV2(context.Context, *s3.ListObjectsV2Input, ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
 	f.r("s3:ListObjectsV2")

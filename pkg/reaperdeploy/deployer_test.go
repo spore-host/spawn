@@ -16,6 +16,7 @@ import (
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	libtags "github.com/spore-host/libs/tags"
 )
 
 // --- fakes: record calls, return plausible shapes, touch no network -------------
@@ -288,9 +289,15 @@ type fakeS3 struct {
 	calls        []string
 	// objects the bucket holds, so a teardown test can model a repurposed bucket.
 	objects []string
-	// tagged reports spawn:managed=true. Separate from bucketExists so the
+	// tagged reports spawn:managed=true and spore-host:managed-by=spawn, as
+	// ensureBucket writes them. Separate from bucketExists so the
 	// untagged-bucket path (created before tagging existed) is representable.
-	tagged     bool
+	tagged bool
+	// legacyTagged, with tagged, reports spawn:managed=true alone, as a
+	// deploy before v0.168.0 wrote it (spawn#1658).
+	legacyTagged bool
+	// tagSet, when set, is the bucket's tags exactly, whatever tagged says.
+	tagSet     []s3types.Tag
 	taggingErr error
 	// headErr, when set, is HeadBucket's answer; listErr ListObjectsV2's.
 	headErr, listErr error
@@ -326,14 +333,19 @@ func (f *fakeS3) PutBucketTagging(context.Context, *s3.PutBucketTaggingInput, ..
 
 func (f *fakeS3) GetBucketTagging(context.Context, *s3.GetBucketTaggingInput, ...func(*s3.Options)) (*s3.GetBucketTaggingOutput, error) {
 	f.calls = append(f.calls, "GetBucketTagging")
+	if f.tagSet != nil {
+		return &s3.GetBucketTaggingOutput{TagSet: f.tagSet}, nil
+	}
 	if !f.tagged {
 		// S3 returns NoSuchTagSet for an untagged bucket; any error is treated as
 		// "cannot confirm", which is what the production path must do.
 		return nil, errors.New("NoSuchTagSet")
 	}
-	return &s3.GetBucketTaggingOutput{TagSet: []s3types.Tag{
-		{Key: awssdk.String("spawn:managed"), Value: awssdk.String("true")},
-	}}, nil
+	set := []s3types.Tag{{Key: awssdk.String("spawn:managed"), Value: awssdk.String("true")}}
+	if !f.legacyTagged {
+		set = append(set, s3types.Tag{Key: awssdk.String(libtags.ManagedBy), Value: awssdk.String("spawn")})
+	}
+	return &s3.GetBucketTaggingOutput{TagSet: set}, nil
 }
 
 func (f *fakeS3) ListObjectsV2(context.Context, *s3.ListObjectsV2Input, ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
@@ -733,6 +745,67 @@ func TestTeardownRefusesAnUntaggedBucket(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(s3F.calls, ","), "DeleteBucket") {
 		t.Error("DeleteBucket was called despite the refusal")
+	}
+}
+
+// spawn#1658: spawn:managed=true alone, as a deploy before v0.168.0 tagged
+// the bucket, is no claim of spawn's either. Teardown refuses it and names
+// both ways on: adopting it, and the override.
+func TestTeardownRefusesABucketTaggedSpawnManagedAlone(t *testing.T) {
+	s3F := &fakeS3{bucketExists: true, tagged: true, legacyTagged: true, objects: []string{"ttl-reaper/v1.zip"}}
+	d := newTestDeployer(&fakeIAM{}, &fakeLambda{}, &fakeEvents{}, s3F)
+
+	_, err := d.Teardown(context.Background(), TeardownOptions{Bucket: "spawn-reaper-artifacts-1-us-east-1"})
+	if err == nil {
+		t.Fatal("teardown deleted a bucket tagged spawn:managed alone; only spore-host:managed-by=spawn proves it spawn's")
+	}
+	for _, want := range []string{"not tagged spore-host:managed-by=spawn", "spawn footprint --adopt --only arn:aws:s3:::spawn-reaper-artifacts-1-us-east-1", "force-artifacts"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not say %q: %v", want, err)
+		}
+	}
+	if strings.Contains(strings.Join(s3F.calls, ","), "DeleteBucket") {
+		t.Error("DeleteBucket was called despite the refusal")
+	}
+}
+
+// adoptedBucketTags are the tags `spawn footprint --adopt` writes on an
+// artifact bucket a deploy made before v0.127.0, which had none: the
+// spore-host:* set and spore-host:adopted, and no spawn:managed.
+func adoptedBucketTags(extra ...string) []s3types.Tag {
+	kv := append([]string{libtags.ManagedBy, "spawn", libtags.Scope, "us-west-2", libtags.Schema, "1",
+		libtags.Created, "2026-10-05T00:00:00Z", "spore-host:adopted", "2026-12-30T00:00:00Z"}, extra...)
+	var out []s3types.Tag
+	for i := 0; i+1 < len(kv); i += 2 {
+		out = append(out, s3types.Tag{Key: awssdk.String(kv[i]), Value: awssdk.String(kv[i+1])})
+	}
+	return out
+}
+
+// spawn#1658: spore-host:managed-by=spawn is the proof, with or without
+// spawn:managed. A bucket `spawn footprint --adopt` tagged, which carries no
+// spawn:managed, is removed; one tagged spore-host:role=service, spore.host's
+// own live service, is refused whatever else it carries.
+func TestTeardownTakesAnAdoptedBucketAndRefusesAServiceOne(t *testing.T) {
+	const bucket = "spawn-reaper-artifacts-1-us-west-2"
+	s3F := &fakeS3{bucketExists: true, tagSet: adoptedBucketTags(), objects: []string{"ttl-reaper/v1.zip"}}
+	d := newTestDeployer(&fakeIAM{}, &fakeLambda{}, &fakeEvents{}, s3F)
+	if _, err := d.Teardown(context.Background(), TeardownOptions{Bucket: bucket}); err != nil {
+		t.Fatalf("teardown refused the adopted bucket: %v", err)
+	}
+	if !strings.Contains(strings.Join(s3F.calls, ","), "DeleteBucket") {
+		t.Error("the adopted bucket was not deleted")
+	}
+
+	s3F = &fakeS3{bucketExists: true, tagSet: adoptedBucketTags(libtags.Role, libtags.RoleService, "spawn:managed", "true"),
+		objects: []string{"ttl-reaper/v1.zip"}}
+	d = newTestDeployer(&fakeIAM{}, &fakeLambda{}, &fakeEvents{}, s3F)
+	_, err := d.Teardown(context.Background(), TeardownOptions{Bucket: bucket})
+	if err == nil || !strings.Contains(err.Error(), "spawn footprint --adopt --only arn:aws:s3:::"+bucket) {
+		t.Fatalf("teardown of a role=service bucket: %v, want a refusal with the adopt hint", err)
+	}
+	if strings.Contains(strings.Join(s3F.calls, ","), "DeleteBucket") {
+		t.Error("DeleteBucket was called on a role=service bucket")
 	}
 }
 

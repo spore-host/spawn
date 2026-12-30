@@ -43,8 +43,9 @@ spawn's teardown registers, it is not spore.host's own service
 the two permanent account-setup policies (spawn-instance-boundary and
 spawn-user-lifecycle, which only 'spawn setup-account --remove' removes), and
 not user data. A resource that only spawn's
-name or the old spawn:managed tag matched (ownership legacy-name), and anything
-another tool owns (calque, lagotto), is never deleted. Anything in use (a live
+name or the old spawn:managed tag matched (ownership foreign since spawn#1658;
+'spawn footprint --adopt' tags a reviewed one), and anything another tool owns
+(calque, lagotto), is never deleted. Anything in use (a live
 instance, an instance profile on one, a security group on a network interface,
 a pool with workers, a policy attached to anything teardown does not remove
 first) is refused, and what it depends on is skipped: both are left for now,

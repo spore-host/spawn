@@ -854,6 +854,7 @@ func IsAccessDenied(err error) bool
 func IsCapacityErrorCode(code string) bool
 func IsImageProvenanceTagKey(key string) bool
 func IsKeptByTag(r ManagedResource) bool
+func IsLaunchAddress(r ManagedResource) bool
 func IsLikelyOrphan(r ManagedResource, hasRunningInstance bool) bool
 func IsNestedSpawnRole(roleName string) bool
 func IsOrphanedSpawnAddress(r ManagedResource) bool
@@ -882,7 +883,9 @@ func NewDisplayPrice(price float64, origin truffleaws.PriceOrigin) DisplayPrice
 func NewLastLaunchStampIAM(cfg aws.Config) LastLaunchStampAPI
 func NewLaunchSettings(lc LaunchConfig, rootDeviceName string, amiMinGiB int32) LaunchSettings
 func NewSweepRoleIAM(cfg aws.Config) SweepRoleIAM
+func OtherTool(r ManagedResource) (libtags.Tool, bool)
 func OtherToolsIAM(r ManagedResource) (libtags.Tool, bool)
+func OwnedBySpawn(r ManagedResource) bool
 func PlacementGroupAvailableWait() time.Duration
 func PlanAccountRemoval(ctx context.Context, api AccountSetupAPI, account string, offboard bool) (*AccountRemovalPlan, error)
 func PostLaunchTagKeys() []string

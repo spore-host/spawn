@@ -1,12 +1,13 @@
 // Package footprintadopt is `spawn footprint --adopt` (spawn#1811, part of the
-// leave-no-trace epic spore-host/spore-host#752): it tags the legacy
-// name-only rows of spawn's footprint, after a person has reviewed them, so
-// that spawn's teardown can manage them. It is the prerequisite for retiring
-// name-only matching (spawn#1658).
+// leave-no-trace epic spore-host/spore-host#752): it tags the rows of spawn's
+// footprint that only spawn's name or the old spawn:managed tag matched,
+// after a person has reviewed them, so that spawn's teardown can manage them.
 //
-// The footprint reports a resource that only spawn's name or the old
-// spawn:managed tag matched as ownership legacy-name, and never deletes it.
-// Adopting it writes the spore-host:* tags spawn writes on what it creates
+// Only spore-host:managed-by=spawn makes a resource spawn's (spawn#1658): the
+// footprint reports a resource that only spawn's name or the old
+// spawn:managed tag matched as ownership foreign, and never deletes it. A
+// spawn from before spawn#1652 made such resources, and so can anyone else.
+// Adopting one writes the spore-host:* tags spawn writes on what it creates
 // now, so the footprint reads it as spawn's (ownership tagged) from then on.
 //
 // # Human-only
@@ -29,8 +30,15 @@
 //
 // # What is adopted
 //
-// A row is a candidate when its ownership is legacy-name and its class is
-// residue or litter: spawn's own machinery, or what it left. Never adopted:
+// A row is a candidate when its ownership is foreign, it carries no
+// spore-host:managed-by and no other tool's claim, it has one of the names
+// spawn registers for its type in the account (footprintspawn.HasSpawnName:
+// a name spawn's teardown may delete, or the self-hosted reaper's artifact
+// bucket under its default name), and its class is residue or litter:
+// spawn's own machinery, or what it left. A row found by a broader name
+// prefix (spore-*, spawn* with a name spawn does not register, a fixed
+// control-plane name) is not a candidate: such a name is no claim of
+// spawn's. Never adopted:
 //
 //   - user-data (AMIs, snapshots, key pairs, Elastic IPs, results buckets):
 //     these stay human-only;
@@ -40,7 +48,8 @@
 //   - anything tagged spore-host:role=service, spore.host's own service;
 //   - anything another tool claims: spore-host:managed-by naming another
 //     tool, or another tool's legacy tag, lagotto:managed or
-//     calque:managed=true (sporetags.ClaimedByOther);
+//     calque:managed=true (sporetags.ClaimedByOther), or a name of another
+//     tool's (calque-*, lagotto-*, truffle-*);
 //   - anything that carries spore-host:managed-by already, or
 //     spore-host:permanent=true;
 //   - a type adopt cannot tag (Refused), or has no tagger for.
@@ -151,7 +160,22 @@ var Refused = map[string]string{
 		"there is nothing to adopt",
 	fs.TypeImage:    "an AMI is the user's: adopt never tags user data",
 	fs.TypeSnapshot: "a snapshot is the user's: adopt never tags user data",
+	// spawn#1658: types spawn registers no names for (footprintspawn.Patterns),
+	// so spawn's teardown never deletes one. Adopting one would change its
+	// ownership and nothing else.
+	fs.TypeSpotRequest: noSpawnNames,
+	fs.TypeTopic:       noSpawnNames,
+	fs.TypeFunction:    noSpawnNames + "; a self-hosted reaper's are tagged by redeploying it ('spawn reaper deploy')",
+	fs.TypeLogGroup:    noSpawnNames + "; a self-hosted reaper's are tagged by redeploying it ('spawn reaper deploy')",
+	fs.TypeTable:       noSpawnNames,
+	fs.TypeEventBus:    noSpawnNames,
+	fs.TypeRule:        noSpawnNames + "; a self-hosted reaper's are tagged by redeploying it ('spawn reaper deploy')",
+	fs.TypeFileSystem:  noSpawnNames,
 }
+
+// noSpawnNames is why adopt refuses a type spawn registers no names for.
+const noSpawnNames = "spawn registers no names for this type, so its teardown never deletes one: adopting it would change its " +
+	"ownership and nothing else, and its name alone is no claim of spawn's (spawn#1658); keep or delete it by hand"
 
 // Options configures Run.
 type Options struct {
@@ -190,10 +214,14 @@ func claimed(t map[string]string) string {
 	return ""
 }
 
-// Candidate reports whether the footprint row r is one adopt tags: when it is,
-// why (its ownership, class and the footprint's reason); when not, why not.
-// It reads only the row; Run re-reads a candidate before tagging it.
-func Candidate(r footprint.Resource) (bool, string) {
+// Candidate reports whether the footprint row r of account is one adopt
+// tags: when it is, why (its class and the footprint's reason); when not, why
+// not. It reads only the row (and Refused, for its type); Run re-reads a
+// candidate before tagging it.
+//
+// A row a spawn from before spawn#1658 reported as legacy-name (in a plan
+// file, say) is judged as the foreign row it is now.
+func Candidate(r footprint.Resource, account string) (bool, string) {
 	switch {
 	case footprint.IsBoundary(r):
 		return false, "the account's permissions boundary (spore-host/spawn-instance-boundary): permanent account setup, never adopted"
@@ -203,11 +231,21 @@ func Candidate(r footprint.Resource) (bool, string) {
 	if why := claimed(r.Tags); why != "" {
 		return false, why
 	}
-	if r.Ownership != footprint.OwnershipLegacyName {
-		if t, ok := fs.ForeignByName(r.Name); ok {
-			return false, fmt.Sprintf("%s's, by its name: another tool's, which adopt never tags", t)
-		}
-		return false, fmt.Sprintf("ownership %s: only legacy-name rows are adopted", r.Ownership)
+	if t, ok := fs.ForeignByName(r.Name); ok {
+		return false, fmt.Sprintf("%s's, by its name: another tool's, which adopt never tags", t)
+	}
+	if r.Ownership == footprint.OwnershipTagged {
+		// Not reachable from spawn's own footprint (claimed refuses
+		// managed-by first), but a row is judged as given.
+		return false, "ownership tagged: spawn's already"
+	}
+	if refused, no := Refused[r.Type]; no {
+		return false, refused
+	}
+	if !fs.HasSpawnName(r, account) {
+		return false, fmt.Sprintf("its name %q is not one spawn registers for %s: found by a broader name or by the legacy "+
+			"spawn:managed tag alone, which is no claim of spawn's (spawn#1658); adopt tags only a name spawn's teardown may "+
+			"delete, or the self-hosted reaper's default-named artifact bucket", r.Name, r.Type)
 	}
 	because := ""
 	if cr := fs.ClassReason(r); cr != "" {
@@ -222,19 +260,16 @@ func Candidate(r footprint.Resource) (bool, string) {
 	default:
 		return false, fmt.Sprintf("%s: adopt tags only residue and litter%s", r.Class, because)
 	}
-	return true, fmt.Sprintf("legacy-name %s%s", r.Class, because)
+	return true, fmt.Sprintf("spawn's name, no %s: %s%s", tags.ManagedBy, r.Class, because)
 }
 
-// Eligible reports whether adopt tags the row r with taggers: a Candidate,
-// of a type adopt does not refuse and has a tagger for. When it is, why (as
-// Candidate); when not, why not.
-func Eligible(r footprint.Resource, taggers ByType) (bool, string) {
-	ok, why := Candidate(r)
+// Eligible reports whether adopt tags the row r of account with taggers: a
+// Candidate (which is never of a type adopt refuses) that taggers has a
+// tagger for. When it is, why (as Candidate); when not, why not.
+func Eligible(r footprint.Resource, account string, taggers ByType) (bool, string) {
+	ok, why := Candidate(r, account)
 	if !ok {
 		return false, why
-	}
-	if refused, no := Refused[r.Type]; no {
-		return false, refused
 	}
 	if _, has := taggers[r.Type]; !has {
 		return false, "adopt does not tag " + r.Type + ": tag it by hand once you have reviewed it"
@@ -290,7 +325,7 @@ var ErrApplyNeedsOnly = errors.New("--adopt --yes refused, and nothing was read 
 // values that name no candidate. A value names a row by Matches; it selects
 // it when that row is Eligible and no other eligible row matches it too (a
 // name two regions share is ambiguous: its ARN picks one).
-func selectRows(rows []footprint.Resource, taggers ByType, only []string) (map[int]bool, []NotCandidate) {
+func selectRows(rows []footprint.Resource, account string, taggers ByType, only []string) (map[int]bool, []NotCandidate) {
 	picked := map[int]bool{}
 	var misses []NotCandidate
 	for _, v := range only {
@@ -299,7 +334,7 @@ func selectRows(rows []footprint.Resource, taggers ByType, only []string) (map[i
 			if !Matches(r, v) {
 				continue
 			}
-			if ok, _ := Eligible(r, taggers); ok {
+			if ok, _ := Eligible(r, account, taggers); ok {
 				hits = append(hits, i)
 			} else {
 				others = append(others, i)
@@ -321,7 +356,7 @@ func selectRows(rows []footprint.Resource, taggers ByType, only []string) (map[i
 		default:
 			why := make([]string, 0, len(others))
 			for _, i := range others {
-				_, w := Eligible(rows[i], taggers)
+				_, w := Eligible(rows[i], account, taggers)
 				why = append(why, fmt.Sprintf("%s %s in %s: %s", rows[i].Type, rows[i].Name, rows[i].Region, w))
 			}
 			misses = append(misses, NotCandidate{Value: v, Reason: strings.Join(why, "; ")})
@@ -377,7 +412,7 @@ func Run(ctx context.Context, rep *footprint.Report, taggers ByType, opts Option
 	var res Result
 	var picked map[int]bool
 	if len(only) > 0 {
-		picked, res.NotCandidates = selectRows(rep.Resources, taggers, only)
+		picked, res.NotCandidates = selectRows(rep.Resources, rep.Account, taggers, only)
 		if opts.Apply && len(res.NotCandidates) > 0 {
 			return res, fmt.Errorf("--adopt --yes refused, and nothing was read or tagged: %d --only value(s) name no row "+
 				"adopt tags; run the dry run, and name only the rows under \"Would adopt\"", len(res.NotCandidates))
@@ -393,14 +428,14 @@ func Run(ctx context.Context, rep *footprint.Report, taggers ByType, opts Option
 			res.Actions = append(res.Actions, Action{Resource: r, Outcome: OutcomeNotSelected, Reason: "not named by --only"})
 			continue
 		}
-		res.Actions = append(res.Actions, adopt(ctx, r, taggers, opts, now))
+		res.Actions = append(res.Actions, adopt(ctx, r, rep.Account, taggers, opts, now))
 	}
 	return res, nil
 }
 
-func adopt(ctx context.Context, r footprint.Resource, taggers ByType, opts Options, now time.Time) Action {
+func adopt(ctx context.Context, r footprint.Resource, account string, taggers ByType, opts Options, now time.Time) Action {
 	a := Action{Resource: r, Outcome: OutcomeSkipped}
-	ok, why := Eligible(r, taggers)
+	ok, why := Eligible(r, account, taggers)
 	if !ok {
 		a.Reason = why
 		return a

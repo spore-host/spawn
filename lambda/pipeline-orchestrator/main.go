@@ -1095,6 +1095,14 @@ func launchStageInstance(ctx context.Context, ec2Client runInstancesAPI, state *
 	return instanceInfo, nil
 }
 
+// stageTagSpecifications tags a stage's instance and its volumes with tags.
+func stageTagSpecifications(tags []ec2types.Tag) []ec2types.TagSpecification {
+	return []ec2types.TagSpecification{
+		{ResourceType: ec2types.ResourceTypeInstance, Tags: tags},
+		{ResourceType: ec2types.ResourceTypeVolume, Tags: tags},
+	}
+}
+
 // buildStageRunInstancesInput is the RunInstances request for one stage
 // instance.
 func buildStageRunInstancesInput(state *pipeline.PipelineState, stageDef *pipeline.Stage, stageState *pipeline.StageState, index int, amiID, userData string, now time.Time) *ec2.RunInstancesInput {
@@ -1114,12 +1122,10 @@ func buildStageRunInstancesInput(state *pipeline.PipelineState, stageDef *pipeli
 		InstanceInitiatedShutdownBehavior: ec2types.ShutdownBehaviorTerminate,
 		// IMDSv2 with hop limit 1, as on every spawn launch (#1588).
 		MetadataOptions: spawnaws.IMDSMetadataOptions(0),
-		TagSpecifications: []ec2types.TagSpecification{
-			{
-				ResourceType: ec2types.ResourceTypeInstance,
-				Tags:         stageInstanceTags(state, stageDef, stageState, index, now),
-			},
-		},
+		// The instance and its volumes, as a foreground launch tags them: a
+		// stage's volumes carried no tag at all, so one an AMI keeps after
+		// termination was no resource of spawn's (spawn#1658).
+		TagSpecifications: stageTagSpecifications(stageInstanceTags(state, stageDef, stageState, index, now)),
 	}
 
 	// Add spot if specified

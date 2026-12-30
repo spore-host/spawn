@@ -52,7 +52,9 @@ import (
 // spawn-reaper-teardown-invoke (made at deploy), delete the function at +2m,
 // empty the role at +4m and delete it at +5m (kept while another region's
 // reaper shares it), and delete the log group at +15m; the reaper itself
-// empties and deletes the artifact bucket (only when tagged spawn:managed)
+// empties and deletes the artifact bucket (only when tagged
+// spore-host:managed-by=spawn and not role=service: spawn:managed alone is
+// no claim, spawn#1658)
 // and, last, its rules, their targets and its invoke permissions.
 //
 // REPORT MODE ONLY. Every step is logged as

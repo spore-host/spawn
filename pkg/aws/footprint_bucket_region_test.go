@@ -186,7 +186,7 @@ func footprintOf(t *testing.T, w *s3World) (*footprint.Report, []FootprintGap, m
 // and so does every other: the footprint sends ListBuckets a parameter
 // (S3 names no bucket's region without one) and reads every page. The
 // self-hosted reaper's default-named artifact bucket, untagged, is then
-// legacy-name residue, which `spawn footprint --adopt` takes; a results
+// foreign residue (spawn#1658), which `spawn footprint --adopt` takes; a results
 // bucket's emptiness is checked in its region, and every bucket call goes
 // there. Nothing needed HeadBucket.
 func TestFootprintListsEveryBucketWithItsRegion(t *testing.T) {
@@ -219,16 +219,16 @@ func TestFootprintListsEveryBucketWithItsRegion(t *testing.T) {
 		t.Error("a bucket named like no spore.host resource was listed")
 	}
 
-	r := wantRes(t, by, fs.TypeBucket+" "+reaper, footprint.OwnershipLegacyName, footprint.ClassResidue, false)
+	r := wantRes(t, by, fs.TypeBucket+" "+reaper, footprint.OwnershipForeign, footprint.ClassResidue, false)
 	if !strings.Contains(r.Reason, "reaper's artifact bucket") {
 		t.Errorf("the reaper's bucket: %s", r.Reason)
 	}
-	r = wantRes(t, by, fs.TypeBucket+" spore-bench", footprint.OwnershipLegacyName, footprint.ClassUserData, false)
+	r = wantRes(t, by, fs.TypeBucket+" spore-bench", footprint.OwnershipForeign, footprint.ClassUserData, false)
 	if !strings.Contains(r.Reason, "may hold the user's data") {
 		t.Errorf("spore-bench: %s", r.Reason)
 	}
-	// Empty, checked in us-west-2: litter, and legacy-name, so not deleted.
-	wantRes(t, by, fs.TypeBucket+" "+results, footprint.OwnershipLegacyName, footprint.ClassLitter, false)
+	// Empty, checked in us-west-2: litter, and foreign, so not deleted.
+	wantRes(t, by, fs.TypeBucket+" "+results, footprint.OwnershipForeign, footprint.ClassLitter, false)
 
 	for _, op := range []string{"GetBucketTagging", "ListObjectVersions", "ListMultipartUploads"} {
 		for _, c := range w.called(op) {
@@ -274,15 +274,15 @@ func TestFootprintAsksHeadBucketForARegionTheListingLeftOut(t *testing.T) {
 		t.Fatalf("gaps: %+v; a bucket whose region is unknown is kept, and keeps nothing", gaps)
 	}
 
-	r := wantRes(t, by, fs.TypeBucket+" "+reaper, footprint.OwnershipLegacyName, footprint.ClassResidue, false)
+	r := wantRes(t, by, fs.TypeBucket+" "+reaper, footprint.OwnershipForeign, footprint.ClassResidue, false)
 	if r.Region != "us-west-2" {
 		t.Errorf("the reaper's bucket: region %q, want HeadBucket's us-west-2", r.Region)
 	}
-	r = wantRes(t, by, fs.TypeBucket+" spore-bench", footprint.OwnershipLegacyName, footprint.ClassUserData, false)
+	r = wantRes(t, by, fs.TypeBucket+" spore-bench", footprint.OwnershipForeign, footprint.ClassUserData, false)
 	if r.Region != "eu-west-1" || !strings.Contains(r.Reason, "may hold the user's data") {
 		t.Errorf("spore-bench: region %q (%s), want the 301's eu-west-1", r.Region, r.Reason)
 	}
-	r = wantRes(t, by, fs.TypeBucket+" spore-gone", footprint.OwnershipLegacyName, footprint.ClassUserData, false)
+	r = wantRes(t, by, fs.TypeBucket+" spore-gone", footprint.OwnershipForeign, footprint.ClassUserData, false)
 	if r.Region != fs.RegionGlobal {
 		t.Errorf("spore-gone: region %q, want %s", r.Region, fs.RegionGlobal)
 	}

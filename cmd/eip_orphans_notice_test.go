@@ -25,6 +25,9 @@ type fakeEIPAddr struct {
 	alloc, instanceTag, owner string
 	assocInstance             string // non-empty: associated with this instance
 	userOwned                 bool   // spawn:managed only, no instance tag
+	// legacy: a launch address a spawn before v0.168.0 tagged, with no
+	// spore-host:managed-by=spawn: not spawn's (spawn#1658).
+	legacy bool
 }
 
 // fakeEIPEC2 is a loopback EC2 + STS: DescribeAddresses from addrs,
@@ -71,6 +74,9 @@ func (f *fakeEIPEC2) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			if !a.userOwned {
 				b.WriteString("<item><key>spawn:instance-id</key><value>" + a.instanceTag + "</value></item>")
 				b.WriteString("<item><key>spawn:purpose</key><value>efa-public-ip</value></item>")
+				if !a.legacy {
+					b.WriteString("<item><key>spore-host:managed-by</key><value>spawn</value></item>")
+				}
 			}
 			if a.owner != "" {
 				b.WriteString("<item><key>spawn:iam-user</key><value>" + a.owner + "</value></item>")
@@ -173,6 +179,7 @@ func orphanFixture() *fakeEIPEC2 {
 			{alloc: "eipalloc-user", userOwned: true},
 			{alloc: "eipalloc-running", instanceTag: "i-run", owner: fakeCallerARN},
 			{alloc: "eipalloc-stopped", instanceTag: "i-stop", owner: fakeCallerARN},
+			{alloc: "eipalloc-legacy", instanceTag: "i-gone", owner: fakeCallerARN, legacy: true},
 		},
 		states: map[string]string{"i-term": "terminated", "i-live": "running", "i-run": "running", "i-stop": "stopped"},
 		listed: map[string]string{"i-stop": "stopped"},
@@ -188,7 +195,7 @@ func assertOrphanWarning(t *testing.T, stderr string) []string {
 	if !strings.Contains(stderr, "2 orphaned spawn Elastic IP(s) in us-west-2: eipalloc-gone, eipalloc-terminated") {
 		t.Fatalf("no warning naming exactly the two orphans in us-west-2; stderr:\n%s", stderr)
 	}
-	for _, notOrphan := range []string{"eipalloc-associated", "eipalloc-user", "eipalloc-running", "eipalloc-stopped"} {
+	for _, notOrphan := range []string{"eipalloc-associated", "eipalloc-user", "eipalloc-running", "eipalloc-stopped", "eipalloc-legacy"} {
 		if strings.Contains(stderr, notOrphan) {
 			t.Errorf("warning names %s, which is not an orphan", notOrphan)
 		}

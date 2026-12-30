@@ -8,48 +8,32 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	cwlogs "github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
-	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
-	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
-	ebtypes "github.com/aws/aws-sdk-go-v2/service/eventbridge/types"
-	"github.com/aws/aws-sdk-go-v2/service/fsx"
-	fsxtypes "github.com/aws/aws-sdk-go-v2/service/fsx/types"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
-	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/sns"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/smithy-go"
 	"github.com/spore-host/libs/footprint"
-	"github.com/spore-host/libs/tags/dynamodbtags"
 	"github.com/spore-host/libs/tags/ec2tags"
 	"github.com/spore-host/libs/tags/iamtags"
 	"github.com/spore-host/libs/tags/s3tags"
-	"github.com/spore-host/libs/tags/snstags"
 
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
 )
 
 // New returns adopt's taggers over cfg's credentials, for account: one per
-// type that can be a legacy-name residue or litter row of spawn's footprint
-// and that takes tags. Each re-reads with the type's own describe or
-// list-tags call and writes with its own tag call:
+// type a candidate can be (a type footprintspawn.Patterns registers names
+// for, spawn#1658) that takes tags. Each re-reads with the type's own
+// describe or list-tags call and writes with its own tag call:
 //
 //	AWS::EC2::Volume, SecurityGroup, KeyPair,     the type's Describe*;
-//	PlacementGroup, EIP, SpotInstanceRequest      ec2:CreateTags
+//	PlacementGroup, EIP                           ec2:CreateTags
 //	AWS::IAM::Role                                GetRole; TagRole
 //	AWS::IAM::InstanceProfile                     GetInstanceProfile; TagInstanceProfile
 //	AWS::IAM::ManagedPolicy                       GetPolicy; TagPolicy
 //	AWS::S3::Bucket                               GetBucketTagging; PutBucketTagging,
 //	                                              the bucket's tags and the new ones
 //	AWS::SQS::Queue                               GetQueueUrl, ListQueueTags; TagQueue
-//	AWS::SNS::Topic                               ListTagsForResource; TagResource
-//	AWS::Lambda::Function                         ListTags; TagResource
-//	AWS::Logs::LogGroup                           ListTagsForResource; TagResource
-//	AWS::DynamoDB::Table                          ListTagsOfResource; TagResource
-//	AWS::Events::EventBus, Rule                   ListTagsForResource; TagResource
-//	AWS::FSx::FileSystem                          DescribeFileSystems; TagResource
 //
 // The types in Refused have none.
 func New(cfg aws.Config, account string) ByType {
@@ -63,19 +47,11 @@ func New(cfg aws.Config, account string) ByType {
 		fs.TypeKeyPair:         ec(c.readKeyPair),
 		fs.TypePlacementGroup:  ec(c.readPlacementGroup),
 		fs.TypeEIP:             ec(c.readEIP),
-		fs.TypeSpotRequest:     ec(c.readSpotRequest),
 		fs.TypeRole:            typed{read: c.readRole, write: c.writeRole},
 		fs.TypeInstanceProfile: typed{read: c.readProfile, write: c.writeProfile},
 		fs.TypeManagedPolicy:   typed{read: c.readPolicy, write: c.writePolicy},
 		fs.TypeBucket:          typed{read: c.readBucket, write: c.writeBucket},
 		fs.TypeQueue:           typed{read: c.readQueue, write: c.writeQueue},
-		fs.TypeTopic:           typed{read: c.readTopic, write: c.writeTopic},
-		fs.TypeFunction:        typed{read: c.readFunction, write: c.writeFunction},
-		fs.TypeLogGroup:        typed{read: c.readLogGroup, write: c.writeLogGroup},
-		fs.TypeTable:           typed{read: c.readTable, write: c.writeTable},
-		fs.TypeEventBus:        typed{read: c.readEvents, write: c.writeEvents},
-		fs.TypeRule:            typed{read: c.readEvents, write: c.writeEvents},
-		fs.TypeFileSystem:      typed{read: c.readFileSystem, write: c.writeFileSystem},
 	}
 }
 
@@ -208,20 +184,6 @@ func (c *clients) readEIP(ctx context.Context, r footprint.Resource) (Live, erro
 	}
 	a := out.Addresses[0]
 	return Live{Tags: ec2tags.ToMap(a.Tags), handle: aws.ToString(a.AllocationId)}, nil
-}
-
-func (c *clients) readSpotRequest(ctx context.Context, r footprint.Resource) (Live, error) {
-	out, err := c.ec2(r).DescribeSpotInstanceRequests(ctx, &ec2.DescribeSpotInstanceRequestsInput{SpotInstanceRequestIds: []string{idOf(r.ARN)}})
-	switch {
-	case hasCode(err, "InvalidSpotInstanceRequestID.NotFound"):
-		return gone, nil
-	case err != nil:
-		return Live{}, err
-	case len(out.SpotInstanceRequests) == 0:
-		return gone, nil
-	}
-	s := out.SpotInstanceRequests[0]
-	return Live{Tags: ec2tags.ToMap(s.Tags), Created: timeOf(s.CreateTime), handle: aws.ToString(s.SpotInstanceRequestId)}, nil
 }
 
 // writeEC2 is every EC2 type's write: CreateTags on the id the re-read
@@ -382,153 +344,5 @@ func (c *clients) readQueue(ctx context.Context, r footprint.Resource) (Live, er
 
 func (c *clients) writeQueue(ctx context.Context, r footprint.Resource, live Live, add map[string]string) error {
 	_, err := sqs.NewFromConfig(c.regional(r)).TagQueue(ctx, &sqs.TagQueueInput{QueueUrl: aws.String(live.handle), Tags: add})
-	return err
-}
-
-// --- SNS ---------------------------------------------------------------------
-
-func (c *clients) readTopic(ctx context.Context, r footprint.Resource) (Live, error) {
-	out, err := sns.NewFromConfig(c.regional(r)).ListTagsForResource(ctx, &sns.ListTagsForResourceInput{ResourceArn: aws.String(r.ARN)})
-	switch {
-	case hasCode(err, "NotFound", "ResourceNotFound"):
-		return gone, nil
-	case err != nil:
-		return Live{}, err
-	}
-	return Live{Tags: snstags.ToMap(out.Tags)}, nil
-}
-
-func (c *clients) writeTopic(ctx context.Context, r footprint.Resource, _ Live, add map[string]string) error {
-	_, err := sns.NewFromConfig(c.regional(r)).TagResource(ctx, &sns.TagResourceInput{ResourceArn: aws.String(r.ARN), Tags: snstags.FromMap(add)})
-	return err
-}
-
-// --- Lambda ------------------------------------------------------------------
-
-func (c *clients) readFunction(ctx context.Context, r footprint.Resource) (Live, error) {
-	out, err := lambda.NewFromConfig(c.regional(r)).ListTags(ctx, &lambda.ListTagsInput{Resource: aws.String(r.ARN)})
-	switch {
-	case hasCode(err, "ResourceNotFoundException"):
-		return gone, nil
-	case err != nil:
-		return Live{}, err
-	}
-	t := out.Tags
-	if t == nil {
-		t = map[string]string{}
-	}
-	return Live{Tags: t}, nil
-}
-
-func (c *clients) writeFunction(ctx context.Context, r footprint.Resource, _ Live, add map[string]string) error {
-	_, err := lambda.NewFromConfig(c.regional(r)).TagResource(ctx, &lambda.TagResourceInput{Resource: aws.String(r.ARN), Tags: add})
-	return err
-}
-
-// --- CloudWatch Logs ---------------------------------------------------------
-
-func (c *clients) readLogGroup(ctx context.Context, r footprint.Resource) (Live, error) {
-	out, err := cwlogs.NewFromConfig(c.regional(r)).ListTagsForResource(ctx, &cwlogs.ListTagsForResourceInput{ResourceArn: aws.String(r.ARN)})
-	switch {
-	case hasCode(err, "ResourceNotFoundException"):
-		return gone, nil
-	case err != nil:
-		return Live{}, err
-	}
-	t := out.Tags
-	if t == nil {
-		t = map[string]string{}
-	}
-	return Live{Tags: t}, nil
-}
-
-func (c *clients) writeLogGroup(ctx context.Context, r footprint.Resource, _ Live, add map[string]string) error {
-	_, err := cwlogs.NewFromConfig(c.regional(r)).TagResource(ctx, &cwlogs.TagResourceInput{ResourceArn: aws.String(r.ARN), Tags: add})
-	return err
-}
-
-// --- DynamoDB ----------------------------------------------------------------
-
-func (c *clients) readTable(ctx context.Context, r footprint.Resource) (Live, error) {
-	db := dynamodb.NewFromConfig(c.regional(r))
-	t := map[string]string{}
-	in := &dynamodb.ListTagsOfResourceInput{ResourceArn: aws.String(r.ARN)}
-	for {
-		out, err := db.ListTagsOfResource(ctx, in)
-		switch {
-		case hasCode(err, "ResourceNotFoundException"):
-			return gone, nil
-		case err != nil:
-			return Live{}, err
-		}
-		for k, v := range dynamodbtags.ToMap(out.Tags) {
-			t[k] = v
-		}
-		if aws.ToString(out.NextToken) == "" {
-			return Live{Tags: t}, nil
-		}
-		in = &dynamodb.ListTagsOfResourceInput{ResourceArn: aws.String(r.ARN), NextToken: out.NextToken}
-	}
-}
-
-func (c *clients) writeTable(ctx context.Context, r footprint.Resource, _ Live, add map[string]string) error {
-	_, err := dynamodb.NewFromConfig(c.regional(r)).TagResource(ctx, &dynamodb.TagResourceInput{ResourceArn: aws.String(r.ARN),
-		Tags: dynamodbtags.FromMap(add)})
-	return err
-}
-
-// --- EventBridge -------------------------------------------------------------
-
-// readEvents reads an event bus's or a rule's tags.
-func (c *clients) readEvents(ctx context.Context, r footprint.Resource) (Live, error) {
-	out, err := eventbridge.NewFromConfig(c.regional(r)).ListTagsForResource(ctx, &eventbridge.ListTagsForResourceInput{ResourceARN: aws.String(r.ARN)})
-	switch {
-	case hasCode(err, "ResourceNotFoundException"):
-		return gone, nil
-	case err != nil:
-		return Live{}, err
-	}
-	t := make(map[string]string, len(out.Tags))
-	for _, tg := range out.Tags {
-		t[aws.ToString(tg.Key)] = aws.ToString(tg.Value)
-	}
-	return Live{Tags: t}, nil
-}
-
-func (c *clients) writeEvents(ctx context.Context, r footprint.Resource, _ Live, add map[string]string) error {
-	ts := make([]ebtypes.Tag, 0, len(add))
-	for _, k := range sortedKeys(add) {
-		ts = append(ts, ebtypes.Tag{Key: aws.String(k), Value: aws.String(add[k])})
-	}
-	_, err := eventbridge.NewFromConfig(c.regional(r)).TagResource(ctx, &eventbridge.TagResourceInput{ResourceARN: aws.String(r.ARN), Tags: ts})
-	return err
-}
-
-// --- FSx ---------------------------------------------------------------------
-
-func (c *clients) readFileSystem(ctx context.Context, r footprint.Resource) (Live, error) {
-	out, err := fsx.NewFromConfig(c.regional(r)).DescribeFileSystems(ctx, &fsx.DescribeFileSystemsInput{FileSystemIds: []string{idOf(r.ARN)}})
-	switch {
-	case hasCode(err, "FileSystemNotFound"):
-		return gone, nil
-	case err != nil:
-		return Live{}, err
-	case len(out.FileSystems) == 0:
-		return gone, nil
-	}
-	f := out.FileSystems[0]
-	t := make(map[string]string, len(f.Tags))
-	for _, tg := range f.Tags {
-		t[aws.ToString(tg.Key)] = aws.ToString(tg.Value)
-	}
-	return Live{Tags: t, Created: timeOf(f.CreationTime)}, nil
-}
-
-func (c *clients) writeFileSystem(ctx context.Context, r footprint.Resource, _ Live, add map[string]string) error {
-	ts := make([]fsxtypes.Tag, 0, len(add))
-	for _, k := range sortedKeys(add) {
-		ts = append(ts, fsxtypes.Tag{Key: aws.String(k), Value: aws.String(add[k])})
-	}
-	_, err := fsx.NewFromConfig(c.regional(r)).TagResource(ctx, &fsx.TagResourceInput{ResourceARN: aws.String(r.ARN), Tags: ts})
 	return err
 }

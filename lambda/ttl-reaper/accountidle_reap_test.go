@@ -181,7 +181,8 @@ func TestAccountIdleReapDeletesInOrderAndFinishes(t *testing.T) {
 
 // What every teardown keeps is never re-read nor deleted in reap mode, and
 // keeping it does not hold the lease: the boundary, spawn-user-lifecycle,
-// permanent=true, role=service, a stack's, a legacy name, another tool's,
+// permanent=true, role=service, a stack's, spawn:managed only (foreign since
+// spawn#1658), another tool's,
 // AMIs, snapshots, a results bucket that holds objects, and what such a
 // resource still depends on.
 func TestAccountIdleReapNeverDeletesWhatEveryTeardownKeeps(t *testing.T) {

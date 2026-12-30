@@ -866,7 +866,9 @@ func (d *deleter) describeEIP(ctx context.Context, r footprint.Resource) (footpr
 	live := footprint.Resource{Tags: tags}
 	s := seen{mr: mr}
 	switch {
-	case !spawnaws.IsSpawnAllocatedAddress(mr):
+	case !spawnaws.IsLaunchAddress(mr):
+		// Classed as the footprint classes it; whose it is, the ownership
+		// re-check says (spawn#1658), and deleteEIP releases only spawn's.
 		live.Class = footprint.ClassUserData
 	case mr.AssociationID != "":
 		s.inUse = "associated with " + aws.ToString(a.InstanceId)

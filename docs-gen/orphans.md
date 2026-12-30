@@ -1,7 +1,13 @@
 ## `spawn orphans`
 
-Report spawn-managed resources that appear orphaned — present but with no
-running instance using them:
+Report spawn's resources that appear orphaned — present but with no
+running instance using them. Only a resource tagged
+spore-host:managed-by=spawn is spawn's; one found by the legacy
+spawn:managed=true tag alone (made by a spawn before v0.168.0) is counted,
+not judged: review it in 'spawn footprint', where 'spawn footprint --adopt'
+tags it spawn's. Another tool's (its spore-host:managed-by names calque or
+lagotto) is never reported, though a running instance of its keeps the
+shared infrastructure in use. Orphans are:
 
   - EBS volumes in the 'available' state
   - security groups not attached to any instance

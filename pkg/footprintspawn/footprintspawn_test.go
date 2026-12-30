@@ -26,7 +26,10 @@ func finished(r footprint.Resource, f Facts) footprint.Resource {
 	return r
 }
 
-// One test per ownership value, from the issue's rules.
+// One test per ownership value, from the issue's rules. Only
+// spore-host:managed-by=spawn makes a resource spawn's (spawn#1658): a name,
+// and spawn's legacy spawn:managed and spawn:created-by tags, do not, and
+// nothing is legacy-name any more.
 func TestOwnership(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -34,8 +37,15 @@ func TestOwnership(t *testing.T) {
 		want footprint.Ownership
 	}{
 		{"spawn-instance-abc", spawnTags(), footprint.OwnershipTagged},
-		{"spawn-instance-abc", map[string]string{"spawn:managed": "true"}, footprint.OwnershipLegacyName},
-		{"spawn-instance-abc", nil, footprint.OwnershipLegacyName},
+		{"spawn-instance-abc", map[string]string{tags.ManagedBy: string(tags.ToolSpawn)}, footprint.OwnershipTagged},
+		{"spawn-instance-abc", map[string]string{"spawn:managed": "true"}, footprint.OwnershipForeign},
+		{"spawn-instance-abc", map[string]string{"spawn:managed": "true", "spawn:created-by": "spawn"}, footprint.OwnershipForeign},
+		{"spawn-instance-abc", nil, footprint.OwnershipForeign},
+		{"spawn-instance-abc", map[string]string{tags.ManagedBy: ""}, footprint.OwnershipForeign},
+		// spore.host's own service is never spawn's, whatever else it
+		// carries.
+		{"spawn-ttl-reaper", map[string]string{"spawn:managed": "true", tags.Role: tags.RoleService}, footprint.OwnershipForeign},
+		{"spawn-ttl-reaper", spawnTags(tags.Role, tags.RoleService), footprint.OwnershipForeign},
 		{"spawn-instance-abc", map[string]string{tags.ManagedBy: "calque"}, footprint.OwnershipForeign},
 		{"spawn-instance-abc", map[string]string{tags.ManagedBy: "lagotto"}, footprint.OwnershipForeign},
 		{"spore-host-lifecycle", map[string]string{tags.ManagedBy: string(tags.ToolShared)}, footprint.OwnershipForeign},
@@ -45,6 +55,60 @@ func TestOwnership(t *testing.T) {
 	} {
 		if got := OwnershipOf(c.name, c.tags); got != c.want {
 			t.Errorf("OwnershipOf(%q, %v) = %s, want %s", c.name, c.tags, got, c.want)
+		}
+	}
+}
+
+// ServiceOnly is spore.host's own service with no claim of spawn's: the rows
+// the footprint leaves out (spawn#1658). One that also carries spawn's tag is
+// not, so it is listed, as foreign.
+func TestServiceOnly(t *testing.T) {
+	for _, c := range []struct {
+		tags map[string]string
+		want bool
+	}{
+		{map[string]string{tags.Role: tags.RoleService}, true},
+		{map[string]string{tags.Role: tags.RoleService, "spawn:managed": "true", tags.Component: "ttl-reaper"}, true},
+		{map[string]string{tags.Role: tags.RoleService, tags.ManagedBy: "lagotto"}, true},
+		{spawnTags(tags.Role, tags.RoleService), false},
+		{spawnTags(), false},
+		{map[string]string{"spawn:managed": "true"}, false},
+		{nil, false},
+	} {
+		if got := ServiceOnly(c.tags); got != c.want {
+			t.Errorf("ServiceOnly(%v) = %v, want %v", c.tags, got, c.want)
+		}
+	}
+}
+
+// HasSpawnName: a name Patterns registers for the type, or the reaper's
+// default-named artifact bucket in this account and its own region. Not a
+// name the footprint finds only by a broader prefix, nor the type's pattern
+// for another type.
+func TestHasSpawnName(t *testing.T) {
+	for _, c := range []struct {
+		r    footprint.Resource
+		want bool
+	}{
+		{footprint.Resource{Type: TypeRole, Name: "spawn-instance-af541989"}, true},
+		{footprint.Resource{Type: TypeRole, Name: "spored-instance-role"}, true},
+		{footprint.Resource{Type: TypeInstanceProfile, Name: "spored-instance-profile"}, true},
+		{footprint.Resource{Type: TypeQueue, Name: "spawn-pool-run1"}, true},
+		{footprint.Resource{Type: TypeBucket, Region: "us-west-2", Name: "spawn-results-" + account + "-us-west-2"}, true},
+		{footprint.Resource{Type: TypeBucket, Region: "us-west-2", Name: ReaperArtifactBucketName(account, "us-west-2")}, true},
+		{footprint.Resource{Type: TypeBucket, Region: "us-east-1", Name: ReaperArtifactBucketName(account, "us-west-2")}, false},
+		{footprint.Resource{Type: TypeBucket, Region: "us-west-2", Name: ReaperArtifactBucketName("210987654321", "us-west-2")}, false},
+		// The live review's rows (spawn#1658): not names spawn registers.
+		{footprint.Resource{Type: TypeRole, Name: "SpawnSweepCrossAccountRole"}, false},
+		{footprint.Resource{Type: TypeRole, Name: "spore-portal-e2e"}, false},
+		{footprint.Resource{Type: TypeRole, Name: "spawn-ttl-reaper-ec2"}, false},
+		{footprint.Resource{Type: TypeInstanceProfile, Name: "spored-instance-role"}, false},
+		{footprint.Resource{Type: TypeFunction, Name: "spawn-ttl-reaper"}, false},
+		{footprint.Resource{Type: TypeStack, Name: "spawn-bot-cross-account"}, false},
+		{footprint.Resource{Type: TypeBucket, Region: "us-east-1", Name: "spawn-schedules-us-east-1"}, false},
+	} {
+		if got := HasSpawnName(c.r, account); got != c.want {
+			t.Errorf("HasSpawnName(%s %q in %q) = %v, want %v", c.r.Type, c.r.Name, c.r.Region, got, c.want)
 		}
 	}
 }
@@ -92,7 +156,8 @@ func TestTaggedLitterIsDeletable(t *testing.T) {
 }
 
 // The never-deletable kinds: user data, the boundary, role=service, foreign
-// (calque, lagotto), legacy-name, and active. Each is built to look as deletable as
+// (calque, lagotto, and what only spawn's name or spawn:managed matched), and
+// active. Each is built to look as deletable as
 // possible otherwise, so only the rule under test can refuse it.
 func TestNeverDeletable(t *testing.T) {
 	for _, c := range []struct {
@@ -112,7 +177,7 @@ func TestNeverDeletable(t *testing.T) {
 			Facts{}, "spawn-instance-boundary"},
 		{"a role=service security group",
 			footprint.Resource{ARN: "arn:aws:ec2:us-east-1:" + account + ":security-group/sg-1", Type: TypeSecurityGroup, Name: "spawn-dcv", Tags: spawnTags(tags.Role, tags.RoleService)},
-			Facts{}, "own service"},
+			Facts{}, `ownership is "foreign"`},
 		{"calque's queue, by tag",
 			footprint.Resource{ARN: "arn:aws:sqs:us-east-1:" + account + ":spawn-pool-x", Type: TypeQueue, Name: "spawn-pool-x", Tags: map[string]string{tags.ManagedBy: "calque"}},
 			Facts{}, `ownership is "foreign"`},
@@ -137,9 +202,13 @@ func TestNeverDeletable(t *testing.T) {
 			footprint.Resource{ARN: "arn:aws:iam::" + account + ":instance-profile/research-role", Type: TypeInstanceProfile, Name: "research-role",
 				Tags: map[string]string{tags.ManagedBy: "lagotto", "lagotto:managed": "instance-profile", "spawn:managed": "true", "spawn:created-by": "spawn"}},
 			Facts{}, `ownership is "foreign"`},
-		{"a legacy-name (spawn:managed only) role",
+		// spawn:managed alone is no claim of spawn's (spawn#1658): foreign.
+		{"a spawn:managed-only role",
 			footprint.Resource{ARN: "arn:aws:iam::" + account + ":role/spawn-instance-old", Type: TypeRole, Name: "spawn-instance-old", Tags: map[string]string{"spawn:managed": "true"}},
-			Facts{}, `ownership is "legacy-name"`},
+			Facts{}, `ownership is "foreign"`},
+		{"a name-only (untagged) volume",
+			footprint.Resource{ARN: "arn:aws:ec2:us-east-1:" + account + ":volume/vol-0123456789abcdef0", Type: TypeVolume, Name: "vol-0123456789abcdef0"},
+			Facts{}, `ownership is "foreign"`},
 		{"a type spawn only reports",
 			footprint.Resource{ARN: "arn:aws:sns:us-east-1:" + account + ":spawn-pipeline-x", Type: TypeTopic, Name: "spawn-pipeline-x", Tags: spawnTags()},
 			Facts{}, "matches none"},

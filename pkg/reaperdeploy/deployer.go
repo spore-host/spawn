@@ -397,7 +397,7 @@ const DefaultLogRetentionDays = 30
 // An existing group is tagged too (tagLogGroup): CreateLogGroup is the only
 // call that tags it, so a group an older spawn or Lambda created stayed
 // untagged through every upgrade, and `spawn footprint` listed it as
-// legacy-name (#1810).
+// legacy-name (#1810), foreign since spawn#1658.
 func (d *Deployer) ensureLogGroup(ctx context.Context, opts Options) (string, error) {
 	days := opts.LogRetentionDays
 	if d.Logs == nil {
@@ -669,9 +669,9 @@ func (d *Deployer) ensureRole(ctx context.Context, opts Options) (string, bool, 
 }
 
 // ensureBucket reports whether it created the bucket. An existing bucket is
-// used as it is and deliberately not tagged: spawn:managed=true is teardown's
-// proof that spawn created the bucket, and --bucket can name one it did not
-// (#1086).
+// used as it is and deliberately not tagged: spore-host:managed-by=spawn is
+// teardown's proof that spawn created the bucket (spawn#1658), and --bucket
+// can name one it did not (#1086).
 func (d *Deployer) ensureBucket(ctx context.Context, bucket, region string) (bool, error) {
 	if _, err := d.S3.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: awssdk.String(bucket)}); err == nil {
 		return false, nil
@@ -716,6 +716,28 @@ func (d *Deployer) ensureBucket(ctx context.Context, bucket, region string) (boo
 	return true, nil
 }
 
+// spawnsBucket reports whether an artifact bucket's tags make it spawn's:
+// spore-host:managed-by=spawn, the only tag that makes a resource spawn's
+// (spawn#1658), and not spore-host:role=service, which marks spore.host's own
+// live service and is never spawn's to delete. spawn:managed is not read:
+// ensureBucket has written spore-host:managed-by=spawn beside it on every
+// bucket it created since v0.168.0, and `spawn footprint --adopt` writes it,
+// without spawn:managed, on one a person has reviewed. A bucket a deploy made
+// from v0.127.0 to v0.167.x carries spawn:managed alone, and one made before
+// v0.127.0 no tag at all; neither is spawn's until it is adopted.
+func spawnsBucket(set []s3types.Tag) bool {
+	m := make(map[string]string, len(set))
+	for _, t := range set {
+		m[awssdk.ToString(t.Key)] = awssdk.ToString(t.Value)
+	}
+	return libtags.IsManagedBy(m, libtags.ToolSpawn) && !libtags.IsService(m)
+}
+
+// notSpawnsBucketHint is what a kept artifact bucket's message says to do.
+func notSpawnsBucketHint(bucket string) string {
+	return fmt.Sprintf("review it and tag it with 'spawn footprint --adopt --only arn:aws:s3:::%s --yes'", bucket)
+}
+
 // artifactKeyPrefix is the only prefix the reaper writes under. Teardown refuses
 // to delete a bucket holding anything else, because a bucket someone repurposed
 // is not ours to empty.
@@ -732,9 +754,12 @@ const artifactKeyPrefix = "ttl-reaper/"
 //
 // Two guards, because deleting a bucket destroys its contents irreversibly:
 //
-//   - the bucket must be TAGGED spawn:managed, or force must be set. The name
-//     embeds the account id so it cannot belong to another account, but a name is
-//     not evidence that WE made it — someone could have created it by hand.
+//   - the bucket must be TAGGED spore-host:managed-by=spawn (spawnsBucket), or
+//     force must be set. The name embeds the account id so it cannot belong to
+//     another account, but a name is not evidence that WE made it — someone
+//     could have created it by hand. Nor is the legacy spawn:managed=true
+//     alone, which a deploy before v0.168.0 wrote (spawn#1658): `spawn
+//     footprint --adopt` tags such a bucket once a person has reviewed it.
 //   - every object must be under ttl-reaper/. A bucket holding anything else has
 //     been repurposed, and emptying it would destroy data this code never wrote.
 //
@@ -749,17 +774,15 @@ func (d *Deployer) removeArtifactBucket(ctx context.Context, bucket string, forc
 		out, err := d.S3.GetBucketTagging(ctx, &s3.GetBucketTaggingInput{Bucket: awssdk.String(bucket)})
 		managed := false
 		if err == nil {
-			for _, t := range out.TagSet {
-				if awssdk.ToString(t.Key) == "spawn:managed" && awssdk.ToString(t.Value) == "true" {
-					managed = true
-				}
-			}
+			managed = spawnsBucket(out.TagSet)
 		}
 		if !managed {
 			// An untagged bucket predates the tagging above. Say what to do rather
 			// than silently keeping it, which is the behaviour being fixed.
-			return nil, fmt.Errorf("bucket %s is not tagged spawn:managed=true, so it cannot be "+
-				"confirmed as spawn's; re-run with --force-artifacts to remove it anyway", bucket)
+			return nil, fmt.Errorf("bucket %s is not tagged %s=%s (or is tagged %s=%s), so it cannot be "+
+				"confirmed as spawn's (spawn:managed=true alone is no claim, spawn#1658); "+
+				"%s, or re-run with --force-artifacts to remove it anyway",
+				bucket, libtags.ManagedBy, libtags.ToolSpawn, libtags.Role, libtags.RoleService, notSpawnsBucketHint(bucket))
 		}
 	}
 
@@ -1107,7 +1130,8 @@ type TeardownOptions struct {
 	// fixed (#653).
 	KeepArtifacts bool
 	// ForceArtifacts removes the bucket even when it is not tagged
-	// spawn:managed=true. Needed for buckets created before the tag existed.
+	// spore-host:managed-by=spawn. Needed for buckets created before the tag
+	// existed (v0.168.0), unless `spawn footprint --adopt` has tagged them.
 	ForceArtifacts bool
 	// KeepLogs leaves the function's log group in place. Opt-out, like
 	// KeepArtifacts: an orphaned group is a trace (#1156), but it is also the
@@ -1346,11 +1370,11 @@ func retag(want, existing map[string]string) map[string]string {
 }
 
 // warnUntagged says an existing resource of the reaper's was not tagged. It
-// still works and keeps the tags it had; an untagged one is legacy-name in
-// `spawn footprint`, which no teardown deletes.
+// still works and keeps the tags it had; an untagged one is foreign in
+// `spawn footprint` (spawn#1658), which no teardown deletes.
 func warnUntagged(kind, name string, err error) {
 	fmt.Fprintf(os.Stderr, "⚠️  reaperdeploy: could not tag %s %s (%v); it works as before and keeps the tags it had "+
-		"(an untagged one is legacy-name in `spawn footprint`) (#1810)\n", kind, name, err)
+		"(an untagged one is foreign in `spawn footprint`, not spawn's) (#1810)\n", kind, name, err)
 }
 
 // ruleTags are an EventBridge rule's tags: the function's, without the

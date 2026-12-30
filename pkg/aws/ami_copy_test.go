@@ -231,31 +231,37 @@ func TestCopyAMI_DeniedIsAccessDeniedError(t *testing.T) {
 }
 
 // The copy is in spawn's inventory: what the copy is tagged with satisfies both
-// definitions of "spawn-managed" — the tag query `spawn footprint` / orphans /
-// cleanup run (managedResourceTagFilters), for the AMI and for its snapshots,
-// and the predicate `spawn ami list` applies to the image as ListAMIs reads it.
-// The source carries no stack tag, so list can only see the copy through
+// definitions of "spawn-managed" — every one of the tag queries `spawn
+// footprint` / orphans / cleanup run (managedResourceTagQueries), for the AMI
+// and for its snapshots, so it is found and is spawn's (OwnedBySpawn), and the
+// predicate `spawn ami list` applies to the image as ListAMIs reads it. The
+// source carries no stack tag, so list can only see the copy through
 // spawn:managed.
 func TestCopiedAMIIsDiscoveredByListAndFootprint(t *testing.T) {
 	dst, res, err := runCopy(t, map[string]string{"spawn:managed": "true", "team": "vision"}, false, CopyAMIInput{})
 	if err != nil {
 		t.Fatalf("copyAMI: %v", err)
 	}
-	filters := managedResourceTagFilters()
-	if len(filters) == 0 {
-		t.Fatal("managedResourceTagFilters is empty; discovery has no definition to check against")
+	queries := managedResourceTagQueries()
+	if len(queries) == 0 {
+		t.Fatal("managedResourceTagQueries is empty; discovery has no definition to check against")
 	}
 	for _, rt := range []types.ResourceType{types.ResourceTypeImage, types.ResourceTypeSnapshot} {
 		tags := specTags(t, dst.copyIn[0], rt)
-		for _, f := range filters {
-			v, ok := tags[aws.ToString(f.Key)]
-			match := ok && len(f.Values) == 0
-			for _, want := range f.Values {
-				match = match || (ok && v == want)
+		for _, filters := range queries {
+			for _, f := range filters {
+				v, ok := tags[aws.ToString(f.Key)]
+				match := ok && len(f.Values) == 0
+				for _, want := range f.Values {
+					match = match || (ok && v == want)
+				}
+				if !match {
+					t.Errorf("copied %s tags %v do not satisfy discovery filter %s=%v; footprint/cleanup would not see it", rt, tags, aws.ToString(f.Key), f.Values)
+				}
 			}
-			if !match {
-				t.Errorf("copied %s tags %v do not satisfy discovery filter %s=%v; footprint/cleanup would not see it", rt, tags, aws.ToString(f.Key), f.Values)
-			}
+		}
+		if !OwnedBySpawn(ManagedResource{Tags: tags}) {
+			t.Errorf("copied %s tags %v are not spawn's (spore-host:managed-by=spawn)", rt, tags)
 		}
 	}
 

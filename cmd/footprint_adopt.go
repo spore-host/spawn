@@ -14,10 +14,12 @@ import (
 	"github.com/spore-host/spawn/pkg/aws"
 	"github.com/spore-host/spawn/pkg/footprintadopt"
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
+	"github.com/spore-host/spawn/pkg/sporetags"
 )
 
-// `spawn footprint --adopt` (spawn#1811): tag the legacy name-only rows a
-// person has reviewed, so spawn's teardown can manage them. The rules are
+// `spawn footprint --adopt` (spawn#1811): tag the rows only spawn's name or
+// the old spawn:managed tag matched (foreign since spawn#1658) that a person
+// has reviewed, so spawn's teardown can manage them. The rules are
 // pkg/footprintadopt's; this is the command's checks and its output.
 
 // checkFootprintAdoptFlags refuses, before anything is read, the flag
@@ -141,10 +143,11 @@ func renderNotCandidates(w io.Writer, ncs []footprintadopt.NotCandidate) {
 }
 
 // renderAdopt prints adopt's rows: the ones it would adopt (a dry run) or
-// adopted, with the tags; the --only values that name no candidate; the
-// legacy-name rows it skipped, and why; the rows that failed; and how many
-// rows were not legacy-name, or (with --only) not named. Whether anything
-// was written is said first and last.
+// adopted, with the tags; the --only values that name no candidate; the rows
+// it skipped that neither spawn nor another tool claims, and why; the rows
+// that failed; and how many rows were spawn's already, another tool's, or
+// (with --only) not named. Whether anything was written is said first and
+// last.
 func renderAdopt(w io.Writer, res footprintadopt.Result, apply, only bool) {
 	if apply {
 		fmt.Fprintf(w, "spawn footprint --adopt --yes — APPLYING: tagging the rows named by --only, each re-read first\n\n")
@@ -152,8 +155,7 @@ func renderAdopt(w io.Writer, res footprintadopt.Result, apply, only bool) {
 		fmt.Fprintf(w, "spawn footprint --adopt — DRY RUN: nothing is tagged. Review each row below; --yes tags only the rows named with --only\n\n")
 	}
 	var adopt, skipped, failed []footprintadopt.Action
-	notLegacy := map[footprint.Ownership]int{}
-	notNamed := 0
+	spawns, others, notNamed := 0, 0, 0
 	for _, a := range res.Actions {
 		switch {
 		case a.Outcome == footprintadopt.OutcomeWouldAdopt || a.Outcome == footprintadopt.OutcomeAdopted:
@@ -162,8 +164,10 @@ func renderAdopt(w io.Writer, res footprintadopt.Result, apply, only bool) {
 			failed = append(failed, a)
 		case a.Outcome == footprintadopt.OutcomeNotSelected:
 			notNamed++
-		case a.Resource.Ownership != footprint.OwnershipLegacyName:
-			notLegacy[a.Resource.Ownership]++
+		case a.Resource.Ownership == footprint.OwnershipTagged:
+			spawns++
+		case claimedByOtherTool(a.Resource):
+			others++
 		default:
 			skipped = append(skipped, a)
 		}
@@ -173,7 +177,7 @@ func renderAdopt(w io.Writer, res footprintadopt.Result, apply, only bool) {
 	if apply {
 		verb = "Adopted"
 	}
-	fmt.Fprintf(w, "%s (%d) — legacy-name residue and litter, tagged %s=spawn from now on\n", verb, len(adopt), "spore-host:managed-by")
+	fmt.Fprintf(w, "%s (%d) — residue and litter with spawn's name but not its tag, tagged %s=spawn from now on\n", verb, len(adopt), "spore-host:managed-by")
 	for _, a := range adopt {
 		r := a.Resource
 		fmt.Fprintf(w, "  %s  %s  %s\n", r.Type, r.Region, r.Name)
@@ -188,7 +192,7 @@ func renderAdopt(w io.Writer, res footprintadopt.Result, apply, only bool) {
 	}
 
 	if len(skipped) > 0 {
-		head := "legacy-name rows adopt leaves as they are"
+		head := "rows no tool claims that adopt leaves as they are (not spawn's: only spore-host:managed-by=spawn makes a resource spawn's)"
 		if only {
 			head = "named by --only, but not tagged; spawn exits non-zero"
 		}
@@ -213,9 +217,9 @@ func renderAdopt(w io.Writer, res footprintadopt.Result, apply, only bool) {
 		fmt.Fprintln(w)
 	}
 
-	if n := notLegacy[footprint.OwnershipTagged] + notLegacy[footprint.OwnershipForeign]; n > 0 {
-		fmt.Fprintf(w, "Not candidates (%d): %d tagged %s=spawn already, %d another tool's (foreign). Only legacy-name rows are adopted.\n\n",
-			n, notLegacy[footprint.OwnershipTagged], "spore-host:managed-by", notLegacy[footprint.OwnershipForeign])
+	if n := spawns + others; n > 0 {
+		fmt.Fprintf(w, "Not candidates (%d): %d tagged %s=spawn already, %d another tool's. Only rows no tool claims are adopted.\n\n",
+			n, spawns, "spore-host:managed-by", others)
 	}
 	if notNamed > 0 {
 		fmt.Fprintf(w, "Not named by --only (%d): not re-read, and not tagged.\n\n", notNamed)
@@ -232,6 +236,19 @@ func renderAdopt(w io.Writer, res footprintadopt.Result, apply, only bool) {
 		fmt.Fprintf(w, "DRY RUN: nothing was written. Review each row under \"Would adopt\"; to tag the ones to adopt, run the same command "+
 			"with --only <arn> for each (repeat it, or give a comma list) and --yes. --yes without --only is refused.\n")
 	}
+}
+
+// claimedByOtherTool reports whether a footprint row is another tool's: its
+// tags name one (sporetags.ClaimedByOther: spore-host:managed-by, or a legacy
+// lagotto:managed or calque:managed=true), or its name is one of another
+// tool's (footprintspawn.ForeignByName). renderAdopt counts these rather
+// than listing them.
+func claimedByOtherTool(r footprint.Resource) bool {
+	if _, _, ok := sporetags.ClaimedByOther(r.Tags); ok {
+		return true
+	}
+	_, ok := fs.ForeignByName(r.Name)
+	return ok
 }
 
 // formatAdoptTags is tags as key=value, sorted.

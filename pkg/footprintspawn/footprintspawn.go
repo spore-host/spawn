@@ -10,13 +10,32 @@
 //
 // # Ownership
 //
-//   - tagged: spore-host:managed-by=spawn.
-//   - foreign: spore-host:managed-by names another tool, or the name is one of
-//     another tool's (calque-*, lagotto-*, truffle-*). The name rule wins over
-//     a spawn tag: a calque-named resource is calque's whatever it carries, so
-//     spawn never deletes it.
-//   - legacy-name: neither; only the name or the old spawn:managed tag matched.
-//     Reported, never deleted.
+// Only the tag says a resource is spawn's (spawn#1658, phase 5 of
+// spore-host/spore-host#752). No name does, and neither do spawn's legacy
+// tags spawn:managed and spawn:created-by:
+//
+//   - tagged: spore-host:managed-by=spawn, not spore-host:role=service, and a
+//     name that is not another tool's.
+//   - foreign: everything else listed, never deleted: spore-host:managed-by
+//     naming another tool; a name of another tool's (calque-*, lagotto-*,
+//     truffle-*), which wins over a spawn tag, so a calque-named resource is
+//     calque's whatever it carries; spore.host's own service
+//     (spore-host:role=service), whatever else it carries; and a resource
+//     only spawn's name or the old spawn:managed tag matched (made by a spawn
+//     from before spawn#1652 tagged everything, or by anyone else). spawn no
+//     longer reports legacy-name.
+//
+// A name-only or spawn:managed-only match is still listed, as foreign: it
+// holds a name or a tag spawn uses, and while it stays, a plan keeps what it
+// depends on (the guard refuses it, and footprint.Execute then skips
+// everything it depends on). Its class is unchanged, so a user's AMI,
+// snapshot, key pair or results bucket is still shown as user-data. `spawn
+// footprint --adopt` (pkg/footprintadopt) tags one a person has reviewed.
+//
+// A resource of spore.host's own service that makes no claim of spawn's
+// (ServiceOnly: spore-host:role=service without spore-host:managed-by=spawn)
+// is not spawn's at all: the footprint (pkg/aws) leaves it out of the report,
+// unless it depends on a row that is listed, which then keeps it as foreign.
 //
 // # Class
 //
@@ -190,6 +209,25 @@ var Patterns = []footprint.NamePattern{
 	footprint.MustPattern(TypeQueue, `spawn-pool-.+`),
 }
 
+// HasSpawnName reports whether r has one of the names spawn registers for
+// its type in account: a name Patterns matches (one spawn's teardown may
+// delete), or the self-hosted reaper's artifact bucket under its default
+// name (IsReaperArtifactBucket). `spawn footprint --adopt` adopts only a row
+// with one (spawn#1658): a row the footprint found by a broader name prefix
+// (spore-*, a fixed control-plane name) or by the legacy spawn:managed tag
+// alone, with a name spawn never registered, is not adopted.
+func HasSpawnName(r footprint.Resource, account string) bool {
+	if IsReaperArtifactBucket(r, account) {
+		return true
+	}
+	for _, p := range Patterns {
+		if p.Matches(r) {
+			return true
+		}
+	}
+	return false
+}
+
 // DeletableTypes are the types Patterns registers, sorted as listed.
 func DeletableTypes() []string {
 	var out []string
@@ -222,18 +260,29 @@ func ForeignByName(name string) (tags.Tool, bool) {
 	return "", false
 }
 
-// OwnershipOf is a resource's ownership from its name and tags.
+// OwnershipOf is a resource's ownership from its name and tags (spawn#1658):
+// tagged when it carries spore-host:managed-by=spawn, is not part of
+// spore.host's own service (spore-host:role=service), and its name is not
+// another tool's; foreign otherwise. It never returns legacy-name: a name
+// alone, or spawn's legacy spawn:managed and spawn:created-by tags, make
+// nothing spawn's.
 func OwnershipOf(name string, t map[string]string) footprint.Ownership {
 	if _, ok := ForeignByName(name); ok {
 		return footprint.OwnershipForeign
 	}
-	switch mb, ok := t[tags.ManagedBy]; {
-	case ok && mb == string(Tool):
+	if tags.IsManagedBy(t, Tool) && !tags.IsService(t) {
 		return footprint.OwnershipTagged
-	case ok && mb != "":
-		return footprint.OwnershipForeign
 	}
-	return footprint.OwnershipLegacyName
+	return footprint.OwnershipForeign
+}
+
+// ServiceOnly reports whether t marks a resource of spore.host's own live
+// service (spore-host:role=service) that makes no claim of spawn's: it is
+// not tagged spore-host:managed-by=spawn. Such a resource is not spawn's, and
+// the footprint does not list it (see the package documentation). One that
+// also carries spawn's tag, a claim of two owners, is listed, as foreign.
+func ServiceOnly(t map[string]string) bool {
+	return tags.IsService(t) && !tags.IsManagedBy(t, Tool)
 }
 
 // Facts are what the scan found out about a resource beyond its tags, for
