@@ -629,6 +629,12 @@ func (r *reaper) endLease(ctx context.Context, acct account, tool, scope string,
 		log.Printf("account-idle:%s account=%s region=%s: finished: the lease item is deleted", who, acct.accountID, scope)
 		return
 	}
+	if r.keepsControlTable(acct, tableRegion) {
+		log.Printf("account-idle:%s account=%s region=%s: finished: the lease item is deleted; the lifecycle table in %s stays: "+
+			"in a self-hosted reaper's own account it holds the global lease under which spawn's last mile removes the reaper's "+
+			"teardown residue (spawn#1827)", who, acct.accountID, scope, tableRegion)
+		return
+	}
 	closed, err := acct.lease.CloseTableIfEmpty(ectx, tableRegion)
 	switch {
 	case err != nil:

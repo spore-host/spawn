@@ -739,3 +739,51 @@ func TestSelfRemovalLeaseBlocker(t *testing.T) {
 		}
 	}
 }
+
+// spawn#1827: in a self-hosted reaper's own account the reaper never closes
+// the control region's lifecycle table. It holds the global lease under which
+// spawn's last mile removes the self-removal's teardown residue, and the last
+// mile never creates a table. Both leases still finish; only the close is
+// skipped, and the log says why.
+func TestSelfHostedReaperKeepsTheControlTable(t *testing.T) {
+	for _, removal := range []string{selfRemovalReport, selfRemovalReap, selfRemovalOff} {
+		t.Run(removal, func(t *testing.T) {
+			w, _ := selfReapWorld(t, accountIdleReap, accountIdleReport)
+			w.r.selfRemoval = removal
+			sum := w.due(reapScopes...)
+			if sum.AccountIdleFinished != 2 || sum.Errors != 0 {
+				t.Errorf("summary %+v, want both of spawn's leases finished", sum)
+			}
+			for _, sc := range reapScopes {
+				if w.exists(string(fs.Tool), sc) {
+					t.Errorf("%s: the item is still there; want it finished", sc)
+				}
+			}
+			if d := w.table.Deletions(); len(d) != 0 {
+				t.Errorf("table deletions %+v, want the control region's table kept", d)
+			}
+			wantLogs(t, w.logs.String(), "the lifecycle table in "+leaseControlRegion+" stays", "spawn#1827")
+		})
+	}
+}
+
+func TestKeepsControlTable(t *testing.T) {
+	self := &selfHosted{accountID: idleAcct, region: "us-west-2"}
+	for _, tc := range []struct {
+		name   string
+		self   *selfHosted
+		acct   string
+		region string
+		want   bool
+	}{
+		{"self-hosted, its account, the control region", self, idleAcct, leaseControlRegion, true},
+		{"self-hosted, its account, another region", self, idleAcct, "us-west-2", false},
+		{"self-hosted, another account", self, "999988887777", leaseControlRegion, false},
+		{"not self-hosted", nil, idleAcct, leaseControlRegion, false},
+	} {
+		r := &reaper{self: tc.self}
+		if got := r.keepsControlTable(account{accountID: tc.acct}, tc.region); got != tc.want {
+			t.Errorf("%s: keepsControlTable = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

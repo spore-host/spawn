@@ -139,6 +139,22 @@ func (r *reaper) selfRemovalApplies(acct account) bool {
 	return r.self != nil && r.selfRemoval != selfRemovalOff && r.selfRemoval != "" && acct.accountID == r.self.accountID
 }
 
+// keepsControlTable reports whether the reaper leaves the lifecycle table in
+// tableRegion when a lease it ends there leaves the table empty: the control
+// region's table in a self-hosted reaper's own account, whatever
+// REAPER_SELF_REMOVAL says (spawn#1827). That table holds the global lease
+// under which spawn's CLI last mile removes what the reaper's self-removal
+// leaves behind (the teardown schedule groups and the teardown invoke role,
+// reaperdeploy.TeardownScheduleGroup and TeardownInvokeRoleARN), and the last
+// mile never creates a table (libs#116): a reaper that closed it, as its
+// self-removal starts or on any earlier run, would strand that residue. An
+// empty table costs nothing, and the last mile closes it once the residue is
+// gone. Every other table, and every table in an account the reaper is not
+// self-hosted in, closes as before.
+func (r *reaper) keepsControlTable(acct account, tableRegion string) bool {
+	return tableRegion == leaseControlRegion && r.self != nil && acct.accountID == r.self.accountID
+}
+
 // Per-scope judgments the account-idle sweep makes before it claims anything.
 const (
 	scopeUnavailable = iota // the lease could not be read or observed

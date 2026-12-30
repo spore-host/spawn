@@ -22,7 +22,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/sts v1.57.0
 	github.com/aws/smithy-go v1.30.1
 	github.com/spore-host/calque v0.10.0
-	github.com/spore-host/libs v0.64.0
+	github.com/spore-host/libs v0.65.0
 	github.com/spore-host/spawn v0.161.0
 	github.com/spore-host/spore-host/lambda/accountlifecycle v0.0.0-20260801144045-14e273caf1fb
 )
