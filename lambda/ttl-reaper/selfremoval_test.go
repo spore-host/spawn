@@ -670,6 +670,11 @@ func TestSelfRemovalOnlyAfterARunThatLeavesTheGlobalScopeNothingToDo(t *testing.
 			w.deleter.setInUse(reapRole, "a spawn instance runs under it")
 			return w.due(reapScopes...)
 		}, "not planned: the global lease is released, not finished"},
+		// spawn#1832: the region's lease released, the global one finished.
+		"reap, a row of a region's plan left for now": {accountIdleReap, accountIdleReport, func(w *idleWorld) Summary {
+			w.deleter.setInUse(reapSG, "an ENI uses it")
+			return w.due(reapScopes...)
+		}, "not planned: us-east-1: the lease was released, not finished"},
 		"reap, the global lease lost mid-reap": {accountIdleReap, accountIdleReport, func(w *idleWorld) Summary {
 			cli := w.creator("spawn-cli")
 			w.deleter.onDelete = func(arn string) {
@@ -785,5 +790,17 @@ func TestKeepsControlTable(t *testing.T) {
 		if got := r.keepsControlTable(account{accountID: tc.acct}, tc.region); got != tc.want {
 			t.Errorf("%s: keepsControlTable = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestRegionalLeaseBlocker(t *testing.T) {
+	if got := regionalLeaseBlocker(nil); got != "" {
+		t.Errorf("no regional end: %q", got)
+	}
+	got := regionalLeaseBlocker(map[string]leaseEnd{"us-west-2": endRelease, "ap-south-1": endRelease, "eu-west-2": endLost})
+	want := "ap-south-1, us-west-2: the lease was released, not finished (something is left for now); judged again a grace from now; " +
+		"eu-west-2: the lease was lost mid-reap (a creator marked the scope active)"
+	if got != want {
+		t.Errorf("got %q\nwant %q", got, want)
 	}
 }
