@@ -20,14 +20,20 @@ import (
 // person has reviewed, so spawn's teardown can manage them. The rules are
 // pkg/footprintadopt's; this is the command's checks and its output.
 
-// checkFootprintAdoptFlags refuses the flag combinations --adopt does not
-// take: --yes without --adopt, and -o json with it.
-func checkFootprintAdoptFlags(adopt, yes bool, output string) error {
+// checkFootprintAdoptFlags refuses, before anything is read, the flag
+// combinations --adopt does not take: --yes or --only without --adopt, -o
+// json with it, and --yes without --only (there is no way to adopt every
+// candidate at once: the review decides each row).
+func checkFootprintAdoptFlags(adopt, yes bool, only []string, output string) error {
 	switch {
 	case yes && !adopt:
 		return errors.New("--yes applies --adopt; without --adopt, 'spawn footprint' writes nothing and needs no --yes")
+	case len(only) > 0 && !adopt:
+		return errors.New("--only picks the rows --adopt tags; without --adopt, 'spawn footprint' tags nothing")
 	case adopt && output == "json":
 		return errors.New("--adopt prints its rows as a table; it has no -o json form (run 'spawn footprint -o json' for the report)")
+	case yes && len(footprintadopt.ParseOnly(only)) == 0:
+		return footprintadopt.ErrApplyNeedsOnly
 	}
 	return nil
 }
@@ -47,11 +53,13 @@ func createdByARN(rep footprintReport) map[string]time.Time {
 
 // adoptFootprint is --adopt over the footprint full, made in account with
 // gaps: it refuses an incomplete footprint and spore.host's infra account,
-// then runs footprintadopt.Run with taggers, a dry run unless apply, and
-// prints what it did. Its error names every row that failed; the rest still
-// ran.
+// then runs footprintadopt.Run with taggers over the rows only names, a dry
+// run unless apply, and prints what it did. apply without only, or with an
+// only value that names no candidate, is refused before anything is read.
+// Its error names every row that failed, every only value that is no
+// candidate, and every named row the re-read skipped; the rest still ran.
 func adoptFootprint(ctx context.Context, w io.Writer, full *footprint.Report, gaps []aws.FootprintGap, created map[string]time.Time,
-	taggers footprintadopt.ByType, apply bool, now time.Time) error {
+	taggers footprintadopt.ByType, only []string, apply bool, now time.Time) error {
 	switch {
 	case full.Account == "":
 		return errors.New("--adopt refused, and nothing was read or tagged: this account could not be identified, so its rows " +
@@ -68,38 +76,89 @@ func adoptFootprint(ctx context.Context, w io.Writer, full *footprint.Report, ga
 			"where what they list decides a row's class, such as what a CloudFormation stack made), so a row could be "+
 			"adopted that a complete footprint keeps. Fix the access or the failure, then run again:\n  %s", len(why), strings.Join(why, "\n  "))
 	}
-	actions := footprintadopt.Run(ctx, full, taggers, footprintadopt.Options{Apply: apply, Now: now, Created: created})
-	renderAdopt(w, actions, apply)
-	var failed []error
-	for _, a := range actions {
-		if a.Outcome == footprintadopt.OutcomeFailed {
-			failed = append(failed, fmt.Errorf("%s %s (%s): %w", a.Resource.Type, a.Resource.Name, a.Resource.Region, a.Err))
+	only = footprintadopt.ParseOnly(only)
+	res, err := footprintadopt.Run(ctx, full, taggers, footprintadopt.Options{Apply: apply, Only: only, Now: now, Created: created})
+	if err != nil {
+		if len(res.NotCandidates) > 0 {
+			renderNotCandidates(w, res.NotCandidates)
+			return fmt.Errorf("%w:\n%w", err, notCandidateErrs(res.NotCandidates))
+		}
+		return err
+	}
+	renderAdopt(w, res, apply, len(only) > 0)
+
+	var errs []error
+	var counts []string
+	var failed, skipped int
+	for _, a := range res.Actions {
+		r := a.Resource
+		switch {
+		case a.Outcome == footprintadopt.OutcomeFailed:
+			failed++
+			errs = append(errs, fmt.Errorf("%s %s (%s): %w", r.Type, r.Name, r.Region, a.Err))
+		case a.Outcome == footprintadopt.OutcomeSkipped && len(only) > 0:
+			// Named by --only, so a candidate as listed: the re-read
+			// skipped it, and it was not tagged.
+			skipped++
+			errs = append(errs, fmt.Errorf("%s %s (%s): named by --only, not tagged: %s", r.Type, r.Name, r.Region, a.Reason))
 		}
 	}
-	if len(failed) > 0 {
-		return fmt.Errorf("footprint --adopt: %d row(s) failed, the rest ran:\n%w", len(failed), errors.Join(failed...))
+	if failed > 0 {
+		counts = append(counts, fmt.Sprintf("%d row(s) failed", failed))
+	}
+	if n := len(res.NotCandidates); n > 0 {
+		counts = append(counts, fmt.Sprintf("%d --only value(s) not a candidate", n))
+		errs = append(errs, notCandidateErrs(res.NotCandidates))
+	}
+	if skipped > 0 {
+		counts = append(counts, fmt.Sprintf("%d row(s) named by --only skipped at the re-read", skipped))
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("footprint --adopt: %s; the rest ran:\n%w", strings.Join(counts, ", "), errors.Join(errs...))
 	}
 	return nil
 }
 
+// notCandidateErrs is each --only value that names no candidate, and why.
+func notCandidateErrs(ncs []footprintadopt.NotCandidate) error {
+	errs := make([]error, 0, len(ncs))
+	for _, nc := range ncs {
+		errs = append(errs, fmt.Errorf("not a candidate: %s (%s)", nc.Value, nc.Reason))
+	}
+	return errors.Join(errs...)
+}
+
+// renderNotCandidates prints the --only values that name no candidate.
+func renderNotCandidates(w io.Writer, ncs []footprintadopt.NotCandidate) {
+	fmt.Fprintf(w, "--only names no candidate (%d) — spawn exits non-zero\n", len(ncs))
+	for _, nc := range ncs {
+		fmt.Fprintf(w, "  not a candidate: %s (%s)\n", nc.Value, nc.Reason)
+	}
+	fmt.Fprintln(w)
+}
+
 // renderAdopt prints adopt's rows: the ones it would adopt (a dry run) or
-// adopted, with the tags; the legacy-name rows it skipped, and why; the
-// rows that failed; and how many rows were not legacy-name at all. Whether
-// anything was written is said first and last.
-func renderAdopt(w io.Writer, actions []footprintadopt.Action, apply bool) {
+// adopted, with the tags; the --only values that name no candidate; the
+// legacy-name rows it skipped, and why; the rows that failed; and how many
+// rows were not legacy-name, or (with --only) not named. Whether anything
+// was written is said first and last.
+func renderAdopt(w io.Writer, res footprintadopt.Result, apply, only bool) {
 	if apply {
-		fmt.Fprintf(w, "spawn footprint --adopt --yes — APPLYING: tagging the rows below, each re-read first\n\n")
+		fmt.Fprintf(w, "spawn footprint --adopt --yes — APPLYING: tagging the rows named by --only, each re-read first\n\n")
 	} else {
-		fmt.Fprintf(w, "spawn footprint --adopt — DRY RUN: nothing is tagged. Review each row below; --yes writes these tags\n\n")
+		fmt.Fprintf(w, "spawn footprint --adopt — DRY RUN: nothing is tagged. Review each row below; --yes tags only the rows named with --only\n\n")
 	}
 	var adopt, skipped, failed []footprintadopt.Action
 	notLegacy := map[footprint.Ownership]int{}
-	for _, a := range actions {
+	notNamed := 0
+	for _, a := range res.Actions {
 		switch {
 		case a.Outcome == footprintadopt.OutcomeWouldAdopt || a.Outcome == footprintadopt.OutcomeAdopted:
 			adopt = append(adopt, a)
 		case a.Outcome == footprintadopt.OutcomeFailed:
 			failed = append(failed, a)
+		case a.Outcome == footprintadopt.OutcomeNotSelected:
+			notNamed++
 		case a.Resource.Ownership != footprint.OwnershipLegacyName:
 			notLegacy[a.Resource.Ownership]++
 		default:
@@ -121,8 +180,16 @@ func renderAdopt(w io.Writer, actions []footprintadopt.Action, apply bool) {
 	}
 	fmt.Fprintln(w)
 
+	if len(res.NotCandidates) > 0 {
+		renderNotCandidates(w, res.NotCandidates)
+	}
+
 	if len(skipped) > 0 {
-		fmt.Fprintf(w, "Skipped (%d) — legacy-name rows adopt leaves as they are\n", len(skipped))
+		head := "legacy-name rows adopt leaves as they are"
+		if only {
+			head = "named by --only, but not tagged; spawn exits non-zero"
+		}
+		fmt.Fprintf(w, "Skipped (%d) — %s\n", len(skipped), head)
 		tw := newTableWriter(w)
 		fmt.Fprintf(tw, "  TYPE\tREGION\tNAME\tWHY\n")
 		for _, a := range skipped {
@@ -147,12 +214,21 @@ func renderAdopt(w io.Writer, actions []footprintadopt.Action, apply bool) {
 		fmt.Fprintf(w, "Not candidates (%d): %d tagged %s=spawn already, %d another tool's (foreign). Only legacy-name rows are adopted.\n\n",
 			n, notLegacy[footprint.OwnershipTagged], "spore-host:managed-by", notLegacy[footprint.OwnershipForeign])
 	}
-
-	if apply {
-		fmt.Fprintf(w, "APPLIED: %d row(s) tagged, %d failed.\n", len(adopt), len(failed))
-		return
+	if notNamed > 0 {
+		fmt.Fprintf(w, "Not named by --only (%d): not re-read, and not tagged.\n\n", notNamed)
 	}
-	fmt.Fprintf(w, "DRY RUN: nothing was written. To tag the %d row(s) under \"Would adopt\", run the same command with --yes.\n", len(adopt))
+
+	switch {
+	case apply:
+		fmt.Fprintf(w, "APPLIED: %d row(s) tagged, %d failed, %d skipped at the re-read.\n", len(adopt), len(failed), len(skipped))
+	case len(res.NotCandidates) > 0:
+		fmt.Fprintf(w, "DRY RUN: nothing was written. --yes refuses these --only values until each names a row under \"Would adopt\".\n")
+	case only:
+		fmt.Fprintf(w, "DRY RUN: nothing was written. To tag the %d row(s) under \"Would adopt\", run the same command with --yes.\n", len(adopt))
+	default:
+		fmt.Fprintf(w, "DRY RUN: nothing was written. Review each row under \"Would adopt\"; to tag the ones to adopt, run the same command "+
+			"with --only <arn> for each (repeat it, or give a comma list) and --yes. --yes without --only is refused.\n")
+	}
 }
 
 // formatAdoptTags is tags as key=value, sorted.

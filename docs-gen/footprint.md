@@ -70,8 +70,12 @@ manage them from then on (spawn#1811). It is the human-run path, and nothing
 automated runs it: no reaper or Lambda can. Without --yes it is a DRY RUN that
 writes nothing: it lists every row it would adopt, with the tags it would
 write, and every legacy-name row it skips, with why. Run it, review each row,
-then run it again with --yes. Run it in each account before name-only
-matching is retired (spawn#1658).
+then run it again with --only naming each row to adopt, by its ARN or its
+name, and --yes. --yes without --only is refused before anything is read:
+the review decides each row, and there is no way to adopt every candidate at
+once (a name match is no proof a row is spawn's: it can be another service's,
+such as a cross-account role a live service assumes). Run it in each account
+before name-only matching is retired (spawn#1658).
 
   candidates  ownership legacy-name, class residue or litter
   never       user-data and permanent rows (user data stays human-only),
@@ -88,15 +92,24 @@ matching is retired (spawn#1658).
               resource's creation time where its listing or re-read has one,
               else now) and spore-host:adopted (now). A spore-host:* key the
               resource has keeps its value; spore-host:role is never written
+  --only      repeatable, or a comma list. A value matches a row's ARN
+              exactly, or its name exactly; an IAM name without regard to
+              case, as IAM compares names. A name two candidates share (in
+              two regions) matches neither: pass the ARN. In a dry run it
+              narrows the rows listed; a value that names no candidate is
+              listed as "not a candidate: &lt;value&gt; (&lt;why&gt;)" and makes the dry
+              run exit non-zero, and with --yes refuses the whole run before
+              any row is read or tagged
 
 Each candidate is read again right before its write, and skipped, saying
 why, if it is gone, now carries another tool's tag, role=service or
 managed-by, or its tags are no longer the ones listed. An S3 bucket's tags
 are merged with the ones it has (PutBucketTagging replaces the whole set);
 a bucket carrying AWS system tags (aws:*) is skipped, since S3 lets no
-caller write those back. --adopt refuses an incomplete footprint and spore.host's infra account. It
-exits non-zero, naming each row, when a re-read or a tag write fails; the
-other rows still run.
+caller write those back. --adopt refuses an incomplete footprint and
+spore.host's infra account. It exits non-zero, naming each row, when a
+re-read or a tag write fails, or when a row --only names is skipped at its
+re-read; the other rows still run.
 
 ```
 spawn footprint [flags]
@@ -115,9 +128,12 @@ spawn footprint [flags]
   spawn footprint -o json > plan.json
   spawn teardown --plan plan.json
 
-  # Review the legacy name-only rows adopt would tag, then tag them
+  # Review the legacy name-only rows adopt would tag, then tag the ones
+  # you have reviewed, each by ARN or name
   spawn footprint --all-regions --adopt
-  spawn footprint --all-regions --adopt --yes
+  spawn footprint --all-regions --adopt --only spored-instance-role \
+    --only arn:aws:ec2:us-east-1:123456789012:volume/vol-0123456789abcdef0
+  spawn footprint --all-regions --adopt --yes --only spored-instance-role,spawn-pool-run1
 ```
 
 **Flags:**
@@ -126,6 +142,7 @@ spawn footprint [flags]
 |------|-------|------|---------|-------------|
 | `--adopt` |  | bool |  | Tag the reviewed legacy-name residue and litter rows spore-host:managed-by=spawn (a dry run without --yes) |
 | `--all-regions` |  | bool |  | Scan every region enabled in this account (DescribeRegions), not just the configured one |
+| `--only` |  | stringSlice |  | With --adopt: the reviewed rows to adopt, each by ARN or name (repeatable, or a comma list; IAM names match without regard to case). --yes requires it |
 | `--region` |  | string |  | AWS region (default: configured region) |
-| `--yes` | `-y` | bool |  | Apply --adopt: write the tags it lists (without it, --adopt writes nothing) |
+| `--yes` | `-y` | bool |  | Apply --adopt to the rows named by --only, which it needs (without --yes, --adopt writes nothing) |
 

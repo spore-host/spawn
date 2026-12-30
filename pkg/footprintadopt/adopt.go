@@ -16,6 +16,17 @@
 // it, and no program but the CLI is granted its tag writes. `spawn footprint
 // --adopt` is a dry run unless --yes is given.
 //
+// # Row by row
+//
+// The review decides each row, and Run holds it so: it tags only the rows
+// named in Options.Only, each by its ARN or its name (Matches), and refuses
+// Apply without them (ErrApplyNeedsOnly). There is no way to tag every
+// candidate at once: a name-only match is no proof of spawn's, and a row
+// spawn's names match can be another account's or service's (a live
+// service's cross-account role in a dev account, say). An Only value that
+// names no candidate (NotCandidate) fails a dry run, and refuses an Apply
+// before anything is read or tagged.
+//
 // # What is adopted
 //
 // A row is a candidate when its ownership is legacy-name and its class is
@@ -56,6 +67,7 @@ package footprintadopt
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -82,6 +94,9 @@ const (
 	OutcomeSkipped Outcome = "skipped"
 	// OutcomeFailed: its re-read or its tag write failed.
 	OutcomeFailed Outcome = "failed"
+	// OutcomeNotSelected: Options.Only does not name it, so it was not
+	// re-read, and is not tagged.
+	OutcomeNotSelected Outcome = "not-selected"
 )
 
 // Action is one row of the footprint and what adopt did with it.
@@ -141,8 +156,13 @@ var Refused = map[string]string{
 // Options configures Run.
 type Options struct {
 	// Apply writes the tags. Without it Run is a dry run: it re-reads every
-	// candidate and writes nothing.
+	// candidate (every one Only names, with Only) and writes nothing. Apply
+	// needs Only: without it, Run refuses (ErrApplyNeedsOnly).
 	Apply bool
+	// Only are the rows a person has reviewed and chosen to adopt, each by
+	// its ARN or its name (Matches): `spawn footprint --adopt --only`. Run
+	// re-reads and tags no other row.
+	Only []string
 	// Now is the adoption time; zero is time.Now.
 	Now time.Time
 	// Created are the creation times the footprint's listings gave, by ARN
@@ -205,11 +225,116 @@ func Candidate(r footprint.Resource) (bool, string) {
 	return true, fmt.Sprintf("legacy-name %s%s", r.Class, because)
 }
 
+// Eligible reports whether adopt tags the row r with taggers: a Candidate,
+// of a type adopt does not refuse and has a tagger for. When it is, why (as
+// Candidate); when not, why not.
+func Eligible(r footprint.Resource, taggers ByType) (bool, string) {
+	ok, why := Candidate(r)
+	if !ok {
+		return false, why
+	}
+	if refused, no := Refused[r.Type]; no {
+		return false, refused
+	}
+	if _, has := taggers[r.Type]; !has {
+		return false, "adopt does not tag " + r.Type + ": tag it by hand once you have reviewed it"
+	}
+	return true, why
+}
+
+// isIAM is whether r is an IAM resource, whose names IAM compares without
+// regard to case.
+func isIAM(r footprint.Resource) bool { return strings.HasPrefix(r.Type, "AWS::IAM::") }
+
+// Matches reports whether the --only value v names the row r: its ARN
+// exactly, or its name exactly. An IAM name matches without regard to case,
+// as IAM compares names (no two roles may differ only in case); every other
+// name, and every ARN, is compared exactly.
+func Matches(r footprint.Resource, v string) bool {
+	if v == "" {
+		return false
+	}
+	if r.ARN == v || r.Name == v {
+		return true
+	}
+	return isIAM(r) && r.Name != "" && strings.EqualFold(r.Name, v)
+}
+
+// ParseOnly is the --only values as Run takes them: each trimmed, the empty
+// ones dropped, and each once, in their order.
+func ParseOnly(values []string) []string {
+	var out []string
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" && !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// NotCandidate is an --only value that names no row adopt tags, and why:
+// no row has that ARN or name, the rows it names are not candidates, or it
+// names more than one.
+type NotCandidate struct {
+	Value  string
+	Reason string
+}
+
+// ErrApplyNeedsOnly is Run's refusal of Apply without Only.
+var ErrApplyNeedsOnly = errors.New("--adopt --yes refused, and nothing was read or tagged: --yes tags only the rows named " +
+	"with --only. Run 'spawn footprint --adopt' (the dry run) first, review each row under \"Would adopt\", then pass each " +
+	"one to adopt with --only <arn> (repeat --only, or give a comma list) and --yes. There is no way to adopt every " +
+	"candidate at once")
+
+// selectRows is which rows the --only values only name, by index, and the
+// values that name no candidate. A value names a row by Matches; it selects
+// it when that row is Eligible and no other eligible row matches it too (a
+// name two regions share is ambiguous: its ARN picks one).
+func selectRows(rows []footprint.Resource, taggers ByType, only []string) (map[int]bool, []NotCandidate) {
+	picked := map[int]bool{}
+	var misses []NotCandidate
+	for _, v := range only {
+		var hits, others []int
+		for i, r := range rows {
+			if !Matches(r, v) {
+				continue
+			}
+			if ok, _ := Eligible(r, taggers); ok {
+				hits = append(hits, i)
+			} else {
+				others = append(others, i)
+			}
+		}
+		switch {
+		case len(hits) == 1:
+			picked[hits[0]] = true
+		case len(hits) > 1:
+			where := make([]string, 0, len(hits))
+			for _, i := range hits {
+				where = append(where, rows[i].Type+" in "+rows[i].Region)
+			}
+			misses = append(misses, NotCandidate{Value: v, Reason: fmt.Sprintf("it names %d candidates (%s): pass the ARN of the one to adopt",
+				len(hits), strings.Join(where, ", "))})
+		case len(others) == 0:
+			misses = append(misses, NotCandidate{Value: v, Reason: "not found: no row of this footprint has this ARN or name; " +
+				"is it in another region? See --region and --all-regions"})
+		default:
+			why := make([]string, 0, len(others))
+			for _, i := range others {
+				_, w := Eligible(rows[i], taggers)
+				why = append(why, fmt.Sprintf("%s %s in %s: %s", rows[i].Type, rows[i].Name, rows[i].Region, w))
+			}
+			misses = append(misses, NotCandidate{Value: v, Reason: strings.Join(why, "; ")})
+		}
+	}
+	return picked, misses
+}
+
 // Scope is the spore-host:scope adopt writes on r, as spawn's tag writer
 // derives it for what it creates: the region of a regional resource, and
 // sporetags.ScopeGlobal for IAM and anything else account-wide.
 func Scope(r footprint.Resource) string {
-	if r.Region == "" || r.Region == fs.RegionGlobal || strings.HasPrefix(r.Type, "AWS::IAM::") {
+	if r.Region == "" || r.Region == fs.RegionGlobal || isIAM(r) {
 		return sporetags.ScopeGlobal
 	}
 	return r.Region
@@ -227,38 +352,60 @@ func Desired(r footprint.Resource, created, now time.Time) map[string]string {
 	return t
 }
 
+// Result is what Run did.
+type Result struct {
+	// Actions has one action for every row of the report, in its order.
+	Actions []Action
+	// NotCandidates are the Only values that name no row adopt tags.
+	NotCandidates []NotCandidate
+}
+
 // Run adopts the candidates in rep, in its order, with taggers: re-reads
-// each, and with opts.Apply tags it. It returns an action for every row. A
-// failed re-read or write is that row's (OutcomeFailed, Err) and the rest
-// still run.
-func Run(ctx context.Context, rep *footprint.Report, taggers ByType, opts Options) []Action {
+// each one opts.Only names (every candidate, in a dry run without Only),
+// and with opts.Apply tags it. A failed re-read or write is that row's
+// (OutcomeFailed, Err) and the rest still run.
+//
+// Run refuses, reading and tagging nothing, Apply without Only
+// (ErrApplyNeedsOnly), and Apply with an Only value that names no
+// candidate: then Result has only the NotCandidates. A dry run reports
+// them in Result, and re-reads the rows the other values name.
+func Run(ctx context.Context, rep *footprint.Report, taggers ByType, opts Options) (Result, error) {
+	only := ParseOnly(opts.Only)
+	if opts.Apply && len(only) == 0 {
+		return Result{}, ErrApplyNeedsOnly
+	}
+	var res Result
+	var picked map[int]bool
+	if len(only) > 0 {
+		picked, res.NotCandidates = selectRows(rep.Resources, taggers, only)
+		if opts.Apply && len(res.NotCandidates) > 0 {
+			return res, fmt.Errorf("--adopt --yes refused, and nothing was read or tagged: %d --only value(s) name no row "+
+				"adopt tags; run the dry run, and name only the rows under \"Would adopt\"", len(res.NotCandidates))
+		}
+	}
 	now := opts.Now
 	if now.IsZero() {
 		now = time.Now()
 	}
-	out := make([]Action, 0, len(rep.Resources))
-	for _, r := range rep.Resources {
-		out = append(out, adopt(ctx, r, taggers, opts, now))
+	res.Actions = make([]Action, 0, len(rep.Resources))
+	for i, r := range rep.Resources {
+		if len(only) > 0 && !picked[i] {
+			res.Actions = append(res.Actions, Action{Resource: r, Outcome: OutcomeNotSelected, Reason: "not named by --only"})
+			continue
+		}
+		res.Actions = append(res.Actions, adopt(ctx, r, taggers, opts, now))
 	}
-	return out
+	return res, nil
 }
 
 func adopt(ctx context.Context, r footprint.Resource, taggers ByType, opts Options, now time.Time) Action {
 	a := Action{Resource: r, Outcome: OutcomeSkipped}
-	ok, why := Candidate(r)
+	ok, why := Eligible(r, taggers)
 	if !ok {
 		a.Reason = why
 		return a
 	}
-	if refused, no := Refused[r.Type]; no {
-		a.Reason = refused
-		return a
-	}
-	tg, has := taggers[r.Type]
-	if !has {
-		a.Reason = "adopt does not tag " + r.Type + ": tag it by hand once you have reviewed it"
-		return a
-	}
+	tg := taggers[r.Type]
 	live, err := tg.Read(ctx, r)
 	switch {
 	case err != nil:

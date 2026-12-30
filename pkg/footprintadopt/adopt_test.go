@@ -2,7 +2,9 @@ package footprintadopt
 
 import (
 	"context"
+	"errors"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -317,6 +319,26 @@ func row(typ, region, name, arn string, t map[string]string, f fs.Facts) footpri
 	return r
 }
 
+// run is Run as `spawn footprint --adopt` runs it once each row is
+// reviewed: with Apply and no Only, Only names every row by its ARN. A
+// refusal fails t.
+func run(t *testing.T, rep *footprint.Report, tg ByType, opts Options) []Action {
+	t.Helper()
+	if opts.Apply && opts.Only == nil {
+		for _, r := range rep.Resources {
+			opts.Only = append(opts.Only, r.ARN)
+		}
+	}
+	res, err := Run(ctx, rep, tg, opts)
+	if err != nil {
+		t.Fatalf("Run refused: %v (%+v)", err, res.NotCandidates)
+	}
+	if len(res.NotCandidates) > 0 {
+		t.Fatalf("--only values that name no candidate: %+v", res.NotCandidates)
+	}
+	return res.Actions
+}
+
 func report(rs ...footprint.Resource) *footprint.Report {
 	rep := footprint.NewReport(fs.Tool, acct, now)
 	rep.Resources = rs
@@ -351,7 +373,7 @@ func TestAResidueCandidateIsTaggedWithExactlyTheListedTags(t *testing.T) {
 	if r.Ownership != footprint.OwnershipLegacyName || r.Class != footprint.ClassResidue {
 		t.Fatalf("fixture: %s %s, want legacy-name residue", r.Ownership, r.Class)
 	}
-	acts := Run(ctx, report(r), w.taggers(), Options{Apply: true, Now: now})
+	acts := run(t, report(r), w.taggers(), Options{Apply: true, Now: now})
 	if len(acts) != 1 || acts[0].Outcome != OutcomeAdopted {
 		t.Fatalf("actions %+v, want one adopted", acts)
 	}
@@ -378,7 +400,7 @@ func TestAResidueCandidateIsTaggedWithExactlyTheListedTags(t *testing.T) {
 	w = newWorld()
 	w.set("SpawnSweepCrossAccountRole", map[string]string{})
 	w.created["SpawnSweepCrossAccountRole"] = made
-	acts = Run(ctx, report(roleRow("SpawnSweepCrossAccountRole", nil, fs.Facts{})), w.taggers(), Options{Apply: true, Now: now})
+	acts = run(t, report(roleRow("SpawnSweepCrossAccountRole", nil, fs.Facts{})), w.taggers(), Options{Apply: true, Now: now})
 	if acts[0].Outcome != OutcomeAdopted {
 		t.Fatalf("a name-only row: %s (%s %v)", acts[0].Outcome, acts[0].Reason, acts[0].Err)
 	}
@@ -402,7 +424,7 @@ func TestCreatedAndExistingKeys(t *testing.T) {
 	w.set("spawn-instance-old", legacy(tags.Created, "2024-01-01T00:00:00Z", tags.Owner, "AIDAEXAMPLE"))
 	w.created["spawn-instance-old"] = made
 	res := fs.Facts{Residue: "spore.host control-plane machinery"}
-	acts := Run(ctx, report(
+	acts := run(t, report(
 		row(fs.TypeFunction, "us-east-1", "spawn-old", fn, legacy(), res),
 		row(fs.TypeLogGroup, "us-east-1", "/aws/lambda/spawn-old", lg, legacy(), res),
 		roleRow("spawn-instance-old", legacy(tags.Created, "2024-01-01T00:00:00Z", tags.Owner, "AIDAEXAMPLE"), fs.Facts{}),
@@ -497,7 +519,7 @@ func TestEveryTaggerWritesTheTagsWithItsOwnCall(t *testing.T) {
 			}
 			w := newWorld()
 			w.set(c.key, legacy())
-			acts := Run(ctx, report(c.row), w.taggers(), Options{Apply: true, Now: now})
+			acts := run(t, report(c.row), w.taggers(), Options{Apply: true, Now: now})
 			if acts[0].Outcome != OutcomeAdopted {
 				t.Fatalf("%s: %s (%s %v)", c.row.Name, acts[0].Outcome, acts[0].Reason, acts[0].Err)
 			}
@@ -525,7 +547,7 @@ func TestADryRunWritesNothing(t *testing.T) {
 		w.set(c.key, legacy())
 		rows = append(rows, c.row)
 	}
-	acts := Run(ctx, report(rows...), w.taggers(), Options{Now: now})
+	acts := run(t, report(rows...), w.taggers(), Options{Now: now})
 	for _, a := range acts {
 		if a.Outcome != OutcomeWouldAdopt {
 			t.Errorf("%s: %s (%s %v), want would-adopt", a.Resource.Name, a.Outcome, a.Reason, a.Err)
@@ -595,12 +617,20 @@ func TestExcludedRowsAreSkippedWithTheirReason(t *testing.T) {
 	} {
 		t.Run(c.what, func(t *testing.T) {
 			w := newWorld()
-			acts := Run(ctx, report(c.r), w.taggers(), Options{Apply: true, Now: now})
+			acts := run(t, report(c.r), w.taggers(), Options{Now: now})
 			if len(acts) != 1 || acts[0].Outcome != OutcomeSkipped {
 				t.Fatalf("%+v, want skipped", acts)
 			}
 			if !strings.Contains(acts[0].Reason, c.why) {
 				t.Errorf("reason %q, want it to say %q", acts[0].Reason, c.why)
+			}
+			// Named by --only, by its ARN and by its name, it is no
+			// candidate, for the same reason: --yes refuses the run.
+			for _, v := range []string{c.r.ARN, c.r.Name} {
+				res, err := Run(ctx, report(c.r), w.taggers(), Options{Apply: true, Only: []string{v}, Now: now})
+				if err == nil || len(res.NotCandidates) != 1 || !strings.Contains(res.NotCandidates[0].Reason, c.why) || len(res.Actions) > 0 {
+					t.Errorf("--only %s --yes: err %v, %+v, want it refused as no candidate saying %q", v, err, res, c.why)
+				}
 			}
 			if len(w.calls) > 0 {
 				t.Errorf("a row that is no candidate was read or written: %v", w.calls)
@@ -634,7 +664,7 @@ func TestARowThatChangedIsSkipped(t *testing.T) {
 			}
 			r := roleRow("spawn-instance-x", legacy(), fs.Facts{})
 			for _, apply := range []bool{false, true} {
-				acts := Run(ctx, report(r), w.taggers(), Options{Apply: apply, Now: now})
+				acts := run(t, report(r), w.taggers(), Options{Apply: apply, Now: now})
 				if acts[0].Outcome != OutcomeSkipped || !strings.Contains(acts[0].Reason, "at the re-read: ") || !strings.Contains(acts[0].Reason, c.why) {
 					t.Errorf("apply %v: %s %q, want skipped at the re-read saying %q", apply, acts[0].Outcome, acts[0].Reason, c.why)
 				}
@@ -658,7 +688,7 @@ func TestBucketTaggingMergesRatherThanReplaces(t *testing.T) {
 	if r.Class != footprint.ClassLitter {
 		t.Fatalf("fixture: %s", r.Class)
 	}
-	acts := Run(ctx, report(r), w.taggers(), Options{Apply: true, Now: now, Created: map[string]time.Time{r.ARN: made}})
+	acts := run(t, report(r), w.taggers(), Options{Apply: true, Now: now, Created: map[string]time.Time{r.ARN: made}})
 	if acts[0].Outcome != OutcomeAdopted {
 		t.Fatalf("%s %s %v", acts[0].Outcome, acts[0].Reason, acts[0].Err)
 	}
@@ -676,7 +706,7 @@ func TestBucketTaggingMergesRatherThanReplaces(t *testing.T) {
 	w2 := newWorld()
 	w2.set("spawn-staging-"+acct+"-us-east-1", map[string]string{})
 	r2 := row(fs.TypeBucket, "us-east-1", "spawn-staging-"+acct+"-us-east-1", "arn:aws:s3:::spawn-staging-"+acct+"-us-east-1", nil, fs.Facts{})
-	acts = Run(ctx, report(r2), w2.taggers(), Options{Apply: true, Now: now})
+	acts = run(t, report(r2), w2.taggers(), Options{Apply: true, Now: now})
 	if acts[0].Outcome != OutcomeAdopted {
 		t.Fatalf("an untagged bucket: %s %s %v", acts[0].Outcome, acts[0].Reason, acts[0].Err)
 	}
@@ -697,7 +727,7 @@ func TestABucketWithSystemTagsIsSkipped(t *testing.T) {
 	if ok, why := Candidate(r); !ok {
 		t.Fatalf("fixture: %s", why)
 	}
-	acts := Run(ctx, report(r), w.taggers(), Options{Apply: true, Now: now})
+	acts := run(t, report(r), w.taggers(), Options{Apply: true, Now: now})
 	if acts[0].Outcome != OutcomeSkipped || !strings.Contains(acts[0].Reason, "AWS system tags (aws:cloudformation:stack-name)") {
 		t.Errorf("%s %q, want skipped naming the system tag", acts[0].Outcome, acts[0].Reason)
 	}
@@ -718,7 +748,7 @@ func TestAFailedWriteFailsItsRowAndTheRestRun(t *testing.T) {
 	w.errOn["EC2.DescribeVolumes"] = sdkanswer.Err("UnauthorizedOperation")
 	topic := "arn:aws:sns:us-east-1:" + acct + ":spawn-pipeline-abc"
 	w.set(topic, legacy())
-	acts := Run(ctx, report(
+	acts := run(t, report(
 		roleRow("spawn-instance-a", legacy(), fs.Facts{}),
 		row(fs.TypeVolume, "us-east-1", vol, "arn:aws:ec2:us-east-1:"+acct+":volume/"+vol, legacy(), fs.Facts{}),
 		row(fs.TypeTopic, "us-east-1", "spawn-pipeline-abc", topic, legacy(), fs.Facts{}),
@@ -750,5 +780,230 @@ func TestScope(t *testing.T) {
 		if got := Scope(c.r); got != c.want {
 			t.Errorf("Scope(%s in %q) = %q, want %q", c.r.Type, c.r.Region, got, c.want)
 		}
+	}
+}
+
+// count is how many calls call ("Service.Op") got.
+func (w *world) count(call string) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n := 0
+	for _, c := range w.calls {
+		if c == call {
+			n++
+		}
+	}
+	return n
+}
+
+// --yes needs --only: Apply without Only, or with only blank values, is
+// refused before any row is read (spawn#1811 review: the review decides
+// each row; there is no adopting every candidate at once).
+func TestApplyNeedsOnly(t *testing.T) {
+	w := newWorld()
+	w.set("spawn-instance-a", legacy())
+	rep := report(roleRow("spawn-instance-a", legacy(), fs.Facts{}))
+	for _, only := range [][]string{nil, {}, {"", "  "}} {
+		res, err := Run(ctx, rep, w.taggers(), Options{Apply: true, Only: only, Now: now})
+		if !errors.Is(err, ErrApplyNeedsOnly) || len(res.Actions) > 0 {
+			t.Errorf("--yes --only %q: err %v, %d actions; want ErrApplyNeedsOnly and none", only, err, len(res.Actions))
+		}
+	}
+	if len(w.calls) > 0 {
+		t.Errorf("--yes without --only read or wrote: %v", w.calls)
+	}
+	for _, s := range []string{"--only", "dry run", "review each row", "no way to adopt every candidate"} {
+		if !strings.Contains(ErrApplyNeedsOnly.Error(), s) {
+			t.Errorf("the refusal does not say %q: %v", s, ErrApplyNeedsOnly)
+		}
+	}
+}
+
+// --only names rows by ARN or by name (an IAM name without regard to case),
+// and Run re-reads and tags exactly those: the rest are not-selected, not
+// read and not written. A dry run lists only those.
+func TestOnlySelectsExactlyTheNamedRows(t *testing.T) {
+	vol := "vol-0123456789abcdef0"
+	volARN := "arn:aws:ec2:us-east-1:" + acct + ":volume/" + vol
+	sg := func(name, id string) footprint.Resource {
+		return row(fs.TypeSecurityGroup, "us-east-1", name, "arn:aws:ec2:us-east-1:"+acct+":security-group/"+id, legacy(), fs.Facts{})
+	}
+	rows := []footprint.Resource{
+		roleRow("spawn-instance-a", legacy(), fs.Facts{}),
+		roleRow("spawn-instance-b", legacy(), fs.Facts{}),
+		row(fs.TypeVolume, "us-east-1", vol, volARN, legacy(), fs.Facts{}),
+		sg("spawn-mpi-x", "sg-0aaa"),
+		sg("spawn-mpi-y", "sg-0bbb"),
+		row(fs.TypeQueue, "us-east-1", "spawn-pool-run1", "arn:aws:sqs:us-east-1:"+acct+":spawn-pool-run1", legacy(), fs.Facts{}),
+	}
+	for _, r := range rows {
+		if ok, why := Eligible(r, New(aws.Config{}, acct)); !ok {
+			t.Fatalf("fixture %s is no candidate: %s", r.Name, why)
+		}
+	}
+	// The role by its name in another case, the volume by its ARN, a
+	// security group by its name.
+	only := []string{"SPAWN-Instance-A", volARN, " spawn-mpi-x", volARN}
+	named := map[string]bool{"spawn-instance-a": true, vol: true, "spawn-mpi-x": true}
+	for _, apply := range []bool{false, true} {
+		w := newWorld()
+		for _, k := range []string{"spawn-instance-a", "spawn-instance-b", vol, "sg-0aaa", "sg-0bbb", "spawn-pool-run1"} {
+			w.set(k, legacy())
+		}
+		res, err := Run(ctx, report(rows...), w.taggers(), Options{Apply: apply, Only: only, Now: now})
+		if err != nil || len(res.NotCandidates) > 0 {
+			t.Fatalf("apply %v: %v %+v", apply, err, res.NotCandidates)
+		}
+		picked := OutcomeWouldAdopt
+		if apply {
+			picked = OutcomeAdopted
+		}
+		for _, a := range res.Actions {
+			want := OutcomeNotSelected
+			if named[a.Resource.Name] {
+				want = picked
+			}
+			if a.Outcome != want {
+				t.Errorf("apply %v: %s is %s (%s %v), want %s", apply, a.Resource.Name, a.Outcome, a.Reason, a.Err, want)
+			}
+		}
+		for call, n := range map[string]int{"IAM.GetRole": 1, "EC2.DescribeVolumes": 1, "EC2.DescribeSecurityGroups": 1} {
+			if got := w.count(call); got != n {
+				t.Errorf("apply %v: %d %s, want %d (only the named rows are re-read)", apply, got, call, n)
+			}
+		}
+		for _, c := range w.calls {
+			if strings.HasPrefix(c, "SQS.") {
+				t.Errorf("apply %v: a queue --only does not name was read: %s", apply, c)
+			}
+		}
+		got := w.wrote()
+		slices.Sort(got)
+		var want []string
+		if apply {
+			want = []string{"EC2.CreateTags sg-0aaa", "EC2.CreateTags " + vol, "IAM.TagRole spawn-instance-a"}
+			slices.Sort(want)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("apply %v: wrote %v, want %v", apply, got, want)
+		}
+	}
+}
+
+// An --only value that names no candidate is reported with why: not found
+// (a non-IAM name in another case among them), no candidate as listed, or
+// ambiguous. With --yes the whole run is refused before any row is read or
+// tagged, the valid values' rows too; a dry run reports them and lists the
+// rows the valid values name.
+func TestAnOnlyThatIsNoCandidateRefusesTheApply(t *testing.T) {
+	sg := func(region, name, id string) footprint.Resource {
+		return row(fs.TypeSecurityGroup, region, name, "arn:aws:ec2:"+region+":"+acct+":security-group/"+id, legacy(), fs.Facts{})
+	}
+	b := "spawn-results-" + acct + "-us-east-1"
+	rows := []footprint.Resource{
+		roleRow("spawn-instance-a", legacy(), fs.Facts{}),
+		roleRow("spawn-instance-new", map[string]string{tags.ManagedBy: "spawn"}, fs.Facts{}),
+		roleRow("calque-worker", map[string]string{tags.ManagedBy: "calque"}, fs.Facts{}),
+		row(fs.TypeBucket, "us-east-1", b, "arn:aws:s3:::"+b, legacy(), fs.Facts{UserData: "holds results"}),
+		sg("us-east-1", "spawn-mpi-x", "sg-0aaa"),
+		sg("us-west-2", "spawn-mpi-x", "sg-0bbb"),
+		sg("us-east-1", "spawn-mpi-z", "sg-0ccc"),
+		row(fs.TypeStack, "us-east-1", "spawn-ttl-reaper-ec2", "arn:aws:cloudformation:us-east-1:"+acct+":stack/spawn-ttl-reaper-ec2/1",
+			nil, fs.Facts{Residue: "a deployed spore.host stack (CREATE_COMPLETE)"}),
+	}
+	misses := map[string]string{
+		"nope":                 "not found",
+		"SPAWN-MPI-Z":          "not found",
+		"spawn-instance-new":   "carries spore-host:managed-by=\"spawn\" already",
+		"calque-worker":        "calque's",
+		b:                      "user-data, which stays human-only",
+		"spawn-mpi-x":          "it names 2 candidates (AWS::EC2::SecurityGroup in us-east-1, AWS::EC2::SecurityGroup in us-west-2): pass the ARN",
+		"spawn-ttl-reaper-ec2": "UpdateStack",
+	}
+	only := []string{rows[0].ARN}
+	for v := range misses {
+		only = append(only, v)
+	}
+	slices.Sort(only[1:])
+	check := func(t *testing.T, got []NotCandidate) {
+		t.Helper()
+		if len(got) != len(misses) {
+			t.Errorf("%d not-candidates, want %d: %+v", len(got), len(misses), got)
+		}
+		for _, nc := range got {
+			if want, ok := misses[nc.Value]; !ok || !strings.Contains(nc.Reason, want) {
+				t.Errorf("not a candidate: %s (%s), want it to say %q", nc.Value, nc.Reason, want)
+			}
+		}
+	}
+
+	w := newWorld()
+	w.set("spawn-instance-a", legacy())
+	res, err := Run(ctx, report(rows...), w.taggers(), Options{Apply: true, Only: only, Now: now})
+	if err == nil || !strings.Contains(err.Error(), "nothing was read or tagged") || len(res.Actions) > 0 {
+		t.Errorf("--yes with values that name no candidate: err %v, %d actions; want the run refused", err, len(res.Actions))
+	}
+	check(t, res.NotCandidates)
+	if len(w.calls) > 0 {
+		t.Errorf("a refused --yes read or wrote: %v", w.calls)
+	}
+
+	w = newWorld()
+	w.set("spawn-instance-a", legacy())
+	res, err = Run(ctx, report(rows...), w.taggers(), Options{Only: only, Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(t, res.NotCandidates)
+	for _, a := range res.Actions {
+		want := OutcomeNotSelected
+		if a.Resource.Name == "spawn-instance-a" {
+			want = OutcomeWouldAdopt
+		}
+		if a.Outcome != want {
+			t.Errorf("dry run: %s %s is %s, want %s", a.Resource.Region, a.Resource.Name, a.Outcome, want)
+		}
+	}
+	if wr := w.wrote(); len(wr) > 0 {
+		t.Errorf("a dry run wrote %v", wr)
+	}
+
+	// The ARN picks one of the two security groups that share a name.
+	res, err = Run(ctx, report(rows...), w.taggers(), Options{Only: []string{rows[5].ARN}, Now: now})
+	if err != nil || len(res.NotCandidates) > 0 {
+		t.Fatalf("%v %+v", err, res.NotCandidates)
+	}
+	for _, a := range res.Actions {
+		if a.Resource.ARN == rows[5].ARN && a.Outcome == OutcomeNotSelected || a.Resource.ARN != rows[5].ARN && a.Outcome != OutcomeNotSelected {
+			t.Errorf("--only the us-west-2 group's ARN: %s %s is %s", a.Resource.Region, a.Resource.Name, a.Outcome)
+		}
+	}
+}
+
+// Matches: ARNs and names exactly, IAM names without regard to case.
+func TestMatches(t *testing.T) {
+	role := footprint.Resource{Type: fs.TypeRole, Name: "SpawnSweepCrossAccountRole", ARN: "arn:aws:iam::" + acct + ":role/SpawnSweepCrossAccountRole"}
+	vol := footprint.Resource{Type: fs.TypeVolume, Name: "vol-0abc", ARN: "arn:aws:ec2:us-east-1:" + acct + ":volume/vol-0abc"}
+	for _, c := range []struct {
+		r    footprint.Resource
+		v    string
+		want bool
+	}{
+		{role, role.ARN, true},
+		{role, role.Name, true},
+		{role, "spawnsweepcrossaccountrole", true},
+		{role, "SpawnSweep", false},
+		{role, "", false},
+		{vol, vol.ARN, true},
+		{vol, "vol-0abc", true},
+		{vol, "VOL-0ABC", false},
+		{vol, strings.ToUpper(vol.ARN), false},
+	} {
+		if got := Matches(c.r, c.v); got != c.want {
+			t.Errorf("Matches(%s %s, %q) = %v, want %v", c.r.Type, c.r.Name, c.v, got, c.want)
+		}
+	}
+	if got := ParseOnly([]string{" a ", "", "b", "a", "  "}); !slices.Equal(got, []string{"a", "b"}) {
+		t.Errorf("ParseOnly = %q", got)
 	}
 }
