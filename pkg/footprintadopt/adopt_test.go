@@ -12,27 +12,17 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
-	cwlogs "github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
-	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
-	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
-	ebtypes "github.com/aws/aws-sdk-go-v2/service/eventbridge/types"
-	"github.com/aws/aws-sdk-go-v2/service/fsx"
-	fsxtypes "github.com/aws/aws-sdk-go-v2/service/fsx/types"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
-	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/sns"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/spore-host/libs/footprint"
 	"github.com/spore-host/libs/tags"
-	"github.com/spore-host/libs/tags/dynamodbtags"
 	"github.com/spore-host/libs/tags/ec2tags"
 	"github.com/spore-host/libs/tags/iamtags"
 	"github.com/spore-host/libs/tags/s3tags"
-	"github.com/spore-host/libs/tags/snstags"
 
 	"github.com/spore-host/spawn/internal/sdkanswer"
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
@@ -50,7 +40,8 @@ var (
 )
 
 // legacy is the tag set of a resource spawn made before it wrote the
-// spore-host:* tags: only its old spawn:managed tag.
+// spore-host:* tags: only its old spawn:managed tag. The footprint reports
+// it as foreign (spawn#1658).
 func legacy(kv ...string) map[string]string {
 	m := map[string]string{"spawn:managed": "true"}
 	for i := 0; i+1 < len(kv); i += 2 {
@@ -159,13 +150,6 @@ func (w *world) answer(service, op string, in any) (any, error) {
 			return nil, err
 		}
 		return &ec2.DescribeAddressesOutput{Addresses: []ec2types.Address{{AllocationId: aws.String(k), Tags: ec2tags.FromMap(w.live[k])}}}, nil
-	case "EC2.DescribeSpotInstanceRequests":
-		k := in.(*ec2.DescribeSpotInstanceRequestsInput).SpotInstanceRequestIds[0]
-		if err := notFound(k, "InvalidSpotInstanceRequestID.NotFound"); err != nil {
-			return nil, err
-		}
-		return &ec2.DescribeSpotInstanceRequestsOutput{SpotInstanceRequests: []ec2types.SpotInstanceRequest{{SpotInstanceRequestId: aws.String(k),
-			Tags: ec2tags.FromMap(w.live[k]), CreateTime: created(k)}}}, nil
 	case "EC2.CreateTags":
 		i := in.(*ec2.CreateTagsInput)
 		record(i.Resources[0], ec2tags.ToMap(i.Tags))
@@ -232,76 +216,6 @@ func (w *world) answer(service, op string, in any) (any, error) {
 		i := in.(*sqs.TagQueueInput)
 		u := aws.ToString(i.QueueUrl)
 		record(u[strings.LastIndex(u, "/")+1:], i.Tags)
-	case "SNS.ListTagsForResource":
-		k := aws.ToString(in.(*sns.ListTagsForResourceInput).ResourceArn)
-		if err := notFound(k, "NotFound"); err != nil {
-			return nil, err
-		}
-		return &sns.ListTagsForResourceOutput{Tags: snstags.FromMap(w.live[k])}, nil
-	case "SNS.TagResource":
-		i := in.(*sns.TagResourceInput)
-		record(aws.ToString(i.ResourceArn), snstags.ToMap(i.Tags))
-	case "Lambda.ListTags":
-		k := aws.ToString(in.(*lambda.ListTagsInput).Resource)
-		if err := notFound(k, "ResourceNotFoundException"); err != nil {
-			return nil, err
-		}
-		return &lambda.ListTagsOutput{Tags: maps.Clone(w.live[k])}, nil
-	case "Lambda.TagResource":
-		i := in.(*lambda.TagResourceInput)
-		record(aws.ToString(i.Resource), i.Tags)
-	case "CloudWatch Logs.ListTagsForResource":
-		k := aws.ToString(in.(*cwlogs.ListTagsForResourceInput).ResourceArn)
-		if err := notFound(k, "ResourceNotFoundException"); err != nil {
-			return nil, err
-		}
-		return &cwlogs.ListTagsForResourceOutput{Tags: maps.Clone(w.live[k])}, nil
-	case "CloudWatch Logs.TagResource":
-		i := in.(*cwlogs.TagResourceInput)
-		record(aws.ToString(i.ResourceArn), i.Tags)
-	case "DynamoDB.ListTagsOfResource":
-		k := aws.ToString(in.(*dynamodb.ListTagsOfResourceInput).ResourceArn)
-		if err := notFound(k, "ResourceNotFoundException"); err != nil {
-			return nil, err
-		}
-		return &dynamodb.ListTagsOfResourceOutput{Tags: dynamodbtags.FromMap(w.live[k])}, nil
-	case "DynamoDB.TagResource":
-		i := in.(*dynamodb.TagResourceInput)
-		record(aws.ToString(i.ResourceArn), dynamodbtags.ToMap(i.Tags))
-	case "EventBridge.ListTagsForResource":
-		k := aws.ToString(in.(*eventbridge.ListTagsForResourceInput).ResourceARN)
-		if err := notFound(k, "ResourceNotFoundException"); err != nil {
-			return nil, err
-		}
-		var ts []ebtypes.Tag
-		for kk, v := range w.live[k] {
-			ts = append(ts, ebtypes.Tag{Key: aws.String(kk), Value: aws.String(v)})
-		}
-		return &eventbridge.ListTagsForResourceOutput{Tags: ts}, nil
-	case "EventBridge.TagResource":
-		i := in.(*eventbridge.TagResourceInput)
-		t := map[string]string{}
-		for _, tg := range i.Tags {
-			t[aws.ToString(tg.Key)] = aws.ToString(tg.Value)
-		}
-		record(aws.ToString(i.ResourceARN), t)
-	case "FSx.DescribeFileSystems":
-		k := in.(*fsx.DescribeFileSystemsInput).FileSystemIds[0]
-		if err := notFound(k, "FileSystemNotFound"); err != nil {
-			return nil, err
-		}
-		var ts []fsxtypes.Tag
-		for kk, v := range w.live[k] {
-			ts = append(ts, fsxtypes.Tag{Key: aws.String(kk), Value: aws.String(v)})
-		}
-		return &fsx.DescribeFileSystemsOutput{FileSystems: []fsxtypes.FileSystem{{FileSystemId: aws.String(k), Tags: ts, CreationTime: created(k)}}}, nil
-	case "FSx.TagResource":
-		i := in.(*fsx.TagResourceInput)
-		t := map[string]string{}
-		for _, tg := range i.Tags {
-			t[aws.ToString(tg.Key)] = aws.ToString(tg.Value)
-		}
-		record(idOf(aws.ToString(i.ResourceARN)), t)
 	default:
 		return nil, sdkanswer.Err("UnexpectedCall " + call)
 	}
@@ -363,7 +277,8 @@ func roleRow(name string, t map[string]string, f fs.Facts) footprint.Resource {
 	return row(fs.TypeRole, fs.RegionGlobal, name, "arn:aws:iam::"+acct+":role/"+name, t, f)
 }
 
-// A legacy-name residue row is tagged with exactly the listed tags (spawn#1811):
+// A residue row that only spawn's name and spawn:managed matched (foreign,
+// spawn#1658) is tagged with exactly the listed tags (spawn#1811):
 // managed-by=spawn, scope, schema=1, created (the role's creation time, from
 // its re-read) and adopted (now). No spore-host:role, and no spawn:managed
 // added (it carries its own already, untouched).
@@ -372,8 +287,8 @@ func TestAResidueCandidateIsTaggedWithExactlyTheListedTags(t *testing.T) {
 	w.set("spored-instance-role", legacy())
 	w.created["spored-instance-role"] = made
 	r := roleRow("spored-instance-role", legacy(), fs.Facts{Residue: "spawn's shared spored role"})
-	if r.Ownership != footprint.OwnershipLegacyName || r.Class != footprint.ClassResidue {
-		t.Fatalf("fixture: %s %s, want legacy-name residue", r.Ownership, r.Class)
+	if r.Ownership != footprint.OwnershipForeign || r.Class != footprint.ClassResidue {
+		t.Fatalf("fixture: %s %s, want foreign residue", r.Ownership, r.Class)
 	}
 	acts := run(t, report(r), w.taggers(), Options{Apply: true, Now: now})
 	if len(acts) != 1 || acts[0].Outcome != OutcomeAdopted {
@@ -386,8 +301,8 @@ func TestAResidueCandidateIsTaggedWithExactlyTheListedTags(t *testing.T) {
 	if !maps.Equal(acts[0].Tags, got) {
 		t.Errorf("the action reports %v, the write sent %v", acts[0].Tags, got)
 	}
-	if !strings.Contains(acts[0].Reason, "legacy-name residue") || !strings.Contains(acts[0].Reason, "spawn's shared spored role") {
-		t.Errorf("why %q does not name its ownership, class and the footprint's reason", acts[0].Reason)
+	if !strings.Contains(acts[0].Reason, "spawn's name, no spore-host:managed-by: residue") || !strings.Contains(acts[0].Reason, "spawn's shared spored role") {
+		t.Errorf("why %q does not name its name, class and the footprint's reason", acts[0].Reason)
 	}
 	if live := w.live["spored-instance-role"]; live["spawn:managed"] != "true" || live[tags.Role] != "" {
 		t.Errorf("the role after adoption: %v", live)
@@ -400,13 +315,13 @@ func TestAResidueCandidateIsTaggedWithExactlyTheListedTags(t *testing.T) {
 	// A row only its name matched, with no tags at all: still exactly the
 	// five, and no spawn:managed with them.
 	w = newWorld()
-	w.set("SpawnSweepCrossAccountRole", map[string]string{})
-	w.created["SpawnSweepCrossAccountRole"] = made
-	acts = run(t, report(roleRow("SpawnSweepCrossAccountRole", nil, fs.Facts{})), w.taggers(), Options{Apply: true, Now: now})
+	w.set("spawn-instance-0abc", map[string]string{})
+	w.created["spawn-instance-0abc"] = made
+	acts = run(t, report(roleRow("spawn-instance-0abc", nil, fs.Facts{})), w.taggers(), Options{Apply: true, Now: now})
 	if acts[0].Outcome != OutcomeAdopted {
 		t.Fatalf("a name-only row: %s (%s %v)", acts[0].Outcome, acts[0].Reason, acts[0].Err)
 	}
-	if got := w.writes["IAM.TagRole SpawnSweepCrossAccountRole"]; !maps.Equal(got, want(sporetags.ScopeGlobal, madeTag)) {
+	if got := w.writes["IAM.TagRole spawn-instance-0abc"]; !maps.Equal(got, want(sporetags.ScopeGlobal, madeTag)) {
 		t.Errorf("a name-only row: TagRole wrote %v, want exactly %v", got, want(sporetags.ScopeGlobal, madeTag))
 	}
 }
@@ -416,31 +331,31 @@ func TestAResidueCandidateIsTaggedWithExactlyTheListedTags(t *testing.T) {
 // and is not sent again.
 func TestCreatedAndExistingKeys(t *testing.T) {
 	w := newWorld()
-	// No creation time on the re-read (a Lambda), none in the listing: now.
-	fn := "arn:aws:lambda:us-east-1:" + acct + ":function:spawn-old"
-	w.set(fn, legacy())
-	// A log group: none on the re-read, the listing's.
-	lg := "arn:aws:logs:us-east-1:" + acct + ":log-group:/aws/lambda/spawn-old"
-	w.set(lg, legacy())
+	// No creation time on the re-read (a security group), none in the
+	// listing: now.
+	sgARN := "arn:aws:ec2:us-east-1:" + acct + ":security-group/sg-0old"
+	w.set("sg-0old", legacy())
+	// A queue: none on the re-read, the listing's.
+	q := "arn:aws:sqs:us-east-1:" + acct + ":spawn-pool-old"
+	w.set("spawn-pool-old", legacy())
 	// A role that carries spore-host:created and owner already.
 	w.set("spawn-instance-old", legacy(tags.Created, "2024-01-01T00:00:00Z", tags.Owner, "AIDAEXAMPLE"))
 	w.created["spawn-instance-old"] = made
-	res := fs.Facts{Residue: "spore.host control-plane machinery"}
 	acts := run(t, report(
-		row(fs.TypeFunction, "us-east-1", "spawn-old", fn, legacy(), res),
-		row(fs.TypeLogGroup, "us-east-1", "/aws/lambda/spawn-old", lg, legacy(), res),
+		row(fs.TypeSecurityGroup, "us-east-1", "spawn-mpi-old", sgARN, legacy(), fs.Facts{}),
+		row(fs.TypeQueue, "us-east-1", "spawn-pool-old", q, legacy(), fs.Facts{}),
 		roleRow("spawn-instance-old", legacy(tags.Created, "2024-01-01T00:00:00Z", tags.Owner, "AIDAEXAMPLE"), fs.Facts{}),
-	), w.taggers(), Options{Apply: true, Now: now, Created: map[string]time.Time{lg: made}})
+	), w.taggers(), Options{Apply: true, Now: now, Created: map[string]time.Time{q: made}})
 	for _, a := range acts {
 		if a.Outcome != OutcomeAdopted {
 			t.Fatalf("%s: %s (%s %v)", a.Resource.Name, a.Outcome, a.Reason, a.Err)
 		}
 	}
-	if got := w.writes["Lambda.TagResource "+fn]; !maps.Equal(got, want("us-east-1", nowTag)) {
-		t.Errorf("function: wrote %v, want %v", got, want("us-east-1", nowTag))
+	if got := w.writes["EC2.CreateTags sg-0old"]; !maps.Equal(got, want("us-east-1", nowTag)) {
+		t.Errorf("security group: wrote %v, want %v", got, want("us-east-1", nowTag))
 	}
-	if got := w.writes["CloudWatch Logs.TagResource "+lg]; !maps.Equal(got, want("us-east-1", madeTag)) {
-		t.Errorf("log group: wrote %v, want %v", got, want("us-east-1", madeTag))
+	if got := w.writes["SQS.TagQueue spawn-pool-old"]; !maps.Equal(got, want("us-east-1", madeTag)) {
+		t.Errorf("queue: wrote %v, want %v", got, want("us-east-1", madeTag))
 	}
 	wantRole := want(sporetags.ScopeGlobal, madeTag)
 	delete(wantRole, tags.Created)
@@ -464,7 +379,6 @@ type adoptable struct {
 func everyType() []adoptable {
 	reg := "us-east-1"
 	litter := fs.Facts{}
-	res := fs.Facts{Residue: "spore.host control-plane machinery"}
 	return []adoptable{
 		{row(fs.TypeVolume, reg, "vol-0123456789abcdef0", "arn:aws:ec2:us-east-1:"+acct+":volume/vol-0123456789abcdef0", legacy(), litter),
 			"vol-0123456789abcdef0", "EC2.CreateTags", reg},
@@ -474,33 +388,17 @@ func everyType() []adoptable {
 			"key-0abc", "EC2.CreateTags", reg},
 		{row(fs.TypePlacementGroup, reg, "spawn-pg-1", "arn:aws:ec2:us-east-1::placement-group/spawn-pg-1", legacy(), litter),
 			"pg-spawn-pg-1", "EC2.CreateTags", reg},
-		{row(fs.TypeEIP, reg, "eipalloc-0abc", "arn:aws:ec2:us-east-1:"+acct+":elastic-ip/eipalloc-0abc", legacy(), litter),
-			"eipalloc-0abc", "EC2.CreateTags", reg},
-		{row(fs.TypeSpotRequest, reg, "sir-0abc", "arn:aws:ec2:us-east-1:"+acct+":spot-instances-request/sir-0abc", legacy(), litter),
-			"sir-0abc", "EC2.CreateTags", reg},
-		{roleRow("SpawnSweepCrossAccountRole", legacy(), litter), "SpawnSweepCrossAccountRole", "IAM.TagRole", sporetags.ScopeGlobal},
-		{row(fs.TypeInstanceProfile, fs.RegionGlobal, "spored-instance-role", "arn:aws:iam::"+acct+":instance-profile/spored-instance-role", legacy(), litter),
-			"spored-instance-role", "IAM.TagInstanceProfile", sporetags.ScopeGlobal},
+		{row(fs.TypeEIP, reg, "eipalloc-0123456789abcdef0", "arn:aws:ec2:us-east-1:"+acct+":elastic-ip/eipalloc-0123456789abcdef0", legacy(), litter),
+			"eipalloc-0123456789abcdef0", "EC2.CreateTags", reg},
+		{roleRow("spawn-instance-0abc", legacy(), litter), "spawn-instance-0abc", "IAM.TagRole", sporetags.ScopeGlobal},
+		{row(fs.TypeInstanceProfile, fs.RegionGlobal, "spawn-instance-0abc", "arn:aws:iam::"+acct+":instance-profile/spawn-instance-0abc", legacy(), litter),
+			"spawn-instance-0abc", "IAM.TagInstanceProfile", sporetags.ScopeGlobal},
 		{row(fs.TypeManagedPolicy, fs.RegionGlobal, "spored-policy-v2", "arn:aws:iam::"+acct+":policy/spore-host/spored-policy-v2", legacy(), litter),
 			"arn:aws:iam::" + acct + ":policy/spore-host/spored-policy-v2", "IAM.TagPolicy", sporetags.ScopeGlobal},
 		{row(fs.TypeBucket, "us-west-2", "spawn-reaper-artifacts-"+acct+"-us-west-2", "arn:aws:s3:::spawn-reaper-artifacts-"+acct+"-us-west-2", legacy(),
 			fs.Facts{UserData: "may hold the user's data"}), "spawn-reaper-artifacts-" + acct + "-us-west-2", "S3.PutBucketTagging", "us-west-2"},
 		{row(fs.TypeQueue, reg, "spawn-pool-run1", "arn:aws:sqs:us-east-1:"+acct+":spawn-pool-run1", legacy(), litter),
 			"spawn-pool-run1", "SQS.TagQueue", reg},
-		{row(fs.TypeTopic, reg, "spawn-pipeline-abc", "arn:aws:sns:us-east-1:"+acct+":spawn-pipeline-abc", legacy(), litter),
-			"arn:aws:sns:us-east-1:" + acct + ":spawn-pipeline-abc", "SNS.TagResource", reg},
-		{row(fs.TypeFunction, reg, "spawn-ttl-reaper-selfscan", "arn:aws:lambda:us-east-1:"+acct+":function:spawn-ttl-reaper-selfscan", legacy(), res),
-			"arn:aws:lambda:us-east-1:" + acct + ":function:spawn-ttl-reaper-selfscan", "Lambda.TagResource", reg},
-		{row(fs.TypeLogGroup, reg, "/aws/lambda/spawn-ttl-reaper-selfscan", "arn:aws:logs:us-east-1:"+acct+":log-group:/aws/lambda/spawn-ttl-reaper-selfscan", legacy(), res),
-			"arn:aws:logs:us-east-1:" + acct + ":log-group:/aws/lambda/spawn-ttl-reaper-selfscan", "CloudWatch Logs.TagResource", reg},
-		{row(fs.TypeTable, reg, "spawn-old-table", "arn:aws:dynamodb:us-east-1:"+acct+":table/spawn-old-table", legacy(), res),
-			"arn:aws:dynamodb:us-east-1:" + acct + ":table/spawn-old-table", "DynamoDB.TagResource", reg},
-		{row(fs.TypeEventBus, reg, "spawn-events", "arn:aws:events:us-east-1:"+acct+":event-bus/spawn-events", legacy(), res),
-			"arn:aws:events:us-east-1:" + acct + ":event-bus/spawn-events", "EventBridge.TagResource", reg},
-		{row(fs.TypeRule, reg, "spawn-ttl-reaper-selfscan-schedule", "arn:aws:events:us-east-1:"+acct+":rule/spawn-ttl-reaper-selfscan-schedule", legacy(), res),
-			"arn:aws:events:us-east-1:" + acct + ":rule/spawn-ttl-reaper-selfscan-schedule", "EventBridge.TagResource", reg},
-		{row(fs.TypeFileSystem, reg, "fs-0abc", "arn:aws:fsx:us-east-1:"+acct+":file-system/fs-0abc", legacy(), litter),
-			"fs-0abc", "FSx.TagResource", reg},
 	}
 }
 
@@ -516,7 +414,7 @@ func TestEveryTaggerWritesTheTagsWithItsOwnCall(t *testing.T) {
 			if _, ok := New(aws.Config{}, acct)[c.row.Type]; !ok {
 				t.Fatalf("no tagger for %s", c.row.Type)
 			}
-			if ok, why := Candidate(c.row); !ok {
+			if ok, why := Candidate(c.row, acct); !ok {
 				t.Fatalf("fixture %s is no candidate: %s", c.row.Name, why)
 			}
 			w := newWorld()
@@ -589,22 +487,22 @@ func TestExcludedRowsAreSkippedWithTheirReason(t *testing.T) {
 			legacy(), fs.Facts{UserData: "holds results"}), "user-data, which stays human-only"},
 		{"a user's key pair", row(fs.TypeKeyPair, "us-east-1", "laptop", "arn:aws:ec2:us-east-1:"+acct+":key-pair/key-1",
 			legacy("spawn:purpose", "ssh-key"), fs.Facts{UserData: "the user's workstation key pair"}), "user-data"},
-		{"permanent (a stack made it)", sg("a", legacy(), fs.Facts{Stack: "spawn-bot"}), "permanent: adopt tags only residue and litter"},
-		{"active", sg("b", legacy(), fs.Facts{InUse: "on 1 network interface(s)"}), "active, in use now"},
-		{"role=service", sg("c", legacy(tags.Role, tags.RoleService), fs.Facts{}), "spore.host's own service"},
-		{"permanent tag", sg("d", legacy(tags.Permanent, tags.PermanentTrue), fs.Facts{}), tags.Permanent + "=true"},
-		{"another tool's managed-by", sg("e", legacy(tags.ManagedBy, "lagotto"), fs.Facts{}), "lagotto's (spore-host:managed-by=lagotto)"},
-		{"lagotto's legacy tag", sg("f", legacy("lagotto:managed", "instance-profile"), fs.Facts{}), "lagotto's (lagotto:managed=instance-profile)"},
-		{"calque's legacy tag", sg("g", legacy("calque:managed", "true"), fs.Facts{}), "calque's (calque:managed=true)"},
+		{"permanent (a stack made it)", sg("spawn-a", legacy(), fs.Facts{Stack: "spawn-bot"}), "permanent: adopt tags only residue and litter"},
+		{"active", sg("spawn-b", legacy(), fs.Facts{InUse: "on 1 network interface(s)"}), "active, in use now"},
+		{"role=service", sg("spawn-c", legacy(tags.Role, tags.RoleService), fs.Facts{}), "spore.host's own service"},
+		{"permanent tag", sg("spawn-d", legacy(tags.Permanent, tags.PermanentTrue), fs.Facts{}), tags.Permanent + "=true"},
+		{"another tool's managed-by", sg("spawn-e", legacy(tags.ManagedBy, "lagotto"), fs.Facts{}), "lagotto's (spore-host:managed-by=lagotto)"},
+		{"lagotto's legacy tag", sg("spawn-f", legacy("lagotto:managed", "instance-profile"), fs.Facts{}), "lagotto's (lagotto:managed=instance-profile)"},
+		{"calque's legacy tag", sg("spawn-g", legacy("calque:managed", "true"), fs.Facts{}), "calque's (calque:managed=true)"},
 		{"another tool's name", sg("calque-nfs-sg", legacy(), fs.Facts{}), "calque's, by its name"},
-		{"spawn's already", sg("h", legacy(tags.ManagedBy, "spawn"), fs.Facts{}), "carries spore-host:managed-by=\"spawn\" already"},
-		{"an empty managed-by", sg("i", legacy(tags.ManagedBy, ""), fs.Facts{}), "carries spore-host:managed-by=\"\" already"},
+		{"spawn's already", sg("spawn-h", legacy(tags.ManagedBy, "spawn"), fs.Facts{}), "carries spore-host:managed-by=\"spawn\" already"},
+		{"an empty managed-by", sg("spawn-i", legacy(tags.ManagedBy, ""), fs.Facts{}), "carries spore-host:managed-by=\"\" already"},
 		{"the boundary", row(fs.TypeManagedPolicy, fs.RegionGlobal, "spawn-instance-boundary", "arn:aws:iam::"+acct+":policy/spore-host/spawn-instance-boundary",
 			nil, fs.Facts{}), "permissions boundary"},
 		{"the user lifecycle policy", row(fs.TypeManagedPolicy, fs.RegionGlobal, fs.UserLifecyclePolicyName, "arn:aws:iam::"+acct+":policy/spore-host/"+fs.UserLifecyclePolicyName,
 			nil, fs.Facts{}), "user lifecycle policy"},
 		{"the infra account", func() footprint.Resource {
-			r := footprint.Resource{ARN: "arn:aws:iam::" + fs.InfraAccountID + ":role/spawn-x", Type: fs.TypeRole, Region: fs.RegionGlobal, Name: "spawn-x", Tags: legacy()}
+			r := footprint.Resource{ARN: "arn:aws:iam::" + fs.InfraAccountID + ":role/spawn-instance-x", Type: fs.TypeRole, Region: fs.RegionGlobal, Name: "spawn-instance-x", Tags: legacy()}
 			fs.Finish(&r, fs.Facts{Account: fs.InfraAccountID})
 			return r
 		}(), "permanent"},
@@ -614,8 +512,26 @@ func TestExcludedRowsAreSkippedWithTheirReason(t *testing.T) {
 			nil, fs.Facts{}), "cannot carry tags"},
 		{"an instance", row(fs.TypeInstance, "us-east-1", "i-0123456789abcdef0", "arn:aws:ec2:us-east-1:"+acct+":instance/i-0123456789abcdef0",
 			legacy(), fs.Facts{}), "terminated"},
-		{"a type adopt has no tagger for", row("AWS::EC2::LaunchTemplate", "us-east-1", "lt-1", "arn:aws:ec2:us-east-1:"+acct+":launch-template/lt-1",
-			legacy(), fs.Facts{}), "adopt does not tag AWS::EC2::LaunchTemplate"},
+		{"a type spawn registers no names for", row("AWS::EC2::LaunchTemplate", "us-east-1", "lt-1", "arn:aws:ec2:us-east-1:"+acct+":launch-template/lt-1",
+			legacy(), fs.Facts{}), "is not one spawn registers for AWS::EC2::LaunchTemplate"},
+		// spawn#1658: only a name spawn registers for the type is adopted. The
+		// live review's rows that are not spawn's: the sweep's cross-account
+		// role (spawn:managed only, made by EnsureSweepCrossAccountRole, which
+		// no teardown deletes), the portal's roles (their own tags), and an
+		// old profile named like spawn's role.
+		{"the sweep's cross-account role", roleRow("SpawnSweepCrossAccountRole", legacy(), fs.Facts{}),
+			"its name \"SpawnSweepCrossAccountRole\" is not one spawn registers"},
+		{"the portal's role", roleRow("spore-portal-e2e", map[string]string{"managedby": "spore-portal", "project": "spore-host", "component": "e2e"}, fs.Facts{}),
+			"its name \"spore-portal-e2e\" is not one spawn registers"},
+		{"a profile named like spawn's role", row(fs.TypeInstanceProfile, fs.RegionGlobal, "spored-instance-role",
+			"arn:aws:iam::"+acct+":instance-profile/spored-instance-role", legacy(), fs.Facts{}), "is not one spawn registers"},
+		{"a member stack's role", roleRow("spawn-ttl-reaper-ec2-role", legacy(), fs.Facts{}), "is not one spawn registers"},
+		{"a type with no names: a Lambda", row(fs.TypeFunction, "us-east-1", "spawn-ttl-reaper-selfscan", "arn:aws:lambda:us-east-1:"+acct+":function:spawn-ttl-reaper-selfscan",
+			legacy(), fs.Facts{Residue: "spore.host control-plane machinery"}), "spawn registers no names for this type"},
+		{"a type with no names: a log group", row(fs.TypeLogGroup, "us-east-1", "/aws/lambda/spawn-x", "arn:aws:logs:us-east-1:"+acct+":log-group:/aws/lambda/spawn-x",
+			legacy(), fs.Facts{Residue: "spore.host control-plane machinery"}), "spawn registers no names for this type"},
+		{"a type with no names: a topic", row(fs.TypeTopic, "us-east-1", "spawn-pipeline-abc", "arn:aws:sns:us-east-1:"+acct+":spawn-pipeline-abc",
+			legacy(), fs.Facts{}), "spawn registers no names for this type"},
 	} {
 		t.Run(c.what, func(t *testing.T) {
 			w := newWorld()
@@ -726,7 +642,7 @@ func TestABucketWithSystemTagsIsSkipped(t *testing.T) {
 	own := legacy("aws:cloudformation:stack-name", "spawn-gone")
 	w.set(b, own)
 	r := row(fs.TypeBucket, "us-east-1", b, "arn:aws:s3:::"+b, own, fs.Facts{Litter: "its stack spawn-gone no longer exists"})
-	if ok, why := Candidate(r); !ok {
+	if ok, why := Candidate(r, acct); !ok {
 		t.Fatalf("fixture: %s", why)
 	}
 	acts := run(t, report(r), w.taggers(), Options{Apply: true, Now: now})
@@ -759,7 +675,7 @@ func TestABucketIsReadAndTaggedInItsRegion(t *testing.T) {
 		return w.answer(service, op, in)
 	})
 	r := row(fs.TypeBucket, "us-west-2", b, "arn:aws:s3:::"+b, nil, fs.Facts{UserData: "may hold the user's data"})
-	if ok, why := Candidate(r); !ok || r.Class != footprint.ClassResidue {
+	if ok, why := Candidate(r, acct); !ok || r.Class != footprint.ClassResidue {
 		t.Fatalf("fixture: %s %s", r.Class, why)
 	}
 	acts := run(t, report(r), New(cfg, acct), Options{Apply: true, Now: now})
@@ -784,12 +700,11 @@ func TestAFailedWriteFailsItsRowAndTheRestRun(t *testing.T) {
 	w.set(vol, legacy())
 	w.errOn["IAM.TagRole"] = sdkanswer.Err("AccessDenied")
 	w.errOn["EC2.DescribeVolumes"] = sdkanswer.Err("UnauthorizedOperation")
-	topic := "arn:aws:sns:us-east-1:" + acct + ":spawn-pipeline-abc"
-	w.set(topic, legacy())
+	w.set("spawn-pool-run1", legacy())
 	acts := run(t, report(
 		roleRow("spawn-instance-a", legacy(), fs.Facts{}),
 		row(fs.TypeVolume, "us-east-1", vol, "arn:aws:ec2:us-east-1:"+acct+":volume/"+vol, legacy(), fs.Facts{}),
-		row(fs.TypeTopic, "us-east-1", "spawn-pipeline-abc", topic, legacy(), fs.Facts{}),
+		row(fs.TypeQueue, "us-east-1", "spawn-pool-run1", "arn:aws:sqs:us-east-1:"+acct+":spawn-pool-run1", legacy(), fs.Facts{}),
 	), w.taggers(), Options{Apply: true, Now: now})
 	if acts[0].Outcome != OutcomeFailed || acts[0].Err == nil || !strings.Contains(acts[0].Err.Error(), "AccessDenied") ||
 		!strings.Contains(acts[0].Err.Error(), "role/spawn-instance-a") {
@@ -798,7 +713,7 @@ func TestAFailedWriteFailsItsRowAndTheRestRun(t *testing.T) {
 	if acts[1].Outcome != OutcomeFailed || acts[1].Err == nil || !strings.Contains(acts[1].Err.Error(), "re-read") {
 		t.Errorf("the failed re-read: %s %v", acts[1].Outcome, acts[1].Err)
 	}
-	if acts[2].Outcome != OutcomeAdopted || w.writes["SNS.TagResource "+topic] == nil {
+	if acts[2].Outcome != OutcomeAdopted || w.writes["SQS.TagQueue spawn-pool-run1"] == nil {
 		t.Errorf("the row after the failures: %s %s %v", acts[2].Outcome, acts[2].Reason, acts[2].Err)
 	}
 }
@@ -875,7 +790,7 @@ func TestOnlySelectsExactlyTheNamedRows(t *testing.T) {
 		row(fs.TypeQueue, "us-east-1", "spawn-pool-run1", "arn:aws:sqs:us-east-1:"+acct+":spawn-pool-run1", legacy(), fs.Facts{}),
 	}
 	for _, r := range rows {
-		if ok, why := Eligible(r, New(aws.Config{}, acct)); !ok {
+		if ok, why := Eligible(r, acct, New(aws.Config{}, acct)); !ok {
 			t.Fatalf("fixture %s is no candidate: %s", r.Name, why)
 		}
 	}

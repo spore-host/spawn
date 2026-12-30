@@ -87,9 +87,9 @@ func TestNestedSpawnRoleFromCallerARNMatchesTheStoredNameExactly(t *testing.T) {
 // by SetupSporedIAMRole, since GetRole ignores case) reaches it.
 func TestSharedSporedIdentityIsKeptWhateverItsCase(t *testing.T) {
 	for _, r := range []ManagedResource{
-		{Service: "iam", ResourceType: "role", ID: "Spored-Instance-Role"},
-		{Service: "iam", ResourceType: "role", ID: "SPORED-INSTANCE-ROLE"},
-		{Service: "iam", ResourceType: "instance-profile", ID: "Spored-Instance-Profile"},
+		{Service: "iam", ResourceType: "role", ID: "Spored-Instance-Role", Tags: spawnT()},
+		{Service: "iam", ResourceType: "role", ID: "SPORED-INSTANCE-ROLE", Tags: spawnT()},
+		{Service: "iam", ResourceType: "instance-profile", ID: "Spored-Instance-Profile", Tags: spawnT()},
 	} {
 		if !IsSharedSporedIdentity(r) {
 			t.Errorf("IsSharedSporedIdentity(%s %s) = false; IAM takes it for spawn's shared identity", r.ResourceType, r.ID)
@@ -99,7 +99,7 @@ func TestSharedSporedIdentityIsKeptWhateverItsCase(t *testing.T) {
 		}
 	}
 	// The control: a per-run role is still reclaimable.
-	if perRun := (ManagedResource{Service: "iam", ResourceType: "role", ID: "spawn-instance-b4848ca7"}); !IsLikelyOrphan(perRun, false) {
+	if perRun := (ManagedResource{Service: "iam", ResourceType: "role", ID: "spawn-instance-b4848ca7", Tags: spawnT()}); !IsLikelyOrphan(perRun, false) {
 		t.Error("a per-run spawn-instance-<hash> role is no longer an orphan in an idle account")
 	}
 }

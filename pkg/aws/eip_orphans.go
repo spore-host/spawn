@@ -7,6 +7,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	libtags "github.com/spore-host/libs/tags"
 )
 
 // LaunchInstanceGone is the LaunchInstanceState of a spawn-allocated Elastic IP
@@ -15,8 +16,9 @@ const LaunchInstanceGone = "gone"
 
 // IsOrphanedSpawnAddress is THE definition of an orphaned launch Elastic IP on
 // the CLI side (#1232): an address spawn allocated for a multi-interface EFA
-// launch (#661, IsSpawnAllocatedAddress), associated with nothing, whose tagged
-// instance is terminated or no longer exists. `spawn cleanup` releases exactly
+// launch and tagged spore-host:managed-by=spawn (#661, IsSpawnAllocatedAddress),
+// associated with nothing, whose tagged instance is terminated or no longer
+// exists. `spawn cleanup` releases exactly
 // these, and `spawn list` / `spawn status` warn about exactly these.
 //
 // The instance check matters because an unassociated launch address is not
@@ -109,8 +111,11 @@ func (c *Client) FindOrphanedSpawnAddresses(ctx context.Context, region string) 
 }
 
 func findOrphanedSpawnAddresses(ctx context.Context, api orphanAddressAPI, region string) ([]ManagedResource, error) {
+	// spawn's own (spawn#1658): spore-host:managed-by=spawn, not the legacy
+	// spawn:managed=true, which an older spawn's launch address carries
+	// alone and another tool's launch through spawn's library carries too.
 	out, err := api.DescribeAddresses(ctx, &ec2.DescribeAddressesInput{
-		Filters: []ec2types.Filter{{Name: aws.String("tag:spawn:managed"), Values: []string{"true"}}},
+		Filters: []ec2types.Filter{{Name: aws.String("tag:" + libtags.ManagedBy), Values: []string{string(libtags.ToolSpawn)}}},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("describe Elastic IPs in %s: %w", region, err)

@@ -21,7 +21,8 @@ import (
 // deploy` tags them since #1810, are the reaper's machinery: tagged, residue,
 // and never deletable, the same as its function. Before #1810 the schedule
 // rule and the log group kept no tags on an upgraded reaper and were
-// legacy-name; tagging them changes their ownership and nothing else, so no
+// legacy-name (foreign since spawn#1658); tagging them changes their
+// ownership and nothing else, so no
 // plan deletes them while the reaper is live.
 func TestFootprintClassesTheReapersTaggedRulesAndLogGroupLikeItsFunction(t *testing.T) {
 	for _, tagged := range []bool{true, false} {
@@ -60,7 +61,7 @@ func TestFootprintClassesTheReapersTaggedRulesAndLogGroupLikeItsFunction(t *test
 		for _, r := range c.FootprintReport(context.Background(), in).Resources {
 			by[r.Type+" "+r.Name] = r
 		}
-		own := footprint.OwnershipLegacyName
+		own := footprint.OwnershipForeign
 		if tagged {
 			own = footprint.OwnershipTagged
 		}

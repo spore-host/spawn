@@ -60,6 +60,7 @@ func adoptWorld() (*footprint.Report, *stubTagger) {
 		adoptRole("spawn-instance-new", map[string]string{tags.ManagedBy: "spawn"}, fs.Facts{}),
 		adoptRole("calque-worker", map[string]string{tags.ManagedBy: "calque"}, fs.Facts{}),
 		adoptRole("spawn-instance-other", old, fs.Facts{}),
+		adoptRole("SpawnSweepCrossAccountRole", old, fs.Facts{}),
 	}
 	s := &stubTagger{live: map[string]map[string]string{"spawn-instance-old": old, "spawn-instance-other": old},
 		wrote: map[string]map[string]string{}, failing: map[string]error{}}
@@ -67,8 +68,9 @@ func adoptWorld() (*footprint.Report, *stubTagger) {
 }
 
 // The dry run says so, loudly, first and last; lists what it would adopt
-// with the tags and why, and the legacy-name rows it skips with why; counts
-// the rest; and writes nothing (spawn#1811).
+// with the tags and why, and the rows no tool claims that it skips with why
+// (foreign since spawn#1658: a name spawn does not register among them);
+// counts the rest; and writes nothing (spawn#1811).
 func TestFootprintAdoptDryRunIsLoudAndWritesNothing(t *testing.T) {
 	rep, s := adoptWorld()
 	var out strings.Builder
@@ -81,12 +83,14 @@ func TestFootprintAdoptDryRunIsLoudAndWritesNothing(t *testing.T) {
 		"spawn footprint --adopt — DRY RUN: nothing is tagged",
 		"Would adopt (2)",
 		"arn:  arn:aws:iam::" + adoptAcct + ":role/spawn-instance-old",
-		"why:  legacy-name litter",
+		"why:  spawn's name, no spore-host:managed-by: litter",
 		"tags: spore-host:adopted=2026-12-29T12:00:00Z spore-host:created=2026-12-29T12:00:00Z spore-host:managed-by=spawn spore-host:schema=1 spore-host:scope=global",
-		"Skipped (1)",
+		"Skipped (2)",
 		"spawn-instance-busy",
 		"active, in use now",
-		"Not candidates (2): 1 tagged spore-host:managed-by=spawn already, 1 another tool's (foreign)",
+		"SpawnSweepCrossAccountRole",
+		`its name "SpawnSweepCrossAccountRole" is not one spawn registers`,
+		"Not candidates (2): 1 tagged spore-host:managed-by=spawn already, 1 another tool's",
 		"DRY RUN: nothing was written",
 		"--only <arn> for each",
 		"--yes without --only is refused",
@@ -119,7 +123,7 @@ func TestFootprintAdoptAppliesAndAFailedRowFailsTheCommand(t *testing.T) {
 		t.Errorf("the row after the failure was not tagged: %v", s.wrote)
 	}
 	got := out.String()
-	for _, want := range []string{"APPLYING", "Adopted (1)", "Failed (1)", "Not named by --only (3)", "APPLIED: 1 row(s) tagged, 1 failed, 0 skipped at the re-read."} {
+	for _, want := range []string{"APPLYING", "Adopted (1)", "Failed (1)", "Not named by --only (4)", "APPLIED: 1 row(s) tagged, 1 failed, 0 skipped at the re-read."} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the applied output lacks %q:\n%s", want, got)
 		}
@@ -166,7 +170,7 @@ func TestFootprintAdoptDryRunWithOnlyListsOnlyThose(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := out.String()
-	for _, want := range []string{"DRY RUN: nothing is tagged", "Would adopt (1)", "role/spawn-instance-other", "Not named by --only (4)",
+	for _, want := range []string{"DRY RUN: nothing is tagged", "Would adopt (1)", "role/spawn-instance-other", "Not named by --only (5)",
 		"To tag the 1 row(s) under \"Would adopt\", run the same command with --yes."} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the output lacks %q:\n%s", want, got)

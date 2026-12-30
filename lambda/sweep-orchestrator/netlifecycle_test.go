@@ -36,6 +36,8 @@ func cliTags(extra map[string]string) map[string]interface{} {
 		"spawn:sweep-name":  "sw",
 		"spawn:sweep-size":  "4",
 		"spawn:sweep-index": "3",
+		// As a CLI from v0.168.0 on renders it (spawn#1658).
+		"spore-host:managed-by": "spawn",
 	}
 	for k, v := range extra {
 		m[k] = v

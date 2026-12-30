@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strings"
@@ -844,4 +845,27 @@ func keys(m map[string][]byte) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// spawn#1658: a stage's volumes are tagged with its instance's tags, as a
+// foreground launch's are, so a volume an AMI keeps after termination is
+// spawn's (spore-host:managed-by=spawn) and visible, not an untagged leftover.
+func TestStageVolumesCarryTheInstancesTags(t *testing.T) {
+	state, def := twoStagePipeline("stop", time.Now())
+	now := time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC)
+	in := buildStageRunInstancesInput(state, def.GetStage("train"), getStageState(state, "train"), 0, "ami-x", "ud", now)
+	by := map[ec2types.ResourceType]map[string]string{}
+	for _, spec := range in.TagSpecifications {
+		by[spec.ResourceType] = tagMap(spec.Tags)
+	}
+	inst, vol := by[ec2types.ResourceTypeInstance], by[ec2types.ResourceTypeVolume]
+	if vol == nil {
+		t.Fatal("RunInstances input has no volume tag specification")
+	}
+	if !reflect.DeepEqual(inst, vol) {
+		t.Errorf("volume tags %v, want the instance's %v", vol, inst)
+	}
+	if vol["spore-host:managed-by"] != "spawn" {
+		t.Errorf("volume spore-host:managed-by = %q, want spawn", vol["spore-host:managed-by"])
+	}
 }

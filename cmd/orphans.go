@@ -7,6 +7,8 @@ import (
 	"os"
 
 	"github.com/spf13/cobra"
+	libtags "github.com/spore-host/libs/tags"
+
 	"github.com/spore-host/spawn/pkg/aws"
 )
 
@@ -19,8 +21,14 @@ var (
 var orphansCmd = &cobra.Command{
 	Use:   "orphans",
 	Short: "Report spawn-managed resources that look abandoned",
-	Long: `Report spawn-managed resources that appear orphaned — present but with no
-running instance using them:
+	Long: `Report spawn's resources that appear orphaned — present but with no
+running instance using them. Only a resource tagged
+spore-host:managed-by=spawn is spawn's; one found by the legacy
+spawn:managed=true tag alone (made by a spawn before v0.168.0) is counted,
+not judged: review it in 'spawn footprint', where 'spawn footprint --adopt'
+tags it spawn's. Another tool's (its spore-host:managed-by names calque or
+lagotto) is never reported, though a running instance of its keeps the
+shared infrastructure in use. Orphans are:
 
   - EBS volumes in the 'available' state
   - security groups not attached to any instance
@@ -59,7 +67,7 @@ func runOrphans(cmd *cobra.Command, args []string) error {
 	onlyMine := !orphansAll
 
 	var orphans []aws.ManagedResource
-	scopeHidden := 0
+	scopeHidden, notSpawns := 0, 0
 	for _, region := range regions {
 		rs, hidden, derr := client.DiscoverManagedResources(ctx, aws.DiscoverOptions{Region: region, OnlyMine: onlyMine})
 		if derr != nil {
@@ -81,6 +89,8 @@ func runOrphans(cmd *cobra.Command, args []string) error {
 		for _, r := range rs {
 			if aws.IsLikelyOrphan(r, hasRunning) {
 				orphans = append(orphans, r)
+			} else if legacyTagOnly(r) {
+				notSpawns++
 			}
 		}
 	}
@@ -92,6 +102,7 @@ func runOrphans(cmd *cobra.Command, args []string) error {
 		// (#708). This command reporting zero in an account holding 21 orphans is
 		// what made the old --mine behaviour dangerous rather than merely wrong.
 		reportScopeHidden(out, scopeHidden)
+		reportNotSpawns(out, notSpawns)
 		return nil
 	}
 
@@ -107,7 +118,29 @@ func runOrphans(cmd *cobra.Command, args []string) error {
 		fmt.Fprintln(out, "\nRun 'spawn cleanup' to remove these (running instances are never removed).")
 	}
 	reportScopeHidden(out, scopeHidden)
+	reportNotSpawns(out, notSpawns)
 	return nil
+}
+
+// legacyTagOnly reports whether discovery found r by the legacy
+// spawn:managed=true tag alone: it carries no spore-host:managed-by=spawn and
+// names no other tool, so it is not spawn's (spawn#1658), and it is not an
+// Elastic IP (reported whoever's it is), kept by tag or already gone.
+func legacyTagOnly(r aws.ManagedResource) bool {
+	return !aws.OwnedBySpawn(r) && !isOtherTools(r) && !aws.IsKeptByTag(r) &&
+		r.ResourceType != "address" && r.State != "deleted"
+}
+
+// reportNotSpawns names the resources orphans found by the legacy
+// spawn:managed tag alone and did not judge, so that a zero is not taken for
+// an account with no trace of spawn in it (spawn#1658).
+func reportNotSpawns(w io.Writer, n int) {
+	if n <= 0 {
+		return
+	}
+	fmt.Fprintf(w, "\n(%d resource(s) tagged spawn:managed=true alone, with no %s=%s, are not spawn's and were not judged "+
+		"(spawn#1658): 'spawn footprint' lists them, and 'spawn footprint --adopt' tags a reviewed one spawn's.)\n",
+		n, libtags.ManagedBy, libtags.ToolSpawn)
 }
 
 // reportScopeHidden names resources the --mine scope excluded, so a zero result

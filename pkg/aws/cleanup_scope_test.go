@@ -147,7 +147,8 @@ func TestRGTPlacementGroupRowsAreDropped(t *testing.T) {
 // hiding the other.
 func TestSharedSporedIdentityIsNeverAnOrphan(t *testing.T) {
 	for _, id := range []string{SporedRoleName, SporedInstanceProfileName} {
-		r := ManagedResource{Service: "iam", ResourceType: "role", ID: id}
+		// Tagged spawn's, so it is the name that keeps it, not the tag.
+		r := ManagedResource{Service: "iam", ResourceType: "role", ID: id, Tags: spawnT()}
 		// Both with and without something running: the point is that the
 		// hasRunningInstance signal is irrelevant for these.
 		if IsLikelyOrphan(r, false) {
@@ -165,7 +166,7 @@ func TestSharedSporedIdentityIsNeverAnOrphan(t *testing.T) {
 	// A PER-RUN role must still be reclaimable, or the guard would strand the
 	// spawn-instance-<hash> profiles this is meant to leave alone (12 of them
 	// were sitting in the dev account, the oldest three months old).
-	perRun := ManagedResource{Service: "iam", ResourceType: "instance-profile", ID: "spawn-instance-b4848ca7"}
+	perRun := ManagedResource{Service: "iam", ResourceType: "instance-profile", ID: "spawn-instance-b4848ca7", Tags: spawnT()}
 	if IsSharedSporedIdentity(perRun) {
 		t.Error("a per-run spawn-instance-<hash> profile was treated as shared infrastructure")
 	}

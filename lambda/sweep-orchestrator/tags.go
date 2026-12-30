@@ -2,12 +2,14 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	libtags "github.com/spore-host/libs/tags"
 	spawnaws "github.com/spore-host/spawn/pkg/aws"
 )
 
@@ -44,7 +46,8 @@ func getMapParam(params map[string]interface{}, key string) map[string]interface
 // anchored at now (spawnaws.AnchorLaunchTags), and the tags this Lambda owns set
 // from the sweep record: which sweep (a schedule's runs get their ID only when
 // the schedule fires) and which member, and spawn:managed, the rail the TTL
-// reaper's terminate is conditioned on.
+// reaper's terminate is conditioned on. spore-host:managed-by=spawn, spawn's
+// ownership tag, is filled in when the params lack it (spawn#1658).
 //
 // Legacy params' tags are rendered before this, by withMemberBootstrap
 // (#1368). A member still without tags is refused rather than launched with
@@ -81,6 +84,15 @@ func memberTags(state *SweepRecord, config map[string]interface{}, paramIndex in
 		if _, present := raw[k]; !present {
 			tags = append(tags, ec2types.Tag{Key: aws.String(k), Value: aws.String(owned[k])})
 		}
+	}
+	// spawn's ownership tag (spawn#1658), which only spore-host:managed-by=spawn
+	// is: a CLI from v0.168.0 on renders it into the params, but params an
+	// older CLI stored (a recurring schedule's) carry spawn:managed alone, and
+	// their members would otherwise be no resource of spawn's. Filled, never
+	// replaced: the CLI's value stands.
+	if v, _ := raw[libtags.ManagedBy].(string); v == "" {
+		tags = slices.DeleteFunc(tags, func(t ec2types.Tag) bool { return aws.ToString(t.Key) == libtags.ManagedBy })
+		tags = append(tags, ec2types.Tag{Key: aws.String(libtags.ManagedBy), Value: aws.String(string(libtags.ToolSpawn))})
 	}
 	anchored, err := spawnaws.AnchorLaunchTags(tags, now)
 	if err != nil {

@@ -237,9 +237,15 @@ func TestFootprintReportNewSources(t *testing.T) {
 	// outside the footprint, so it is active, and kept (spawn#1720).
 	wantRes(t, by, fs.TypeManagedPolicy+" spored-baseline-policy-v2", footprint.OwnershipTagged, footprint.ClassActive, false)
 
-	wantRes(t, by, fs.TypeStack+" spawn-bot", footprint.OwnershipLegacyName, footprint.ClassPermanent, false)
-	wantRes(t, by, fs.TypeStack+" spawn-reaper-crossaccount", footprint.OwnershipLegacyName, footprint.ClassResidue, false)
-	wantRes(t, by, fs.TypeStack+" spore-member-events", footprint.OwnershipLegacyName, footprint.ClassActive, false)
+	// Only spore-host:managed-by=spawn is spawn's (spawn#1658): a stack with
+	// only spawn's name is foreign, listed and never deleted. One tagged
+	// spore-host:role=service alone is spore.host's own service, not
+	// spawn's, and is not listed at all.
+	if r, ok := by[fs.TypeStack+" spawn-bot"]; ok {
+		t.Errorf("the service's stack (role=service, no managed-by) is listed: %s %s", r.Ownership, r.Class)
+	}
+	wantRes(t, by, fs.TypeStack+" spawn-reaper-crossaccount", footprint.OwnershipForeign, footprint.ClassResidue, false)
+	wantRes(t, by, fs.TypeStack+" spore-member-events", footprint.OwnershipForeign, footprint.ClassActive, false)
 	if _, ok := by[fs.TypeStack+" someone-elses"]; ok {
 		t.Error("a stack not named like spore.host's was listed")
 	}

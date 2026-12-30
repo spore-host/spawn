@@ -14,7 +14,8 @@ import (
 // #1810: PutRule ignores Tags when it updates an existing rule, and
 // CreateLogGroup is the only call that tags a log group, so a reaper first
 // deployed before tagging kept an untagged schedule rule and log group
-// through every upgrade, and `spawn footprint` listed both as legacy-name.
+// through every upgrade, and `spawn footprint` listed both as legacy-name
+// (foreign since spawn#1658).
 
 const retagAccount = "111122223333"
 

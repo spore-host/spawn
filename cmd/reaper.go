@@ -141,9 +141,11 @@ that is wrong — an idle reaper that tidied everything except a bucket has left
 trace while reporting that it has not.
 
 The original concern is answered rather than overruled. The bucket is removed
-only when it is tagged spawn:managed=true AND contains nothing outside
-ttl-reaper/; a bucket that fails either check is reported and kept, with
---force-artifacts to override. So the liberty is only taken over a bucket that is
+only when it is tagged spore-host:managed-by=spawn (and not
+spore-host:role=service) AND contains nothing outside ttl-reaper/; a bucket that fails either check is reported and kept,
+with --force-artifacts to override. A bucket a deploy before v0.168.0 made
+carries only spawn:managed=true, which is no claim of spawn's (spawn#1658):
+'spawn footprint --adopt' tags it once you have reviewed it. So the liberty is only taken over a bucket that is
 provably spawn's and holds only spawn's artifacts.
 
 The bucket is the one deploy used. Deploy records it on the function
@@ -172,7 +174,7 @@ func init() {
 	reaperTeardownCmd.Flags().DurationVar(&reaperIfIdleFor, "if-idle-for", 0,
 		"Only tear down if nothing spawn manages has been active in this account for at least this long, by the reaper's lifecycle verdict, and at most the reaper's account-idle grace (24h unless deployed with --account-idle-grace) and 720h; otherwise report and exit 0")
 	reaperTeardownCmd.Flags().BoolVar(&reaperForceArtifacts, "force-artifacts", false,
-		"Remove the artifact bucket even if it is not tagged spawn:managed=true (for buckets created before the tag existed)")
+		"Remove the artifact bucket even if it is not tagged spore-host:managed-by=spawn (for buckets created before the tag existed, v0.168.0)")
 }
 
 // registerReaperDeployFlags is split out so a test can bind the same flags to a

@@ -7,6 +7,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Only `spore-host:managed-by=spawn` makes a resource spawn's** (#1658,
+  spore-host/spore-host#752). spawn no longer decides ownership from a name,
+  from the legacy `spawn:managed=true` or from `spawn:created-by`. spawn
+  still writes `spawn:managed=true` everywhere it did, because older CLIs,
+  the TTL reaper and the IAM conditions of spawn's roles read it.
+  - **`spawn footprint`** reports no `legacy-name` rows. A row is `tagged`
+    (`spore-host:managed-by=spawn`, not `spore-host:role=service`) or
+    `foreign`. A resource found only by spawn's name or by `spawn:managed`
+    alone (made by a spawn before v0.168.0, or by anyone) is still listed,
+    as `foreign`, never deletable: a user's AMIs, snapshots, key pairs and
+    results buckets among them, and anything a plan must keep because a
+    listed row depends on it. A resource tagged `spore-host:role=service`
+    (spore.host's own service) is not listed at all, unless it also carries
+    spawn's tag or a listed row depends on it; then it is `foreign`. The
+    deletion rule is unchanged: tag, registered name, class and a live
+    re-check.
+  - **`spawn footprint --adopt`** candidates are now `foreign` residue and
+    litter rows that no tool claims, not tagged `spore-host:role=service`,
+    whose name is one spawn registers for the type (a name `spawn teardown`
+    may delete, such as `spawn-instance-*`, `spored-instance-role` or
+    `spawn-pool-*`), or the self-hosted reaper's artifact bucket under its
+    default name. Every earlier exclusion stays, and `--yes` still requires
+    `--only`. A row whose name spawn does not register is skipped with why:
+    `SpawnSweepCrossAccountRole`, `spore-portal-*` roles, a `spored-instance-role`
+    instance profile, the member stacks' roles. Lambda functions, log
+    groups, DynamoDB tables, EventBridge buses and rules, SNS topics, FSx
+    and Spot requests are refused: spawn registers no name for them, so
+    tagging one would change nothing it deletes. A self-hosted reaper's are
+    tagged by `spawn reaper deploy`. `spawn footprint` no longer calls those
+    services' tag-write or re-read actions.
+  - **`spawn cleanup`, `spawn orphans` and `spawn cleanup --elastic-ips`**
+    act only on what is tagged `spore-host:managed-by=spawn`. Discovery
+    finds resources tagged `spawn:managed=true` or
+    `spore-host:managed-by=spawn`. What it finds by `spawn:managed` alone
+    is reported, with why and how to adopt it, and never removed. Another
+    tool's resource is refused whatever its type, not only IAM: a stopped
+    instance calque or lagotto launched through spawn, or that launch's
+    Elastic IP. A running instance of any tool found by either tag still
+    stops `spawn cleanup`. `spawn orphans` counts the `spawn:managed`-only
+    resources it did not judge. `RemoveResource` refuses a resource that
+    is not spawn's before any call. `spawn list` and `spawn status` warn
+    only about spawn's own orphaned launch Elastic IPs.
+  - **`spawn reaper teardown`** and the reaper's self-removal plan remove
+    the artifact bucket when it is tagged `spore-host:managed-by=spawn` and
+    not `spore-host:role=service`, with or without `spawn:managed`. Before,
+    they required `spawn:managed=true`, so a bucket `spawn footprint
+    --adopt` had tagged (which writes no `spawn:managed`) was kept. A
+    bucket a deploy from v0.127.0 to v0.167.x made carries
+    `spawn:managed=true` alone, and one made before v0.127.0 has no tags.
+    Either is kept, with a `spawn footprint --adopt --only <arn> --yes`
+    hint, until it is adopted or `--force-artifacts` is given.
+    `spawn reaper deploy` tags a bucket it creates with both tags. It
+    still never tags an existing bucket (#1086).
+  - Sweep members launched from params a CLI before v0.168.0 stored (a
+    recurring schedule's) get `spore-host:managed-by=spawn` from the sweep
+    orchestrator, which only filled in `spawn:managed` before. Pipeline
+    stage volumes now carry their instance's tags; they had none.
+  - `pkg/aws` gains `OwnedBySpawn`, `OtherTool` and `IsLaunchAddress`.
+    `IsSpawnAllocatedAddress` now also requires
+    `spore-host:managed-by=spawn`. `DiscoverManagedResources` and the
+    placement-group scan read both tags.
+
 ### Fixed
 
 - **`spawn footprint` gives every listed S3 bucket its real region**

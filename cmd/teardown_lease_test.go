@@ -863,7 +863,7 @@ func TestTeardownReapStopsAndGivesBackAfterALostLease(t *testing.T) {
 // read or written, and the result is reap's.
 func TestTeardownReapWithNothingDeletableTakesNoLease(t *testing.T) {
 	rs := tdResources()[3:]                                 // the security group
-	rs[0].Tags = map[string]string{"spawn:managed": "true"} // a legacy name match only: kept
+	rs[0].Tags = map[string]string{"spawn:managed": "true"} // spawn:managed only, foreign (spawn#1658): kept
 	plan := planFile(t, rs, nil)
 	tables := newTDTables(t)
 	d := &leaseDeleter{t: t, tables: tables}

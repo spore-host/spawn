@@ -258,26 +258,49 @@ func TestCleanup_AnotherToolsDualClaimedIAMIsNotSpawns(t *testing.T) {
 		}
 	}
 
-	// spawn's own, with managed-by=spawn or legacy tags alone.
-	for _, tags := range []map[string]string{
-		{"spawn:managed": "true", "spawn:created-by": "spawn", libtags.ManagedBy: "spawn"},
-		{"spawn:managed": "true", "spawn:created-by": "spawn"},
-	} {
-		own := ManagedResource{Service: "iam", ResourceType: "role", ID: "spawn-instance-b4848ca7", Tags: tags}
-		if isOtherToolsIAM(own) || !IsLikelyOrphan(own, false) {
-			t.Errorf("spawn's own per-task role (%v) is no longer an orphan in an idle account", tags)
-		}
-		m := newIAMModel()
-		if err := m.client(t).RemoveResource(context.Background(), own); err != nil || m.called("DeleteRole") != 1 {
-			t.Errorf("RemoveResource(spawn's own role) = %v, DeleteRole calls %d; want it deleted", err, m.called("DeleteRole"))
-		}
+	// spawn's own: tagged spore-host:managed-by=spawn.
+	own := ManagedResource{Service: "iam", ResourceType: "role", ID: "spawn-instance-b4848ca7",
+		Tags: map[string]string{"spawn:managed": "true", "spawn:created-by": "spawn", libtags.ManagedBy: "spawn"}}
+	if isOtherToolsIAM(own) || !IsLikelyOrphan(own, false) {
+		t.Errorf("spawn's own per-task role (%v) is no longer an orphan in an idle account", own.Tags)
+	}
+	m := newIAMModel()
+	if err := m.client(t).RemoveResource(context.Background(), own); err != nil || m.called("DeleteRole") != 1 {
+		t.Errorf("RemoveResource(spawn's own role) = %v, DeleteRole calls %d; want it deleted", err, m.called("DeleteRole"))
 	}
 
-	// Only IAM: an Elastic IP spawn allocated for another tool's launch
-	// carries that tool's managed-by, and its release is unchanged here.
-	eip := ManagedResource{Service: "ec2", ResourceType: "address", ID: "eipalloc-1",
-		Tags: map[string]string{"spawn:managed": "true", libtags.ManagedBy: "calque", ElasticIPInstanceTagKey: "i-1"}}
+	// spawn#1658: the legacy tags alone are no claim of spawn's. Such a role
+	// is not an orphan, and RemoveResource refuses it before any IAM call.
+	legacy := ManagedResource{Service: "iam", ResourceType: "role", ID: "spawn-instance-b4848ca7",
+		Tags: map[string]string{"spawn:managed": "true", "spawn:created-by": "spawn"}}
+	if IsLikelyOrphan(legacy, false) {
+		t.Error("a role tagged spawn:managed alone is an orphan: `spawn cleanup --yes` would delete it")
+	}
+	m = newIAMModel()
+	err := m.client(t).RemoveResource(context.Background(), legacy)
+	if err == nil || !strings.Contains(err.Error(), "is not tagged "+libtags.ManagedBy+"=spawn") {
+		t.Errorf("RemoveResource(spawn:managed-only role) = %v, want a refusal naming %s=spawn", err, libtags.ManagedBy)
+	}
+	if len(m.calls) != 0 {
+		t.Errorf("RemoveResource(spawn:managed-only role) made IAM calls: %v", m.calls)
+	}
+
+	// The IAM rule is IAM's, but the refusal reaches everything: an Elastic
+	// IP spawn's library allocated for another tool's launch carries that
+	// tool's managed-by, and is that tool's.
+	eip := ManagedResource{Service: "ec2", ResourceType: "address", ID: "eipalloc-1", State: "unassociated",
+		LaunchInstanceState: LaunchInstanceGone,
+		Tags:                map[string]string{"spawn:managed": "true", libtags.ManagedBy: "calque", ElasticIPInstanceTagKey: "i-1"}}
 	if isOtherToolsIAM(eip) {
 		t.Error("the IAM rule reached an Elastic IP")
+	}
+	if tool, ok := OtherTool(eip); !ok || tool != libtags.ToolCalque {
+		t.Errorf("OtherTool(calque's launch address) = %q, %v; want calque", tool, ok)
+	}
+	if IsOrphanedSpawnAddress(eip) {
+		t.Error("calque's launch address is spawn's orphan: `spawn cleanup --elastic-ips` would release it")
+	}
+	if err := (&Client{}).RemoveResource(context.Background(), eip); err == nil || !strings.Contains(err.Error(), "spawn does not own it") {
+		t.Errorf("RemoveResource(calque's launch address) = %v, want a refusal", err)
 	}
 }

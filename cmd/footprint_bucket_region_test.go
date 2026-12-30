@@ -29,7 +29,7 @@ import (
 // bucket is in us-west-2 and the credentials default to us-east-1. The
 // footprint takes the bucket's region from the bucket listing (S3 names it
 // only to a ListBuckets that carries a parameter), so the bucket is
-// legacy-name residue rather than region-unknown user data, and adopt
+// foreign residue (spawn#1658) rather than region-unknown user data, and adopt
 // re-reads and tags it in us-west-2, scoped to us-west-2. A bucket call sent
 // to another region is answered as S3 does, with a redirect.
 func TestFootprintAdoptTagsTheReaperBucketInItsRegion(t *testing.T) {
@@ -76,8 +76,8 @@ func TestFootprintAdoptTagsTheReaperBucketInItsRegion(t *testing.T) {
 	if i < 0 {
 		t.Fatalf("%s is not in the footprint", bucket)
 	}
-	if r := full.Resources[i]; r.Region != "us-west-2" || r.Class != footprint.ClassResidue || r.Ownership != footprint.OwnershipLegacyName {
-		t.Fatalf("%s: region %q, %s %s (%s); want us-west-2, legacy-name residue", bucket, r.Region, r.Ownership, r.Class, r.Reason)
+	if r := full.Resources[i]; r.Region != "us-west-2" || r.Class != footprint.ClassResidue || r.Ownership != footprint.OwnershipForeign {
+		t.Fatalf("%s: region %q, %s %s (%s); want us-west-2, foreign residue", bucket, r.Region, r.Ownership, r.Class, r.Reason)
 	}
 
 	var out strings.Builder

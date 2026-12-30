@@ -69,7 +69,7 @@ type FootprintInput struct {
 // Every gap is also one of the report's Warnings. A warning that is not a gap
 // leaves out only rows that keep nothing (a kind the plan never deletes and
 // nothing depends on, or one that is only ever depended on), or was taken in
-// the direction that keeps the resource: untagged, so legacy-name, which is
+// the direction that keeps the resource: untagged, so foreign, which is
 // never deleted; an id for a name, which matches no pattern.
 //
 // `spawn footprint -o json` writes them as the report's "gaps" (spawn#1689),
@@ -160,6 +160,7 @@ func (c *Client) footprintReport(ctx context.Context, in FootprintInput) (*footp
 		f.Account = in.Account
 		fs.Finish(r, *f)
 	}
+	b.res = withoutServiceOnly(b.res)
 	sort.SliceStable(b.res, func(i, j int) bool {
 		if b.res[i].Type != b.res[j].Type {
 			return b.res[i].Type < b.res[j].Type
@@ -169,6 +170,46 @@ func (c *Client) footprintReport(ctx context.Context, in FootprintInput) (*footp
 	rep.Resources = b.res
 	rep.Warnings = b.warnings
 	return rep, b.gaps
+}
+
+// withoutServiceOnly is res without the rows of spore.host's own service
+// that make no claim of spawn's (footprintspawn.ServiceOnly: tagged
+// spore-host:role=service, not spore-host:managed-by=spawn). They are not
+// spawn's, so the report does not list them (spawn#1658); in the infra
+// account they were most of its rows. Their facts were read with the rest,
+// so what they show is still counted: an instance profile a service instance
+// uses is still in use.
+//
+// One is kept, as foreign (never deleted), while it depends on a row that is
+// listed: a kept row keeps what it depends on (footprint.Execute skips it),
+// so leaving it out would let a plan delete what the service uses. That
+// holds through a chain of them.
+func withoutServiceOnly(res []footprint.Resource) []footprint.Resource {
+	listed := make(map[string]bool, len(res))
+	for _, r := range res {
+		if !fs.ServiceOnly(r.Tags) {
+			listed[r.ARN] = true
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, r := range res {
+			if listed[r.ARN] {
+				continue
+			}
+			if slices.ContainsFunc(r.DependsOn, func(d string) bool { return listed[d] }) {
+				listed[r.ARN] = true
+				changed = true
+			}
+		}
+	}
+	out := make([]footprint.Resource, 0, len(res))
+	for _, r := range res {
+		if listed[r.ARN] {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // GatherFootprint runs the scans FootprintReport builds on, for regions: the
@@ -379,7 +420,10 @@ func (b *fpBuilder) addManaged(m ManagedResource) {
 		}
 	case fs.TypeEIP:
 		switch {
-		case !IsSpawnAllocatedAddress(m):
+		case !IsLaunchAddress(m):
+			// A launch address an older spawn tagged spawn:managed alone is
+			// residue like any other, and foreign (spawn#1658): listed for
+			// --adopt, never released unadopted.
 			f.UserData = "an Elastic IP spawn did not allocate is the user's (#262)"
 		case m.State != "unassociated":
 			f.InUse = "associated (" + m.State + ")"
@@ -487,7 +531,7 @@ func (b *fpBuilder) scanPolicies(ctx context.Context) {
 			if err != nil {
 				// Untagged, not the pages read before the failure: one
 				// could carry managed-by=spawn and a later one the
-				// permanent tag. Untagged is legacy-name, never deleted.
+				// permanent tag. Untagged is foreign, never deleted.
 				tags = map[string]string{}
 				b.warn(fmt.Sprintf("iam policy %s: tags: %v (reading them needs iam:ListPolicyTags)", arn, err))
 			}
@@ -1277,7 +1321,7 @@ func (b *fpBuilder) enrichIAM(ctx context.Context) {
 				page, err := p.NextPage(ctx)
 				if err != nil {
 					// Not a gap: the role is left untagged (not with the
-					// pages read before the failure), so legacy-name,
+					// pages read before the failure), so foreign,
 					// never deleted; and a kept role keeps its policies.
 					tags = map[string]string{}
 					b.warn(fmt.Sprintf("iam role %s: tags: %v (reading them needs iam:ListRoleTags)", r.Name, err))
@@ -1406,7 +1450,7 @@ func (b *fpBuilder) enrichBuckets(ctx context.Context) {
 					r.Tags[aws.ToString(t.Key)] = aws.ToString(t.Value)
 				}
 			} else if !strings.Contains(err.Error(), "NoSuchTagSet") {
-				// Not a gap: left untagged, so legacy-name, never deleted.
+				// Not a gap: left untagged, so foreign, never deleted.
 				b.warn(fmt.Sprintf("s3 bucket %s: tags: %v", r.Name, err))
 			}
 		}
@@ -1452,7 +1496,7 @@ func bucketEmpty(ctx context.Context, sc *s3.Client, bucket, owner string) (bool
 // enrichControlPlaneTags reads the tags of the name-matched Lambda
 // functions, log groups, tables, buses and rules, so their ownership is
 // read from their tags rather than assumed from their names. A failed read
-// leaves the resource untagged: legacy-name, which is never deleted.
+// leaves the resource untagged: foreign, which is never deleted.
 func (b *fpBuilder) enrichControlPlaneTags(ctx context.Context) {
 	for i := range b.res {
 		r := &b.res[i]

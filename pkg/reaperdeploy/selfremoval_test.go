@@ -314,6 +314,15 @@ func TestPlanSelfRemovalBucketRule(t *testing.T) {
 	}{
 		{name: "tagged and only artifacts", s3: srTaggedBucket(), wantHow: HowDirect, inReason: "2 ttl-reaper/ object(s)"},
 		{name: "untagged", s3: &fakeS3{bucketExists: true, objects: []string{"ttl-reaper/v1.zip"}}, wantHow: HowKept, inReason: "--force-artifacts"},
+		// spawn#1658: spawn:managed=true alone is no claim of spawn's;
+		// spore-host:managed-by=spawn is, with or without it (an adopted
+		// bucket has none), unless the bucket is role=service.
+		{name: "tagged spawn:managed alone", s3: &fakeS3{bucketExists: true, tagged: true, legacyTagged: true, objects: []string{"ttl-reaper/v1.zip"}},
+			wantHow: HowKept, inReason: "spawn footprint --adopt --only arn:aws:s3:::spawn-reaper-artifacts-"},
+		{name: "adopted: spore-host tags, no spawn:managed", s3: &fakeS3{bucketExists: true, tagSet: adoptedBucketTags(), objects: []string{"ttl-reaper/v1.zip"}},
+			wantHow: HowDirect, inReason: "1 ttl-reaper/ object(s)"},
+		{name: "role=service", s3: &fakeS3{bucketExists: true, tagSet: adoptedBucketTags(libtags.Role, libtags.RoleService), objects: []string{"ttl-reaper/v1.zip"}},
+			wantHow: HowKept, inReason: "not tagged spore-host:managed-by=spawn (or tagged spore-host:role=service)"},
 		{name: "repurposed", s3: &fakeS3{bucketExists: true, tagged: true, objects: []string{"ttl-reaper/v1.zip", "results/data.csv"}}, wantErr: ErrRepurposedBucket},
 		{name: "already gone", s3: &fakeS3{headErr: &s3types.NotFound{}}, wantHow: HowKept, inReason: "already gone"},
 		{name: "unreadable", s3: &fakeS3{headErr: errors.New("AccessDenied")}, anyErr: true},

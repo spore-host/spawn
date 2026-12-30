@@ -7,6 +7,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	libtags "github.com/spore-host/libs/tags"
 )
 
 // placementGroupAPI is the slice of EC2 that the placement-group sweep needs.
@@ -15,8 +16,9 @@ type placementGroupAPI interface {
 	DescribeInstances(ctx context.Context, in *ec2.DescribeInstancesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error)
 }
 
-// scanPlacementGroups lists spawn-managed cluster placement groups and returns
-// them as ManagedResources, with State set to "empty" or "in-use".
+// scanPlacementGroups lists the cluster placement groups tagged
+// spawn:managed=true or spore-host:managed-by=spawn and returns them as
+// ManagedResources, with State set to "empty" or "in-use".
 //
 // Scanned separately rather than coming from the Resource Groups Tagging API
 // like security groups and volumes do — spawn tags every placement group it
@@ -47,21 +49,25 @@ func (c *Client) scanPlacementGroups(ctx context.Context, cfg aws.Config, region
 // reporting an in-use group as an orphan would send the operator after something
 // they must not remove.
 func scanPlacementGroupsWith(ctx context.Context, api placementGroupAPI, region string) ([]ManagedResource, error) {
-	out, err := api.DescribePlacementGroups(ctx, &ec2.DescribePlacementGroupsInput{
-		Filters: []ec2types.Filter{
-			{Name: aws.String("tag:spawn:managed"), Values: []string{"true"}},
-		},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("describe placement groups in %s: %w", region, err)
-	}
-	if len(out.PlacementGroups) == 0 {
-		return nil, nil
-	}
-
-	names := make([]string, 0, len(out.PlacementGroups))
-	for _, pg := range out.PlacementGroups {
-		if n := aws.ToString(pg.GroupName); n != "" {
+	// The union of spawn's two tags, as managedResourceTagQueries is for
+	// everything else: EC2 ANDs the filters of one call, so one call each,
+	// and a group carrying both is taken once. Which groups are spawn's is
+	// OwnedBySpawn's to say.
+	var groups []ec2types.PlacementGroup
+	var names []string
+	seen := map[string]bool{}
+	for _, f := range placementGroupTagFilters() {
+		out, err := api.DescribePlacementGroups(ctx, &ec2.DescribePlacementGroupsInput{Filters: []ec2types.Filter{f}})
+		if err != nil {
+			return nil, fmt.Errorf("describe placement groups in %s: %w", region, err)
+		}
+		for _, pg := range out.PlacementGroups {
+			n := aws.ToString(pg.GroupName)
+			if n == "" || seen[n] {
+				continue
+			}
+			seen[n] = true
+			groups = append(groups, pg)
 			names = append(names, n)
 		}
 	}
@@ -75,11 +81,8 @@ func scanPlacementGroupsWith(ctx context.Context, api placementGroupAPI, region 
 	}
 
 	var resources []ManagedResource
-	for _, pg := range out.PlacementGroups {
+	for _, pg := range groups {
 		name := aws.ToString(pg.GroupName)
-		if name == "" {
-			continue
-		}
 		tags := map[string]string{}
 		for _, t := range pg.Tags {
 			if k := aws.ToString(t.Key); k != "" {
@@ -103,6 +106,16 @@ func scanPlacementGroupsWith(ctx context.Context, api placementGroupAPI, region 
 		})
 	}
 	return resources, nil
+}
+
+// placementGroupTagFilters are the DescribePlacementGroups filters, one per
+// call, whose union scanPlacementGroups lists: spawn:managed=true and
+// spore-host:managed-by=spawn.
+func placementGroupTagFilters() []ec2types.Filter {
+	return []ec2types.Filter{
+		{Name: aws.String("tag:spawn:managed"), Values: []string{"true"}},
+		{Name: aws.String("tag:" + libtags.ManagedBy), Values: []string{string(libtags.ToolSpawn)}},
+	}
 }
 
 // placementGroupMembers reports which of names still has a non-terminated
