@@ -37,6 +37,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `calque_idle_released`: a claim was released before calque's plan ran,
     because the re-read under the claim found calque active, or could not
     read its footprint or list its workers.
+- **`spawn footprint --adopt`** (#1811). It tags the legacy name-only rows
+  of the footprint (ownership `legacy-name`) after you have reviewed them,
+  so spawn manages them from then on. Run it in each account before
+  name-only matching is retired (#1658). It is for a person to run; no
+  reaper or Lambda can.
+  - Without `--yes` it is a dry run that writes nothing. It lists each row
+    it would adopt, with its type, region, ARN, why and the tags it would
+    write, and each legacy-name row it skips, with why. `--yes` writes the
+    tags. It works with `--region` and `--all-regions`.
+  - It adopts rows whose class is `residue` or `litter`. It never adopts
+    `user-data`, `permanent` or `active` rows, the
+    `spore-host/spawn-instance-boundary` and
+    `spore-host/spawn-user-lifecycle` policies, anything tagged
+    `spore-host:role=service`, `spore-host:permanent=true` or
+    `spore-host:managed-by`, or anything another tool claims
+    (`lagotto:managed`, `calque:managed=true`).
+  - It writes `spore-host:managed-by=spawn`, `spore-host:scope` (the region,
+    or `global` for IAM), `spore-host:schema=1`, `spore-host:created` (the
+    resource's creation time where its listing or re-read gives one, else
+    now) and `spore-host:adopted` (now). It never changes a `spore-host:*`
+    value the resource has, never writes `spore-host:role`, and does not add
+    `spawn:managed`.
+  - Each row is read again right before its write. It is skipped, with why,
+    if it is gone, now carries another tool's tag, `role=service` or
+    `managed-by`, or its tags have changed since the listing.
+  - It tags EC2 volumes, security groups, key pairs, placement groups,
+    Elastic IPs and Spot requests, IAM roles, instance profiles and managed
+    policies, S3 buckets (merged with the bucket's own tags; one carrying
+    AWS system tags, `aws:*`, is skipped), SQS queues,
+    SNS topics, Lambda functions, log groups, DynamoDB tables, EventBridge
+    buses and rules, and FSx filesystems. It skips CloudFormation stacks
+    (their tags change only by updating the stack: redeploy it with the
+    tags), EventBridge Scheduler schedules (they take no tags) and
+    instances (litter only once terminated), and says so.
+  - It refuses an incomplete footprint and spore.host's infra account. It
+    exits non-zero, naming each row, when a re-read or a tag write fails;
+    the other rows still run.
+  - The IAM actions it needs are listed under `spawn footprint` in
+    `docs/reference/cli-iam-actions.md`.
+
+### Changed
+
+- **The footprint classes the self-hosted reaper's artifact bucket as
+  `residue`, not `user-data`** (#1811), when its name is exactly `spawn
+  reaper deploy`'s default for its account and region
+  (`spawn-reaper-artifacts-<account>-<region>`). It holds only the reaper's
+  code, so `spawn footprint --adopt` can adopt it. A bucket named with
+  `--bucket` stays `user-data`. Neither is deletable by `spawn teardown`.
 
 ### Fixed
 

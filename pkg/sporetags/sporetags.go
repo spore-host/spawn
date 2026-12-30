@@ -142,3 +142,53 @@ func OtherOwner(t map[string]string) (tags.Tool, bool) {
 	}
 	return tags.Tool(v), true
 }
+
+// AdoptedKey is the tag `spawn footprint --adopt` (spawn#1811) writes, beside
+// the spore-host:* set, on a resource it adopts: when it was adopted, in
+// RFC 3339 UTC (tags.FormatCreated). A resource spawn made before it wrote
+// the spore-host:* tags is adopted by a person who reviewed it; the tag
+// records that it was, and when. Its spore-host:created is the resource's
+// own creation time where the listing or the re-read gave one, else the
+// adoption time, in which case the two are equal.
+const AdoptedKey = "spore-host:adopted"
+
+// legacyOwner is one tool's ownership tag from before spore-host:managed-by:
+// key, with value when set, else with any non-empty value.
+type legacyOwner struct {
+	tool  tags.Tool
+	key   string
+	value string
+}
+
+// otherLegacyOwners are the other tools' ownership tags from before
+// spore-host:managed-by, as libs' tags.ClaimedByOther (libs#87, on libs main,
+// not yet in a release spawn requires) reads them: lagotto:managed with any
+// value, and calque:managed=true. spawn's own legacy tags (spawn:managed,
+// spawn:created-by) are no other tool's.
+var otherLegacyOwners = []legacyOwner{
+	{tags.ToolLagotto, "lagotto:managed", ""},
+	{tags.ToolCalque, "calque:managed", "true"},
+}
+
+// ClaimedByOther reports a tool other than spawn that t names as an owner,
+// and the tag that names it: spore-host:managed-by naming another tool
+// ([OtherOwner]), else another tool's legacy ownership tag (lagotto:managed,
+// calque:managed=true). It is spawn's copy of libs' tags.ClaimedByOther
+// (libs#87), which no released libs has yet; once one does, this can call it.
+//
+// The rule it serves: spawn never adds its ownership tags to a resource
+// another tool claims, so a back-fill (`spawn footprint --adopt`, spawn#1811)
+// cannot make another tool's resource spawn's.
+func ClaimedByOther(t map[string]string) (tool tags.Tool, key string, ok bool) {
+	if o, ok := OtherOwner(t); ok {
+		return o, tags.ManagedBy, true
+	}
+	for _, l := range otherLegacyOwners {
+		v, has := t[l.key]
+		if !has || v == "" || (l.value != "" && v != l.value) {
+			continue
+		}
+		return l.tool, l.key, true
+	}
+	return "", "", false
+}

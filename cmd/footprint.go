@@ -13,12 +13,15 @@ import (
 	"github.com/spore-host/libs/footprint"
 
 	"github.com/spore-host/spawn/pkg/aws"
+	"github.com/spore-host/spawn/pkg/footprintadopt"
 	"github.com/spore-host/spawn/pkg/instancerole"
 )
 
 var (
 	footprintRegion     string
 	footprintAllRegions bool
+	footprintAdopt      bool
+	footprintAdoptYes   bool
 )
 
 var footprintCmd = &cobra.Command{
@@ -36,8 +39,9 @@ auto-creates. The TTL reaper is the backstop for instances; nothing is the
 backstop for the reaper (#653), so the honest first step is making the footprint
 visible rather than deleting anything.
 
-This command NEVER deletes. It is a report. 'spawn teardown --plan' reads its
-JSON and, with --mode reap, deletes what the report marks deletable.
+This command NEVER deletes. It is a report, and writes nothing unless
+--adopt --yes is given (below). 'spawn teardown --plan' reads its JSON and,
+with --mode reap, deletes what the report marks deletable.
 
 Resources are found two ways, and each row says which:
 
@@ -74,8 +78,10 @@ AMIs (calque's, so never spawn's to delete).
              infra account; anything a CloudFormation stack made, which the
              stack owns, unless the stack failed or could not delete it),
              user-data (results, AMIs, snapshots, a user's key or Elastic IP),
-             active (in use now), residue (spawn's machinery), litter (the
-             rest, a deleted stack's leftovers among it)
+             active (in use now), residue (spawn's machinery, among it the
+             self-hosted reaper's artifact bucket under its default name,
+             spawn-reaper-artifacts-<account>-<region>), litter (the rest, a
+             deleted stack's leftovers among it)
 
 A listing that fails where what it lists can keep a resource (a stack and
 what it made, roles, instance profiles, attachments, what instances use)
@@ -84,7 +90,40 @@ failures under "Incomplete", and -o json as "gaps", and 'spawn teardown
 --plan' refuses a report that has any.
 
 Only tagged resources of a type spawn's teardown can delete, whose class is
-not permanent or user-data, are deletable.`,
+not permanent or user-data, are deletable.
+
+--adopt tags the legacy-name rows a person has reviewed, so that spawn can
+manage them from then on (spawn#1811). It is the human-run path, and nothing
+automated runs it: no reaper or Lambda can. Without --yes it is a DRY RUN that
+writes nothing: it lists every row it would adopt, with the tags it would
+write, and every legacy-name row it skips, with why. Run it, review each row,
+then run it again with --yes. Run it in each account before name-only
+matching is retired (spawn#1658).
+
+  candidates  ownership legacy-name, class residue or litter
+  never       user-data and permanent rows (user data stays human-only),
+              active ones (run again when they are not in use), the
+              boundary and the user lifecycle policy, anything tagged
+              spore-host:role=service, spore-host:permanent=true or
+              spore-host:managed-by, anything another tool claims
+              (lagotto:managed, calque:managed=true), CloudFormation stacks
+              (their tags change only by updating the stack: redeploy it
+              with the tags), Scheduler schedules (they take no tags), and
+              instances (litter only once terminated)
+  tags        spore-host:managed-by=spawn, spore-host:scope (the region, or
+              global for IAM), spore-host:schema=1, spore-host:created (the
+              resource's creation time where its listing or re-read has one,
+              else now) and spore-host:adopted (now). A spore-host:* key the
+              resource has keeps its value; spore-host:role is never written
+
+Each candidate is read again right before its write, and skipped, saying
+why, if it is gone, now carries another tool's tag, role=service or
+managed-by, or its tags are no longer the ones listed. An S3 bucket's tags
+are merged with the ones it has (PutBucketTagging replaces the whole set);
+a bucket carrying AWS system tags (aws:*) is skipped, since S3 lets no
+caller write those back. --adopt refuses an incomplete footprint and spore.host's infra account. It
+exits non-zero, naming each row, when a re-read or a tag write fails; the
+other rows still run.`,
 	Example: `  # This region, including the control plane
   spawn footprint
 
@@ -93,13 +132,19 @@ not permanent or user-data, are deletable.`,
 
   # Machine-readable, and a teardown plan
   spawn footprint -o json > plan.json
-  spawn teardown --plan plan.json`,
+  spawn teardown --plan plan.json
+
+  # Review the legacy name-only rows adopt would tag, then tag them
+  spawn footprint --all-regions --adopt
+  spawn footprint --all-regions --adopt --yes`,
 	RunE: runFootprint,
 }
 
 func init() {
 	footprintCmd.Flags().StringVar(&footprintRegion, "region", "", "AWS region (default: configured region)")
 	footprintCmd.Flags().BoolVar(&footprintAllRegions, "all-regions", false, "Scan every region enabled in this account (DescribeRegions), not just the configured one")
+	footprintCmd.Flags().BoolVar(&footprintAdopt, "adopt", false, "Tag the reviewed legacy-name residue and litter rows spore-host:managed-by=spawn (a dry run without --yes)")
+	footprintCmd.Flags().BoolVarP(&footprintAdoptYes, "yes", "y", false, "Apply --adopt: write the tags it lists (without it, --adopt writes nothing)")
 	rootCmd.AddCommand(footprintCmd)
 }
 
@@ -116,6 +161,9 @@ type footprintReport struct {
 }
 
 func runFootprint(cmd *cobra.Command, args []string) error {
+	if err := checkFootprintAdoptFlags(footprintAdopt, footprintAdoptYes, spawnOutputFormat); err != nil {
+		return err
+	}
 	ctx := context.Background()
 	client, err := aws.NewClient(ctx)
 	if err != nil {
@@ -130,6 +178,11 @@ func runFootprint(cmd *cobra.Command, args []string) error {
 	}
 
 	rep, full, gaps := gatherFootprintReport(ctx, client, regions)
+
+	if footprintAdopt {
+		return adoptFootprint(ctx, cmd.OutOrStdout(), full, gaps, createdByARN(rep),
+			footprintadopt.New(client.Config(), full.Account), footprintAdoptYes, time.Now())
+	}
 
 	// The root -o/--output, not a local --json: the repo's flag convention
 	// (spawn#40) keeps one spelling across every command, and
