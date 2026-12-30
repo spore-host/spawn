@@ -1,6 +1,6 @@
-// Package lastmilespawn holds the read-only pieces the spawn CLI's lazy last
-// mile is built from (github.com/spore-host/libs/lastmile, libs#78, part of
-// the leave-no-trace epic spore-host/spore-host#752).
+// Package lastmilespawn holds the pieces the spawn CLI's lazy last mile is
+// built from (github.com/spore-host/libs/lastmile, libs#78, part of the
+// leave-no-trace epic spore-host/spore-host#752).
 //
 // Nothing here runs by itself. The last mile is wired in the spawn CLI only
 // (cmd/lastmile.go, the root command's post-run hook), so it never runs
@@ -12,15 +12,23 @@
 //     GetCallerIdentity reports, so the last mile makes no STS call of its
 //     own.
 //   - ReadOnlyLifecycle: the lifecycle table's reads, with every write
-//     refused, and one refusal by IAM ending the asking.
+//     refused, and one refusal by IAM ending the asking (report mode).
+//   - NewLifecycleClient (LatchedLifecycle): the same reads, and the writes
+//     libs/lastmile's reap mode makes (reap mode, spawn#1824).
 //   - Residue, Patterns and ResidueChecker: what the self-hosted reaper's
 //     self-removal leaves once its one-shot jobs have run (spawn#1655): the
-//     jobs' invoke role and their schedule group.
-//   - NewReportOnlyDeleter: re-checks a plan, deletes nothing.
+//     jobs' invoke role and their schedule group, and the re-read that says
+//     whether it is gone, in use or removable.
+//   - NewReportOnlyDeleter: re-checks a plan, deletes nothing (report mode).
+//   - NewReapDeleter (ReapDeleter, ResidueDeleter): re-checks a plan, and
+//     deletes the residue and nothing else, after permission probes
+//     (footprint.Prober) say it may (reap mode, spawn#1824).
 //   - InfraSignalsReadable: whether the infra account's activity tables can
 //     be read, one input of the FullVisibility decision.
 //
-// Everything is report-only: no function here writes to AWS.
+// The report-mode pieces write nothing to AWS. The reap-mode pieces are used
+// only when the CLI's switch (cmd lastMileReapEnabled) lets the last mile
+// reap.
 package lastmilespawn
 
 import (
@@ -30,9 +38,9 @@ import (
 	"sync"
 )
 
-// ErrReportOnly is what every write and delete made through this package
-// returns: the last mile is report-only until libs#79 and spawn#1657.
-var ErrReportOnly = errors.New("spawn's last mile is report-only: it writes and deletes nothing")
+// ErrReportOnly is what every write and delete made through the report-mode
+// pieces (ReadOnlyLifecycle, ReportOnlyDeleter) returns.
+var ErrReportOnly = errors.New("spawn's last mile is in report mode: it writes and deletes nothing")
 
 // NotAsked starts the error of a read a Latch answered itself, after an
 // earlier read was refused by IAM. A logger may drop lines containing it:

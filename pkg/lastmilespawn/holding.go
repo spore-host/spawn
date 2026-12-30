@@ -26,6 +26,17 @@ type HoldingDeleter struct {
 // Describe fails, as held, for a resource of a held scope; otherwise it is
 // the inner Deleter's.
 func (d HoldingDeleter) Describe(ctx context.Context, r footprint.Resource) (footprint.Resource, error) {
+	if why := d.held(r); why != "" {
+		return footprint.Resource{}, fmt.Errorf("held: %s", why)
+	}
+	return d.Deleter.Describe(ctx, r)
+}
+
+// held is why r's scope is held now, or "".
+func (d HoldingDeleter) held(r footprint.Resource) string {
+	if d.Held == nil {
+		return ""
+	}
 	scope := r.Region
 	for _, res := range d.Residue {
 		if res.ARN == r.ARN {
@@ -33,10 +44,15 @@ func (d HoldingDeleter) Describe(ctx context.Context, r footprint.Resource) (foo
 			break
 		}
 	}
-	if d.Held != nil {
-		if why := d.Held()[scope]; why != "" {
-			return footprint.Resource{}, fmt.Errorf("held: %s", why)
-		}
+	return d.Held()[scope]
+}
+
+// CanDelete fails, as held, for a resource of a held scope, as Describe
+// does; otherwise it is the inner Deleter's (footprint.CanDelete: an inner
+// Deleter that is no footprint.Prober cannot tell).
+func (d HoldingDeleter) CanDelete(ctx context.Context, r footprint.Resource) error {
+	if why := d.held(r); why != "" {
+		return fmt.Errorf("held: %s", why)
 	}
-	return d.Deleter.Describe(ctx, r)
+	return footprint.CanDelete(ctx, d.Deleter, r)
 }

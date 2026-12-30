@@ -36,16 +36,21 @@ How to read it:
 What runs outside every command's own code: startup, the root command's
 persistent pre-run, shell completion (completing an instance ID lists your
 instances), and the root command's post-run, the last mile (libs#78), which
-after a command succeeds reports what spawn left behind. The last mile only
-reads, at most once every 6 hours per account, and a read your identity is not
-allowed is skipped silently (one debug line under `--verbose`), so none of its
-actions is needed for any command to work. The delete and write actions it
-can reach are the static over-approximation of the shared teardown executor
-(`footprint.Execute`) and of libs's reap mode (its lease, and the
-write-rights probes it sends before a claim, libs#79). spawn's last mile never
-reaps (`SPORE_LASTMILE=reap` runs as report while `lastMileReapEnabled` is
-off): it runs the executor in report mode only, with no lease, and a deleter
-and lifecycle client that refuse every write; it never makes one of them:
+after a command succeeds reports what spawn left behind. It runs at most once
+every 6 hours per account, and a read your identity is not allowed is skipped
+silently (one debug line under `--verbose`), so none of its actions is needed
+for any command to work. The delete and write actions it can reach are the
+static over-approximation of the shared teardown executor
+(`footprint.Execute`), of libs's reap mode (its lease, and the write-rights
+probes it sends before a claim, libs#79) and of spawn's residue deleter
+(spawn#1824). In this release it only reports (`lastMileReapEnabled` is off,
+and `SPORE_LASTMILE=reap` runs as report): it runs the executor in report mode,
+with no lease, and a deleter and lifecycle client that refuse every write.
+Once reap is switched on, it removes only the self-hosted reaper's teardown
+residue (the `spawn-reaper-teardown-invoke` role and the `spawn-reaper-teardown`
+schedule groups), finishes a stale teardown lease with nothing left to delete,
+and closes empty `spore-host-lifecycle` tables, each only after probing,
+changing nothing, that it may; it never creates a table:
 
 - `cloudformation:DescribeStacks`
 - `cloudformation:ListStackResources`
@@ -102,6 +107,7 @@ and lifecycle client that refuse every write; it never makes one of them:
 - `iam:ListRoleTags`
 - `iam:ListRoles`
 - `iam:RemoveRoleFromInstanceProfile`
+- `lambda:GetFunction`
 - `lambda:ListFunctions`
 - `lambda:ListTags`
 - `logs:DescribeLogGroups`
@@ -114,6 +120,8 @@ and lifecycle client that refuse every write; it never makes one of them:
 - `s3:ListBucketMultipartUploads`
 - `s3:ListBucketVersions`
 - `s3:PutBucketTagging`
+- `scheduler:DeleteSchedule`
+- `scheduler:DeleteScheduleGroup`
 - `scheduler:GetSchedule`
 - `scheduler:GetScheduleGroup`
 - `scheduler:ListSchedules`
@@ -258,7 +266,7 @@ and lifecycle client that refuse every write; it never makes one of them:
 | `spawn team list` | `dynamodb:GetItem`, `dynamodb:Query` |
 | `spawn team remove` | `dynamodb:DeleteItem`, `dynamodb:GetItem`, `dynamodb:UpdateItem` |
 | `spawn team show` | `dynamodb:GetItem`, `dynamodb:Query` |
-| `spawn teardown` | `dynamodb:ConditionCheckItem`, `dynamodb:CreateTable`, `dynamodb:DeleteItem`, `dynamodb:DeleteTable`, `dynamodb:DescribeTable`, `dynamodb:GetItem`, `dynamodb:PutItem`, `dynamodb:Scan`, `dynamodb:TagResource`, `dynamodb:UpdateItem`, `ec2:CancelSpotInstanceRequests`, `ec2:DeleteKeyPair`, `ec2:DeletePlacementGroup`, `ec2:DeleteSecurityGroup`, `ec2:DeleteVolume`, `ec2:DescribeAddresses`, `ec2:DescribeInstances`, `ec2:DescribeKeyPairs`, `ec2:DescribeNetworkInterfaces`, `ec2:DescribePlacementGroups`, `ec2:DescribeRegions`, `ec2:DescribeSecurityGroups`, `ec2:DescribeVolumes`, `ec2:DisassociateAddress`, `ec2:ReleaseAddress`, `ec2:RevokeSecurityGroupEgress`, `ec2:RevokeSecurityGroupIngress`, `ec2:TerminateInstances`, `iam:DeleteInstanceProfile`, `iam:DeletePolicy`, `iam:DeleteRole`, `iam:DeleteRolePolicy`, `iam:DetachRolePolicy`, `iam:GetInstanceProfile`, `iam:GetPolicy`, `iam:GetRole`, `iam:ListAttachedRolePolicies`, `iam:ListInstanceProfilesForRole`, `iam:ListRolePolicies`, `iam:RemoveRoleFromInstanceProfile`, `s3:DeleteBucket`, `s3:GetBucketTagging`, `s3:GetLifecycleConfiguration`, `s3:GetObject`, `s3:ListBucket`, `s3:ListBucketMultipartUploads`, `s3:ListBucketVersions`, `s3:PutBucketTagging`, `scheduler:GetScheduleGroup`, `scheduler:ListSchedules`, `scheduler:ListTagsForResource`, `sqs:DeleteQueue`, `sqs:GetQueueAttributes`, `sqs:GetQueueUrl`, `sqs:ListQueueTags` |
+| `spawn teardown` | `dynamodb:ConditionCheckItem`, `dynamodb:CreateTable`, `dynamodb:DeleteItem`, `dynamodb:DeleteTable`, `dynamodb:DescribeTable`, `dynamodb:GetItem`, `dynamodb:PutItem`, `dynamodb:Scan`, `dynamodb:TagResource`, `dynamodb:UpdateItem`, `ec2:CancelSpotInstanceRequests`, `ec2:DeleteKeyPair`, `ec2:DeletePlacementGroup`, `ec2:DeleteSecurityGroup`, `ec2:DeleteVolume`, `ec2:DescribeAddresses`, `ec2:DescribeInstances`, `ec2:DescribeKeyPairs`, `ec2:DescribeNetworkInterfaces`, `ec2:DescribePlacementGroups`, `ec2:DescribeRegions`, `ec2:DescribeSecurityGroups`, `ec2:DescribeVolumes`, `ec2:DisassociateAddress`, `ec2:ReleaseAddress`, `ec2:RevokeSecurityGroupEgress`, `ec2:RevokeSecurityGroupIngress`, `ec2:TerminateInstances`, `iam:DeleteInstanceProfile`, `iam:DeletePolicy`, `iam:DeleteRole`, `iam:DeleteRolePolicy`, `iam:DetachRolePolicy`, `iam:GetInstanceProfile`, `iam:GetPolicy`, `iam:GetRole`, `iam:ListAttachedRolePolicies`, `iam:ListInstanceProfilesForRole`, `iam:ListRolePolicies`, `iam:RemoveRoleFromInstanceProfile`, `lambda:GetFunction`, `s3:DeleteBucket`, `s3:GetBucketTagging`, `s3:GetLifecycleConfiguration`, `s3:GetObject`, `s3:ListBucket`, `s3:ListBucketMultipartUploads`, `s3:ListBucketVersions`, `s3:PutBucketTagging`, `scheduler:DeleteSchedule`, `scheduler:DeleteScheduleGroup`, `scheduler:GetScheduleGroup`, `scheduler:ListSchedules`, `scheduler:ListTagsForResource`, `sqs:DeleteQueue`, `sqs:GetQueueAttributes`, `sqs:GetQueueUrl`, `sqs:ListQueueTags` |
 | `spawn terminate` | `ec2:CancelSpotInstanceRequests`, `ec2:DeleteSecurityGroup`, `ec2:DescribeAddresses`, `ec2:DescribeInstances`, `ec2:DescribeRegions`, `ec2:DescribeSecurityGroups`, `ec2:DisassociateAddress`, `ec2:ReleaseAddress`, `ec2:TerminateInstances`, `fsx:DescribeFileSystems`, `ssm:GetCommandInvocation`, `ssm:SendCommand` |
 | `spawn upgrade-spored` | `ec2:CreateTags`, `ec2:DescribeInstances`, `ec2:DescribeRegions`, `ssm:GetCommandInvocation`, `ssm:SendCommand` |
 | `spawn validate` | `dynamodb:DescribeTable`, `ec2:DescribeInstances`, `ec2:DescribeRegions`, `lambda:GetFunction`, `s3:ListBucket` |
@@ -412,7 +420,7 @@ and lifecycle client that refuse every write; it never makes one of them:
 | `lambda:AddPermission` | `spawn reaper deploy` |
 | `lambda:CreateFunction` | `spawn reaper deploy` |
 | `lambda:DeleteFunction` | `spawn reaper teardown` |
-| `lambda:GetFunction` | `spawn reaper arm`, `spawn reaper deploy`, `spawn reaper status`, `spawn reaper teardown`, `spawn validate` |
+| `lambda:GetFunction` | `spawn reaper arm`, `spawn reaper deploy`, `spawn reaper status`, `spawn reaper teardown`, `spawn teardown`, `spawn validate` |
 | `lambda:InvokeFunction` | `spawn launch`, `spawn pipeline launch`, `spawn resume`, `spawn sweep resume` |
 | `lambda:InvokeFunctionUrl` | `spawn dns delete`, `spawn dns register`, `spawn onboard` |
 | `lambda:ListFunctions` | `spawn doctor`, `spawn footprint`, `spawn launch`, `spawn reaper status` |
@@ -452,8 +460,8 @@ and lifecycle client that refuse every write; it never makes one of them:
 | `s3:PutObject` | `spawn app launch`, `spawn array retry`, `spawn burst`, `spawn image import`, `spawn launch`, `spawn pipeline launch`, `spawn pool create`, `spawn pool submit`, `spawn reaper deploy`, `spawn resume`, `spawn schedule create`, `spawn service`, `spawn sweep resume`, `spawn task run` |
 | `s3:PutObjectTagging` | `spawn launch`, `spawn results retain`, `spawn schedule create` |
 | `scheduler:CreateSchedule` | `spawn schedule create` |
-| `scheduler:DeleteSchedule` | `spawn reaper teardown`, `spawn schedule cancel`, `spawn schedule create` |
-| `scheduler:DeleteScheduleGroup` | `spawn reaper teardown` |
+| `scheduler:DeleteSchedule` | `spawn reaper teardown`, `spawn schedule cancel`, `spawn schedule create`, `spawn teardown` |
+| `scheduler:DeleteScheduleGroup` | `spawn reaper teardown`, `spawn teardown` |
 | `scheduler:GetSchedule` | `spawn footprint` |
 | `scheduler:GetScheduleGroup` | `spawn teardown` |
 | `scheduler:ListSchedules` | `spawn footprint`, `spawn teardown` |

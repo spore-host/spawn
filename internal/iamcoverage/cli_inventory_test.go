@@ -282,16 +282,21 @@ How to read it:
 What runs outside every command's own code: startup, the root command's
 persistent pre-run, shell completion (completing an instance ID lists your
 instances), and the root command's post-run, the last mile (libs#78), which
-after a command succeeds reports what spawn left behind. The last mile only
-reads, at most once every 6 hours per account, and a read your identity is not
-allowed is skipped silently (one debug line under ` + "`--verbose`" + `), so none of its
-actions is needed for any command to work. The delete and write actions it
-can reach are the static over-approximation of the shared teardown executor
-(` + "`footprint.Execute`" + `) and of libs's reap mode (its lease, and the
-write-rights probes it sends before a claim, libs#79). spawn's last mile never
-reaps (` + "`SPORE_LASTMILE=reap`" + ` runs as report while ` + "`lastMileReapEnabled`" + ` is
-off): it runs the executor in report mode only, with no lease, and a deleter
-and lifecycle client that refuse every write; it never makes one of them:
+after a command succeeds reports what spawn left behind. It runs at most once
+every 6 hours per account, and a read your identity is not allowed is skipped
+silently (one debug line under ` + "`--verbose`" + `), so none of its actions is needed
+for any command to work. The delete and write actions it can reach are the
+static over-approximation of the shared teardown executor
+(` + "`footprint.Execute`" + `), of libs's reap mode (its lease, and the write-rights
+probes it sends before a claim, libs#79) and of spawn's residue deleter
+(spawn#1824). In this release it only reports (` + "`lastMileReapEnabled`" + ` is off,
+and ` + "`SPORE_LASTMILE=reap`" + ` runs as report): it runs the executor in report mode,
+with no lease, and a deleter and lifecycle client that refuse every write.
+Once reap is switched on, it removes only the self-hosted reaper's teardown
+residue (the ` + "`spawn-reaper-teardown-invoke`" + ` role and the ` + "`spawn-reaper-teardown`" + `
+schedule groups), finishes a stale teardown lease with nothing left to delete,
+and closes empty ` + "`spore-host-lifecycle`" + ` tables, each only after probing,
+changing nothing, that it may; it never creates a table:
 
 `)
 	if len(every) == 0 {

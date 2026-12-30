@@ -35,16 +35,30 @@ import (
 // left (the jobs' invoke role and schedule group, spawn#1655), and an empty
 // spore-host-lifecycle table.
 //
-// It only reports, and never gets in the way of the command:
+// It reports, or, once reap is switched on (lastMileReapEnabled), removes
+// what is due (spawn#1824), and never gets in the way of the command:
 //
-//   - It changes nothing. libs/lastmile runs in report mode (SPORE_LASTMILE=reap
-//     still reports: lastMileReapEnabled is off), and on top of that the lifecycle client it
-//     is given refuses every DynamoDB write and its Deleter refuses Delete
-//     (pkg/lastmilespawn).
+//   - In report mode it changes nothing: libs/lastmile runs in report mode,
+//     and on top of that the lifecycle client it is given refuses every
+//     DynamoDB write and its Deleter refuses Delete (pkg/lastmilespawn
+//     NewLifecycleReader, NewReportOnlyDeleter). While lastMileReapEnabled is
+//     off, as in this release, every mode is report: SPORE_LASTMILE=reap
+//     reports too, and the debug log says so.
+//   - In reap mode both are replaced: the lifecycle client writes
+//     (NewLifecycleClient, which never makes a table) and the Deleter deletes
+//     the self-hosted reaper's teardown residue and nothing else
+//     (NewReapDeleter). libs/lastmile then removes the residue under the
+//     global lease once no spawn item is left in any scope, finishes a
+//     teardown whose holder died only when nothing of its plan is left to
+//     delete, and closes the empty lifecycle tables. It claims no lease it
+//     cannot finish: the Deleter and the lifecycle client are first probed,
+//     changing nothing (libs#79).
 //   - It writes nothing to stdout, and nothing at all unless --verbose, when
 //     its lines go to stderr prefixed "debug: ". A read the caller is not
 //     allowed is one such line, never a warning, and the first refusal stops
-//     the asking.
+//     the asking. The one exception is reap mode's notice (libs#110): one
+//     line on stderr, whatever the verbosity, when the run removed
+//     something, naming it and how to stop it (SPORE_LASTMILE=report).
 //   - It cannot change the exit status: the hook always returns nil, recovers
 //     any panic, and runs only after the command itself succeeded (cobra runs
 //     no post-run after a failure).
@@ -66,7 +80,8 @@ import (
 // region spawn can have used, and `spawn footprint --all-regions` reads the
 // same set. The cost, once per 6 h per account, is one DescribeRegions and
 // about three DynamoDB reads per region; the residue re-check, when no spawn
-// item is left anywhere, two IAM reads and one Scheduler read per region; and
+// item is left anywhere, four IAM reads, and per region one or two Lambda
+// reads and up to four Scheduler reads (pkg/lastmilespawn ResidueChecker); and
 // a footprint of every region only when a stale lease is found.
 
 // lastMileSkip are the top-level commands after which the last mile does not
@@ -83,7 +98,7 @@ var lastMileSkip = map[string]string{
 	"teardown":                      "it is spawn's own teardown",
 	"doctor":                        "its report must hold only what its own checks read",
 	"cleanup":                       "it is spawn's own cleanup, and says what it found itself",
-	"reaper":                        "it deploys, inspects and removes the reaper, whose residue the last mile reports",
+	"reaper":                        "it deploys, inspects and removes the reaper, whose residue the last mile reports or removes",
 	"gen-docs":                      "it builds the command reference offline (make check-docs)",
 }
 
@@ -91,14 +106,20 @@ var lastMileSkip = map[string]string{
 // adds its middleware to every config built for the caller's account.
 var callerAccounts = &lastmilespawn.AccountObserver{}
 
-// lastMileReapEnabled is the switch that would let spawn's last mile reap
-// (spore-host/libs#79). It is off. Since libs#79, libs/lastmile reaps under
-// SPORE_LASTMILE=reap, a variable every spore.host tool reads, and spawn's
-// last mile is not ready for that: its lifecycle client refuses every write
-// and its Deleter deletes nothing (pkg/lastmilespawn), so a reap could do
-// nothing it set out to, and the guards would be all that kept it from it.
-// So while it is off, SPORE_LASTMILE=reap runs as report, and the debug log
-// says so.
+// lastMileReapEnabled is the one switch that lets spawn's last mile reap
+// (spore-host/libs#79, spawn#1824). It is off in this release, as lagotto's
+// was in the release that added its reap (lagotto v0.79.0): reap first ships
+// behind it, the last mile keeps reporting, and the report logs of one
+// release are reviewed before it is switched on, with live proofs in a dev
+// account (no permission writes nothing; a clean removal of the residue; an
+// exact Deny refused and the lease given back inside the budget; a stale
+// teardown with nothing left finished; a creator not blocked).
+//
+// Off, every mode is report: SPORE_LASTMILE=reap reports too, and the debug
+// log says so. On, an unset SPORE_LASTMILE is reap, as lagotto's (report or
+// off turn it down; an unknown value is report), the lifecycle client writes
+// and the Deleter deletes the residue (pkg/lastmilespawn NewLifecycleClient,
+// NewReapDeleter).
 const lastMileReapEnabled = false
 
 // Seams. Tests replace them; production uses the values here.
@@ -124,10 +145,17 @@ var (
 	lastMileFootprintOf = func(ctx context.Context, cfg sdkaws.Config, account string, regions []string, now time.Time) (*fp.Report, []spawnaws.FootprintGap) {
 		return spawnaws.NewClientFromConfig(cfg).AccountFootprintWithGaps(ctx, account, regions, now)
 	}
-	// lastMileDeleter re-checks a plan and deletes nothing.
-	lastMileDeleter = func(cfg sdkaws.Config, account string, now func() time.Time) fp.Deleter {
-		return lastmilespawn.NewReportOnlyDeleter(cfg, account, now)
+	// lastMileDeleter re-checks a plan and deletes nothing (report mode).
+	lastMileDeleter = func(cfg sdkaws.Config, account string, regions []string, now func() time.Time) fp.Deleter {
+		return lastmilespawn.NewReportOnlyDeleter(cfg, account, regions, now)
 	}
+	// lastMileReapDeleter re-checks a plan and deletes the self-hosted
+	// reaper's teardown residue, and nothing else (reap mode).
+	lastMileReapDeleter = func(cfg sdkaws.Config, account string, regions []string, now func() time.Time) fp.Deleter {
+		return lastmilespawn.NewReapDeleter(cfg, account, regions, now)
+	}
+	// lastMileReapOwner names the reap-mode lifecycle client in its leases.
+	lastMileReapOwner = lastmilespawn.ReapOwner
 	// lastMileActivity would read spawn's activity signals for lastmile's own
 	// idle check (Options.Activity). It is nil: see lastMileVisibility.
 	lastMileActivity func(cfg sdkaws.Config, account string) func(ctx context.Context, scope string) (bool, error)
@@ -205,6 +233,7 @@ func runLastMile(cmd *cobra.Command) {
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	done := make(chan struct{})
+	var notice string // written by the run, read only after done
 	go func() {
 		defer close(done)
 		defer func() {
@@ -213,55 +242,73 @@ func runLastMile(cmd *cobra.Command) {
 			}
 		}()
 		if asked != mode {
-			log.printf("lastmile: %s=%s runs as %s: spawn's last mile does not reap (lastMileReapEnabled is off, spore-host/libs#79)", lastmile.EnvVar, asked, mode)
+			log.printf("lastmile: %s=%s runs as %s: spawn's last mile does not reap in this release (lastMileReapEnabled is off, spawn#1824)", lastmile.EnvVar, asked, mode)
 		}
-		lastMile(ctx, mode, log.printf)
+		notice = lastMile(ctx, mode, log.printf)
 	}()
 	timer := time.NewTimer(budget + lastMileSlack)
 	defer timer.Stop()
 	select {
 	case <-done:
+		// libs#110: whatever the verbosity, one line when the last mile
+		// removed something, so the account's change is never silent. Only
+		// once the run is done: one the hook stopped waiting for says
+		// nothing, rather than write after the command moved on.
+		if notice != "" {
+			_, _ = fmt.Fprintln(cmd.ErrOrStderr(), notice)
+		}
 	case <-timer.C:
 		log.printf("lastmile: not finished within its %s budget; not waiting for it", budget)
 	}
 }
 
 // lastMileMode is the mode the last mile runs in, and the one SPORE_LASTMILE
-// asked for: reap runs as report while lastMileReap is off. An unknown value
-// is report (lastmile.ModeFromEnv): a typo never reaps.
+// asked for. With reap switched on (lastMileReap) an unset SPORE_LASTMILE is
+// reap, and report or off turn it down (lastmile.ModeFromEnvDefault, as
+// lagotto's); off, reap runs as report. An unknown value is report either
+// way: a typo never reaps.
 func lastMileMode() (mode, asked lastmile.Mode) {
+	if lastMileReap {
+		m := lastmile.ModeFromEnvDefault(lastmile.ModeReap)
+		return m, m
+	}
 	asked = lastmile.ModeFromEnv()
-	if asked == lastmile.ModeReap && !lastMileReap {
+	if asked == lastmile.ModeReap {
 		return lastmile.ModeReport, asked
 	}
 	return asked, asked
 }
 
-// lastMile is the work: build the options and run lastmile.Run.
-func lastMile(ctx context.Context, mode lastmile.Mode, logf func(string, ...any)) {
+// lastMile is the work: build the options and run lastmile.Run. It returns
+// the run's notice (lastMileNotice, libs#110): "" unless a reap removed
+// something.
+func lastMile(ctx context.Context, mode lastmile.Mode, logf func(string, ...any)) string {
+	if mode == lastmile.ModeReap && !lastMileReap {
+		mode = lastmile.ModeReport // the switch is the only way to reap
+	}
 	account := lastMileAccount()
 	switch account {
 	case "":
 		logf("lastmile: skipped: this command resolved no AWS account, and the last mile makes no STS call of its own")
-		return
+		return ""
 	case fs.InfraAccountID:
 		logf("lastmile: skipped: %s is spore.host's infra account, where no teardown ever runs", account)
-		return
+		return ""
 	}
 	statePath, err := lastMileStatePath()
 	if err != nil {
 		logf("lastmile: skipped: %v", err)
-		return
+		return ""
 	}
 	if !lastMileMaybeDue(statePath, account, lastMileNow()) {
 		logf("lastmile: skipped: rate-limited (checked within the last %s, or cut off by its budget within the last %s)",
 			lastmile.DefaultMinInterval, lastMileRetryAfter)
-		return
+		return ""
 	}
 	cfg, err := lastMileConfig(ctx)
 	if err != nil {
 		logf("lastmile: skipped: load AWS config: %v", err)
-		return
+		return ""
 	}
 	if cfg.Region == "" {
 		cfg.Region = lastMileControlRegion
@@ -269,25 +316,58 @@ func lastMile(ctx context.Context, mode lastmile.Mode, logf func(string, ...any)
 	regions, err := lastMileRegions(ctx, cfg)
 	if err != nil {
 		logf("lastmile: skipped: list the account's regions: %v", err)
-		return
+		return ""
 	}
-	lc, _, err := lastmilespawn.NewLifecycleReader(lastMileTables(cfg), lastMileNow)
+	var lc *lifecycle.Client
+	if mode == lastmile.ModeReap {
+		lc, _, err = lastmilespawn.NewLifecycleClient(lastMileTables(cfg), lastMileNow, lastMileReapOwner())
+	} else {
+		lc, _, err = lastmilespawn.NewLifecycleReader(lastMileTables(cfg), lastMileNow)
+	}
 	if err != nil {
 		logf("lastmile: skipped: %v", err)
-		return
+		return ""
 	}
-	o, live := lastMileOptions(cfg, account, regions, lc)
+	o, live := lastMileOptions(cfg, account, regions, lc, mode)
 	o.FullVisibility, o.Activity = lastMileVisibility(ctx, cfg, account, logf)
 	o.Mode, o.StatePath, o.Logf, o.Now = mode, statePath, holdingLogf(ctx, live, logf), lastMileNow
 	if deadline, ok := ctx.Deadline(); ok {
 		o.Budget = time.Until(deadline)
 		if o.Budget <= 0 {
 			logf("lastmile: skipped: no budget left")
-			return
+			return ""
 		}
 	}
 	res := holdResult(lastMileRun(ctx, o), live)
 	logf("%s", res.Summary())
+	return lastMileNotice(res)
+}
+
+// lastMileNotice is lastmile.Result.Notice with each regional resource named
+// with its region: the residue's schedule group has one name in every
+// region, and lastmile.NoticeLine counts each name once, so a notice by name
+// alone would undercount what was removed.
+func lastMileNotice(res lastmile.Result) string {
+	if res.Mode != lastmile.ModeReap {
+		return ""
+	}
+	var names []string
+	for _, a := range res.Did {
+		switch a.Kind {
+		case lastmile.KindDelete:
+			n := a.Name
+			if n == "" {
+				n = a.Target
+			}
+			if a.Region != "" && a.Region != fs.RegionGlobal {
+				n += " (" + a.Region + ")"
+			}
+			names = append(names, n)
+		case lastmile.KindCloseTable:
+			names = append(names, a.Target+" ("+a.Region+")")
+		}
+	}
+	return lastmile.NoticeLine(tags.ToolSpawn, res.Grace, names)
 }
 
 // lastMileControlRegion is the region holding the global scope's lifecycle
@@ -298,19 +378,25 @@ const lastMileControlRegion = lifecyclemark.ControlRegion
 // lastMileOptions are the lastmile.Options for spawn in account: everything
 // but FullVisibility, Activity, the mode, state path, logger, clock and
 // budget. And the run's footprint, whose holds (spawn#1689) the caller
-// applies to the run's log and result (holdingLogf, holdResult).
-func lastMileOptions(cfg sdkaws.Config, account string, regions []string, lc *lifecycle.Client) (lastmile.Options, *lastMileFootprint) {
+// applies to the run's log and result (holdingLogf, holdResult). The Deleter
+// is mode's: in reap mode the one that deletes the residue
+// (lastMileReapDeleter), else the one that deletes nothing.
+func lastMileOptions(cfg sdkaws.Config, account string, regions []string, lc *lifecycle.Client, mode lastmile.Mode) (lastmile.Options, *lastMileFootprint) {
 	live := &lastMileFootprint{load: func(ctx context.Context) (*fp.Report, []spawnaws.FootprintGap) {
 		return lastMileFootprintOf(ctx, cfg, account, regions, lastMileNow())
 	}}
 	residue := lastmilespawn.Residue(account, regions)
+	deleter := lastMileDeleter
+	if mode == lastmile.ModeReap && lastMileReap {
+		deleter = lastMileReapDeleter
+	}
 	return lastmile.Options{
 		Tool:      tags.ToolSpawn,
 		Account:   account,
 		Regions:   regions,
 		Lifecycle: lc,
 		Footprint: live.get,
-		Deleter:   lastmilespawn.HoldingDeleter{Deleter: lastMileDeleter(cfg, account, lastMileNow), Held: live.heldIfRead, Residue: residue},
+		Deleter:   lastmilespawn.HoldingDeleter{Deleter: deleter(cfg, account, regions, lastMileNow), Held: live.heldIfRead, Residue: residue},
 		Patterns:  lastmilespawn.Patterns(),
 		Residue:   residue,
 	}, live

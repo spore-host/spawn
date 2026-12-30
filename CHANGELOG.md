@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **spawn's last mile can reap, behind its switch, which stays off in this
+  release** (#1824, spore-host/libs#79, leave-no-trace
+  spore-host/spore-host#752). spawn still only reports: unset, `report`,
+  `reap` and any other `SPORE_LASTMILE` value run as report, and the
+  `--verbose` line for `reap` now reads "`spawn's last mile does not reap in
+  this release (lastMileReapEnabled is off, spawn#1824)`". Switching
+  `lastMileReapEnabled` on, after a release of report logs and live proofs in
+  a dev account as lagotto's was (lagotto v0.79.0 to v0.81.0), makes an unset
+  `SPORE_LASTMILE` reap (`report` and `off` turn it down). Then:
+  - Once no spawn lifecycle item is left in any region, the last mile
+    removes the self-hosted reaper's teardown residue, exactly what `spawn
+    reaper teardown` removes beyond the reaper itself: each region's
+    `spawn-reaper-teardown` schedule group, then the
+    `spawn-reaper-teardown-invoke` role's one inline policy and the role.
+    It deletes only those exact ARNs, tagged `spore-host:managed-by=spawn`,
+    not `spore-host:role=service`, `spore-host:permanent=true` or claimed by
+    another tool, never in spore.host's infra account, and never while the
+    reaper still needs them: a group while it holds a self-removal job or
+    its region's reaper function exists; the role while the reaper's role
+    exists, its function exists in any region, a job is left in any
+    region's group, or the role holds a policy spawn did not put there.
+  - A teardown whose holder died (a `spawn teardown --mode reap` killed
+    part-way, its lease gone stale) is finished only when nothing of it is
+    left to delete; one with anything left is reported "not taken", and the
+    deletes stay with `spawn teardown`.
+  - Empty `spore-host-lifecycle` tables are closed (libs's
+    `CloseTableIfEmpty`); the last mile never creates one.
+  - Nothing is claimed that the run cannot finish: each delete is first
+    probed on a name that cannot exist (`iam:DeleteRolePolicy`,
+    `iam:DeleteRole`, `scheduler:DeleteScheduleGroup`), and the lease
+    writes with libs's probes, changing nothing.
+  - One line on stderr, whatever the verbosity, names what was removed and
+    how to keep it (`SPORE_LASTMILE=report`).
+
+### Changed
+
+- **The last mile's residue check reads more, in report mode too** (#1824):
+  `iam:ListRolePolicies` and `iam:ListAttachedRolePolicies` on the invoke
+  role, `lambda:GetFunction` on the reaper's function in each enabled
+  region, and `scheduler:ListSchedules` on each region's group, run
+  concurrently to fit the 30 s budget. `docs/reference/cli-iam-actions.md`
+  lists `lambda:GetFunction`, `scheduler:DeleteScheduleGroup` and
+  `scheduler:DeleteSchedule` (which `DeleteScheduleGroup` is also
+  authorized as) under the last mile, and, by the inventory's
+  over-approximation of the shared teardown executor, under `spawn
+  teardown`, which makes none of them. A read the caller is not allowed is
+  skipped as before: no new permission is needed.
+
 ### Fixed
 
 - **`spawn cleanup` no longer offers what another spawn command removes, or
