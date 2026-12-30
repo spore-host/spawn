@@ -2,6 +2,7 @@ package aws
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	cwlogs "github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
@@ -16,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/scheduler"
 	"github.com/spore-host/spawn/pkg/bucketsweep"
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
@@ -37,7 +40,7 @@ type ControlPlaneResource struct {
 	Service string `json:"service"` // lambda, logs, s3, iam, events, scheduler, dynamodb
 	Kind    string `json:"kind"`    // function, log-group, bucket, role, instance-profile, event-bus, rule, schedule, table
 	Name    string `json:"name"`
-	Region  string `json:"region"` // empty for global (IAM, and S3 bucket names that carry no region)
+	Region  string `json:"region"` // empty for the account-wide rows (IAM, and S3: a bucket's region is the listing's, for FootprintReport)
 	// ARN is the resource's ARN as its listing reports it, or "" when the
 	// listing carries none (a DynamoDB table name). FootprintReport keys on it.
 	ARN string `json:"arn,omitempty"`
@@ -512,33 +515,34 @@ func (c *Client) scanGlobalFootprint(ctx context.Context) ([]ControlPlaneResourc
 		}
 	}
 
-	sc := s3.NewFromConfig(cfg)
-	if bs, err := sc.ListBuckets(ctx, &s3.ListBucketsInput{}); err != nil {
+	// The buckets of a page that failed part way are kept, with the note: a
+	// bucket left out is only not planned itself.
+	buckets, err := listAllBuckets(ctx, s3.NewFromConfig(cfg))
+	if err != nil {
 		notes = append(notes, fmt.Sprintf("s3: %v", err))
-	} else {
-		var account string
-		accountResolved := false
-		for _, b := range bs.Buckets {
-			name := aws.ToString(b.Name)
-			if !matchesFootprintName(name) {
-				continue
-			}
-			res := ControlPlaneResource{
-				Service: "s3", Kind: "bucket", Name: name, Why: "name",
-				ARN: "arn:aws:s3:::" + name, bucketRegion: aws.ToString(b.BucketRegion),
-			}
-			if b.CreationDate != nil {
-				res.Created = *b.CreationDate
-			}
-			if bucketsweep.IsSweptName(name) {
-				if !accountResolved {
-					account, _ = c.GetAccountID(ctx)
-					accountResolved = true
-				}
-				res.Detail = c.sweptBucketDetail(ctx, name, aws.ToString(b.BucketRegion), account)
-			}
-			out = append(out, res)
+	}
+	var account string
+	accountResolved := false
+	for _, b := range buckets {
+		name := aws.ToString(b.Name)
+		if !matchesFootprintName(name) {
+			continue
 		}
+		res := ControlPlaneResource{
+			Service: "s3", Kind: "bucket", Name: name, Why: "name",
+			ARN: "arn:aws:s3:::" + name, bucketRegion: aws.ToString(b.BucketRegion),
+		}
+		if b.CreationDate != nil {
+			res.Created = *b.CreationDate
+		}
+		if bucketsweep.IsSweptName(name) {
+			if !accountResolved {
+				account, _ = c.GetAccountID(ctx)
+				accountResolved = true
+			}
+			res.Detail = c.sweptBucketDetail(ctx, name, aws.ToString(b.BucketRegion), account)
+		}
+		out = append(out, res)
 	}
 
 	sort.Slice(out, func(i, j int) bool {
@@ -548,6 +552,74 @@ func (c *Client) scanGlobalFootprint(ctx context.Context) ([]ControlPlaneResourc
 		return out[i].Name < out[j].Name
 	})
 	return out, notes, gaps
+}
+
+// bucketListPage is how many buckets one ListBuckets page asks for. Any
+// parameter would do: sending one is what makes S3 return each bucket's
+// region. A ListBuckets with none returns no BucketRegion (the SDK's
+// types.Bucket: "If the request contains at least one valid parameter, it is
+// included in the response"), and the footprint sent none, so every bucket
+// only this listing found was region-unknown: classed user data whose
+// emptiness could not be checked, and the self-hosted reaper's default-named
+// artifact bucket was never recognised (spawn#1818). Paged as well: S3
+// rejects an unpaginated ListBuckets in an account whose bucket quota is
+// above 10,000.
+const bucketListPage = 1000
+
+// listAllBuckets reads every page of the account's buckets, each with its
+// region (bucketListPage). When a page fails it returns the buckets read
+// before it, and the error.
+func listAllBuckets(ctx context.Context, api s3.ListBucketsAPIClient) ([]s3types.Bucket, error) {
+	var all []s3types.Bucket
+	p := s3.NewListBucketsPaginator(api, &s3.ListBucketsInput{MaxBuckets: aws.Int32(bucketListPage)},
+		func(o *s3.ListBucketsPaginatorOptions) { o.StopOnDuplicateToken = true })
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		if err != nil {
+			return all, err
+		}
+		all = append(all, page.Buckets...)
+	}
+	return all, nil
+}
+
+// bucketHeader is the HeadBucket call headBucketRegion makes.
+type bucketHeader interface {
+	HeadBucket(ctx context.Context, in *s3.HeadBucketInput, optFns ...func(*s3.Options)) (*s3.HeadBucketOutput, error)
+}
+
+// bucketRegionHeader is the response header in which S3 names a bucket's
+// region.
+const bucketRegionHeader = "X-Amz-Bucket-Region"
+
+// headBucketRegion is bucket's region by HeadBucket, for a bucket the listing
+// returned without one (spawn#1818). S3 names the region in the
+// x-amz-bucket-region header of the answer whether or not the caller may
+// read the bucket: on a 200, on the 403 of a caller without s3:ListBucket on
+// it, and on the 301 of a request sent to another region's endpoint, so the
+// header is read from an error's response too. That is why HeadBucket and
+// not GetBucketLocation: the reaper's account-idle sweep builds the same
+// footprint, and it is granted no s3:GetBucketLocation. The error is
+// HeadBucket's own when no answer named a region.
+func headBucketRegion(ctx context.Context, api bucketHeader, bucket, owner string) (string, error) {
+	in := &s3.HeadBucketInput{Bucket: aws.String(bucket)}
+	if owner != "" {
+		in.ExpectedBucketOwner = aws.String(owner)
+	}
+	out, err := api.HeadBucket(ctx, in)
+	if err == nil {
+		if region := aws.ToString(out.BucketRegion); region != "" {
+			return region, nil
+		}
+		return "", errors.New("HeadBucket named no region")
+	}
+	var resp *awshttp.ResponseError
+	if errors.As(err, &resp) && resp.Response != nil {
+		if region := resp.Response.Header.Get(bucketRegionHeader); region != "" {
+			return region, nil
+		}
+	}
+	return "", err
 }
 
 // sweptBucketDetail reads a spawn staging or results bucket's

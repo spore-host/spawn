@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`spawn footprint` gives every listed S3 bucket its real region**
+  (#1818). It listed buckets with an unparameterized `ListBuckets`, which
+  S3 answers without any bucket's region. A bucket the regional tag scans
+  did not also find was reported with region `global` and classed
+  user-data ("its region is unknown, so whether it is empty could not be
+  checked"), and its tags and emptiness were never read. That kept the
+  self-hosted reaper's default-named artifact bucket
+  (`spawn-reaper-artifacts-<account>-<region>`) out of `spawn footprint
+  --adopt`, although #1811 classes it residue.
+  - Buckets are now listed in pages (`MaxBuckets`), and S3 then names each
+    one's region. The permission is the same, `s3:ListAllMyBuckets`.
+  - A bucket the listing still gives no region for is asked with
+    `HeadBucket`. S3 sends its `x-amz-bucket-region` header whether or not
+    the caller may read the bucket. `spawn footprint` can now call
+    `s3:ListBucket` (docs/reference/cli-iam-actions.md).
+  - The bucket's row in the teardown view and in `-o json` carries that
+    region. Its tags, and a results bucket's emptiness, are read there,
+    and the class rules apply: the default-named reaper artifact bucket is
+    residue and can be adopted. `spawn footprint --adopt` re-reads and
+    tags a bucket in that region, with that region as its
+    `spore-host:scope`.
+  - A bucket whose region still cannot be read is kept as before:
+    user-data, region `global`. Its reason now ends with the error, and
+    the report has a warning for it.
+  - A bucket in a region the footprint does not scan is now classed like
+    any other, as it already was whenever S3 returned the region. An
+    empty, tagged results or staging bucket there is deletable litter.
+
 ## [0.187.0] - 2026-12-29
 
 ### Added
