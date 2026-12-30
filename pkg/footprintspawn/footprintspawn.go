@@ -53,7 +53,11 @@
 //     a policy attached to, or the boundary of, anything but the roles the
 //     footprint lists with it, a stack mid-operation, an enabled schedule);
 //   - residue: spawn's own machinery, removable once spawn is idle (a deployed
-//     stack, the shared spored role and profile);
+//     stack, the shared spored role and profile, and the self-hosted reaper's
+//     artifact bucket when its name is exactly `spawn reaper deploy`'s default
+//     for its account and region, ReaperArtifactBucketName: it holds only the
+//     reaper's code, so it is not user data, spawn#1811; one named with
+//     --bucket stays user-data, as any other bucket);
 //   - litter: anything else (Facts.Litter says why, when there is a why).
 //
 // # Deletable
@@ -78,6 +82,7 @@
 package footprintspawn
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/spore-host/libs/footprint"
@@ -137,6 +142,24 @@ const UserLifecyclePolicyName = "spawn-user-lifecycle"
 func IsUserLifecyclePolicy(r footprint.Resource) bool {
 	return strings.HasSuffix(r.ARN, ":policy/spore-host/"+UserLifecyclePolicyName) ||
 		(r.Type == TypeManagedPolicy && r.Name == UserLifecyclePolicyName)
+}
+
+// ReaperArtifactBucketName is the artifact bucket `spawn reaper deploy`
+// creates for a self-hosted reaper in account and region when no --bucket is
+// given (pkg/reaperdeploy.DefaultBucketName returns it). It holds only the
+// reaper's code, under ttl-reaper/.
+func ReaperArtifactBucketName(account, region string) string {
+	return fmt.Sprintf("spawn-reaper-artifacts-%s-%s", account, region)
+}
+
+// IsReaperArtifactBucket reports whether r is the self-hosted reaper's
+// artifact bucket under its default name in account: a bucket whose name is
+// exactly ReaperArtifactBucketName for account and the bucket's own region.
+// A bucket named with --bucket, or with another account's or region's
+// default, is not. Classify classes it residue (spawn#1811).
+func IsReaperArtifactBucket(r footprint.Resource, account string) bool {
+	return r.Type == TypeBucket && account != "" && r.Region != "" && r.Region != RegionGlobal &&
+		r.Name == ReaperArtifactBucketName(account, r.Region)
 }
 
 // Patterns are the names spawn's teardown may delete, per type. Each is a
@@ -251,6 +274,12 @@ func Classify(r footprint.Resource, f Facts) (footprint.Class, string) {
 		return footprint.ClassPermanent, "tagged " + tags.Permanent + "=" + tags.PermanentTrue
 	case f.Account == InfraAccountID:
 		return footprint.ClassPermanent, "in spore.host's infra account, whose service shares spawn's tags"
+	case IsReaperArtifactBucket(r, f.Account):
+		// Before UserData: the scan calls every bucket but staging and
+		// results "may hold the user's data", and this one holds only the
+		// reaper's code (spawn#1811). No Pattern names it, so it is never
+		// deletable; residue makes it adoptable (`spawn footprint --adopt`).
+		return footprint.ClassResidue, "the self-hosted reaper's artifact bucket, by its default name (`spawn reaper deploy`): it holds the reaper's code, not user data"
 	case f.UserData != "":
 		// Before Stack: a stack-made results bucket keeps its user-data
 		// reason (spawn#1689 review).
@@ -291,4 +320,19 @@ func Finish(r *footprint.Resource, f Facts) {
 	default:
 		r.Reason += " (" + string(r.Class) + ": " + why + ")"
 	}
+}
+
+// ClassReason is why r's class applies, as Finish recorded it in r.Reason:
+// the text after "<class>: ", either the whole reason (a deletable row) or
+// the parenthesised part after the delete guard's refusal. "" when Finish
+// recorded no why (litter with nothing to say, say).
+func ClassReason(r footprint.Resource) string {
+	prefix := string(r.Class) + ": "
+	if rest, ok := strings.CutPrefix(r.Reason, prefix); ok {
+		return rest
+	}
+	if i := strings.LastIndex(r.Reason, " ("+prefix); i >= 0 && strings.HasSuffix(r.Reason, ")") {
+		return r.Reason[i+len(" ("+prefix) : len(r.Reason)-1]
+	}
+	return ""
 }

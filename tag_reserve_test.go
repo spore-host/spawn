@@ -75,6 +75,8 @@ var tagWriteSites = map[string]tagWriteSite{
 	"pkg/aws.Client.TagAMIWindowsWarm":              {why: "tags an AMI"},
 	"lambda/ttl-reaper.reaper.stampDiscovery":       {why: "the reaper's first-seen stamp on security groups and placement groups"},
 	"lambda/ttl-reaper.reaper.stampEIPDiscovery":    {why: "the reaper's first-seen stamp on Elastic IPs"},
+	"pkg/footprintadopt.clients.writeEC2": {why: "`spawn footprint --adopt` (#1811): the spore-host:* tags on a reviewed " +
+		"volume, security group, key pair, placement group, Elastic IP or Spot request; never an instance (footprintadopt.Refused)"},
 }
 
 // notWrittenMentions are keys spored's code spells in a shape the scan cannot

@@ -918,3 +918,27 @@ func TestFootprintClassesAPolicyByWhatHoldsIt(t *testing.T) {
 		t.Errorf("spored-policy-v3 %s, spored-policy-v4 %s: want would-delete, and skipped behind calque's role", got["spored-policy-v3"], got["spored-policy-v4"])
 	}
 }
+
+// spawn#1811: the self-hosted reaper's artifact bucket under `spawn reaper
+// deploy`'s default name holds only the reaper's code, so the footprint
+// classes it residue (adoptable), not user data; one named with --bucket
+// keeps the user-data class of any other bucket. Neither is deletable: no
+// pattern names either.
+func TestFootprintReportReaperArtifactBucketByItsDefaultName(t *testing.T) {
+	def := fs.ReaperArtifactBucketName(fpAcct, "us-east-1")
+	in := fpInput()
+	in.Global = append(in.Global,
+		ControlPlaneResource{Service: "s3", Kind: "bucket", Name: def, ARN: "arn:aws:s3:::" + def, bucketRegion: "us-east-1"},
+		ControlPlaneResource{Service: "s3", Kind: "bucket", Name: "spawn-my-reaper-code", ARN: "arn:aws:s3:::spawn-my-reaper-code", bucketRegion: "us-east-1"},
+	)
+	rep := NewClientFromConfig(sdkanswer.Config("us-east-1", fpAccount(t))).FootprintReport(context.Background(), in)
+	by := map[string]footprint.Resource{}
+	for _, r := range rep.Resources {
+		by[r.Type+" "+r.Name] = r
+	}
+	r := wantRes(t, by, fs.TypeBucket+" "+def, footprint.OwnershipTagged, footprint.ClassResidue, false)
+	if !strings.Contains(r.Reason, "reaper's artifact bucket") {
+		t.Errorf("the default bucket's reason %q", r.Reason)
+	}
+	wantRes(t, by, fs.TypeBucket+" spawn-my-reaper-code", footprint.OwnershipTagged, footprint.ClassUserData, false)
+}

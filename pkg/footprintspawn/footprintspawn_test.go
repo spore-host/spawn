@@ -302,3 +302,76 @@ func TestUserLifecyclePolicyIsPermanent(t *testing.T) {
 		t.Error("a spored policy matched as the user lifecycle policy")
 	}
 }
+
+// ClassReason reads back the class's why that Finish recorded, for a
+// deletable row and a refused one alike, and nothing for a row whose class
+// has no why (spawn#1811, which prints it).
+func TestClassReason(t *testing.T) {
+	sg := footprint.Resource{ARN: "arn:aws:ec2:us-east-1:" + account + ":security-group/sg-1", Type: TypeSecurityGroup, Name: "spawn-dcv"}
+	tagged := sg
+	tagged.Tags = spawnTags()
+	legacy := sg
+	legacy.Tags = map[string]string{"spawn:managed": "true"}
+	for _, c := range []struct {
+		what string
+		r    footprint.Resource
+		f    Facts
+		want string
+	}{
+		{"deletable, with a why", tagged, Facts{Litter: "its stack x no longer exists"}, "its stack x no longer exists"},
+		{"refused, with a why", legacy, Facts{InUse: "on 1 network interface(s)"}, "on 1 network interface(s)"},
+		{"refused, a why with parentheses", legacy, Facts{Residue: "a deployed spore.host stack (UPDATE_COMPLETE)"}, "a deployed spore.host stack (UPDATE_COMPLETE)"},
+		{"refused, no why", legacy, Facts{}, ""},
+		{"deletable, no why", tagged, Facts{}, ""},
+	} {
+		r := finished(c.r, c.f)
+		if got := ClassReason(r); got != c.want {
+			t.Errorf("%s: ClassReason(%q) = %q, want %q", c.what, r.Reason, got, c.want)
+		}
+	}
+}
+
+// The self-hosted reaper's artifact bucket is residue, not user data, but
+// only under `spawn reaper deploy`'s default name for its own account and
+// region (spawn#1811): one named with --bucket, or with another account's
+// or region's default, keeps the user-data class the scan gives any bucket.
+func TestReaperArtifactBucketIsResidueOnlyByItsDefaultName(t *testing.T) {
+	bucket := func(name, region string) footprint.Resource {
+		return footprint.Resource{ARN: "arn:aws:s3:::" + name, Type: TypeBucket, Region: region, Name: name,
+			Tags: map[string]string{"spawn:managed": "true"}}
+	}
+	mayHold := Facts{UserData: "may hold the user's data"}
+	for _, c := range []struct {
+		what string
+		r    footprint.Resource
+		want footprint.Class
+	}{
+		{"the default name", bucket("spawn-reaper-artifacts-"+account+"-us-west-2", "us-west-2"), footprint.ClassResidue},
+		{"a --bucket name", bucket("my-reaper-code", "us-west-2"), footprint.ClassUserData},
+		{"the default name with a suffix", bucket("spawn-reaper-artifacts-"+account+"-us-west-2-old", "us-west-2"), footprint.ClassUserData},
+		{"another region's default name", bucket("spawn-reaper-artifacts-"+account+"-us-east-1", "us-west-2"), footprint.ClassUserData},
+		{"another account's default name", bucket("spawn-reaper-artifacts-210987654321-us-west-2", "us-west-2"), footprint.ClassUserData},
+		{"its region unknown", bucket("spawn-reaper-artifacts-"+account+"-us-west-2", RegionGlobal), footprint.ClassUserData},
+	} {
+		r := finished(c.r, mayHold)
+		if r.Class != c.want {
+			t.Errorf("%s: class %s (%s), want %s", c.what, r.Class, r.Reason, c.want)
+		}
+		if r.Deletable {
+			t.Errorf("%s: deletable; no pattern names the reaper's bucket", c.what)
+		}
+	}
+	if got, want := ReaperArtifactBucketName(account, "eu-west-1"), "spawn-reaper-artifacts-"+account+"-eu-west-1"; got != want {
+		t.Errorf("ReaperArtifactBucketName = %q, want %q", got, want)
+	}
+	// Permanent still wins: a service-tagged or infra-account default bucket.
+	svc := bucket("spawn-reaper-artifacts-"+account+"-us-west-2", "us-west-2")
+	svc.Tags[tags.Role] = tags.RoleService
+	if r := finished(svc, mayHold); r.Class != footprint.ClassPermanent {
+		t.Errorf("a service-tagged default bucket: %s, want permanent", r.Class)
+	}
+	infra := bucket("spawn-reaper-artifacts-"+InfraAccountID+"-us-west-2", "us-west-2")
+	if r := finished(infra, Facts{Account: InfraAccountID, UserData: "x"}); r.Class != footprint.ClassPermanent {
+		t.Errorf("the infra account's default bucket: %s, want permanent", r.Class)
+	}
+}

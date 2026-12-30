@@ -27,6 +27,7 @@ import (
 
 	libtags "github.com/spore-host/libs/tags"
 
+	"github.com/spore-host/spawn/pkg/footprintspawn"
 	"github.com/spore-host/spawn/pkg/sporetags"
 )
 
@@ -82,8 +83,10 @@ func ArtifactURL(version string) string {
 
 // DefaultBucketName derives the per-account artifact bucket when the caller supplies
 // none. Account and region keep it unique and make it obvious where it came from.
+// The name is footprintspawn.ReaperArtifactBucketName, which the footprint
+// classes residue rather than user data (spawn#1811).
 func DefaultBucketName(accountID, region string) string {
-	return fmt.Sprintf("spawn-reaper-artifacts-%s-%s", accountID, region)
+	return footprintspawn.ReaperArtifactBucketName(accountID, region)
 }
 
 // ObjectKey is the S3 key the zip is uploaded under for a version. Versioned, so a
