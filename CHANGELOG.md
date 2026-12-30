@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The reaper's calque check is built on calque v0.13.0** (was v0.10.0),
+  with libs v0.66.0. When the reaper re-checks a calque queue before
+  deleting it, it no longer counts a queue it cannot reach as deleted.
+  SQS answers such a queue as one that does not exist, so the answer is
+  now confirmed against `ListQueues`, which the reaper's role already has
+  (spore-host/calque#281). It also picks up calque's ownership rule, the
+  one every tool shares: a non-empty `spore-host:managed-by` naming
+  another tool is that tool's (spore-host/libs#87). The reaper's calque
+  part is otherwise unchanged and still reports by default.
+
 ## [0.190.0] - 2026-12-30
 
 ### Changed
