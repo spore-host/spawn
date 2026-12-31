@@ -2,6 +2,8 @@ package teardown
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -49,6 +51,8 @@ type iamAccount struct {
 	// after runs, under the lock, right after the call it is keyed by
 	// returns ("IAM.ListRolePolicies"), once.
 	after map[string]func()
+	// fail, if set for a call's key, is what that call answers.
+	fail map[string]error
 }
 
 func newIAMAccount() *iamAccount {
@@ -95,6 +99,9 @@ func (a *iamAccount) answer(service, op string, in any) (any, error) {
 	a.calls = append(a.calls, key)
 	if f := a.after[key]; f != nil {
 		defer func() { delete(a.after, key); f() }()
+	}
+	if err := a.fail[key]; err != nil {
+		return nil, err
 	}
 	noSuch := &iamtypes.NoSuchEntityException{Message: aws.String("gone (fake)")}
 	conflict := func(m string) error { return &iamtypes.DeleteConflictException{Message: aws.String(m + " (fake)")} }
@@ -320,7 +327,7 @@ func TestASharedRoleWithAUsersInlinePolicyIsKeptWhole(t *testing.T) {
 			a.inline[instancerole.SharedRoleName] = append(a.inline[instancerole.SharedRoleName], "microbiome-demo-ec2-describe", "omics-demo-ec2")
 			got := runShared(t, a, mode, NewAccountIdle, "", nil)
 			prof := got[sharedProfileARN]
-			want := "at the re-check: its role spored-instance-role: it carries inline policy microbiome-demo-ec2-describe, which teardown does not own: remove it, or delete the role by hand"
+			want := "at the re-check: its role spored-instance-role: it carries inline policies microbiome-demo-ec2-describe and omics-demo-ec2, which teardown does not own: remove them, or delete the role by hand"
 			if prof.Outcome != footprint.OutcomeRefused || prof.Reason != want || prof.Err != nil {
 				t.Errorf("profile: %s %q %v, want refused %q", prof.Outcome, prof.Reason, prof.Err, want)
 			}
@@ -499,5 +506,70 @@ func TestTheSharedProfilesDeleteReadsItsRoleFirst(t *testing.T) {
 				t.Errorf("changes made: %v", w)
 			}
 		})
+	}
+}
+
+// A shared role with a user's inline policy and a user's managed policy is
+// refused naming both (spawn#1837), and still refused, naming the inline one,
+// when the attached policies cannot be read: it is refused whatever they are.
+func TestASharedRoleNamesEveryForeignPolicy(t *testing.T) {
+	const team = "arn:aws:iam::" + acct + ":policy/team-s3-read"
+	for _, c := range []struct {
+		name string
+		fail error
+		want string
+	}{
+		{"both read", nil, "at the re-check: its role spored-instance-role: it carries inline policy omics-demo-ec2 and has managed policy " + team +
+			" attached, which teardown does not own: remove and detach them, or delete the role by hand"},
+		{"attached unreadable", errors.New("AccessDenied: iam:ListAttachedRolePolicies"),
+			"at the re-check: its role spored-instance-role: it carries inline policy omics-demo-ec2, which teardown does not own: remove it, or delete the role by hand"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			a := newIAMAccount()
+			a.inline[instancerole.SharedRoleName] = append(a.inline[instancerole.SharedRoleName], "omics-demo-ec2")
+			a.attached[instancerole.SharedRoleName] = append(a.attached[instancerole.SharedRoleName], team)
+			a.policies[team] = map[string]string{"owner": "team"}
+			if c.fail != nil {
+				a.fail = map[string]error{"IAM.ListAttachedRolePolicies": c.fail}
+			}
+			got := runShared(t, a, footprint.ModeReport, NewAccountIdle, "", nil)
+			if prof := got[sharedProfileARN]; prof.Outcome != footprint.OutcomeRefused || prof.Reason != c.want {
+				t.Errorf("profile: %s %q %v\n want refused %q", prof.Outcome, prof.Reason, prof.Err, c.want)
+			}
+		})
+	}
+}
+
+// A refused shared role names every foreign policy (spawn#1837): one per
+// kind as before, every one of several, both kinds at once, and past
+// maxNamedPolicies a count of the rest.
+func TestForeignPoliciesRefusalNamesEveryPolicy(t *testing.T) {
+	many := make([]string, maxNamedPolicies+3)
+	for i := range many {
+		many[i] = fmt.Sprintf("demo-%02d", i)
+	}
+	for _, c := range []struct {
+		name            string
+		inline, managed []string
+		want            string
+	}{
+		{"one inline", []string{"a"}, nil,
+			"it carries inline policy a, which teardown does not own: remove it, or delete the role by hand"},
+		{"one managed", nil, []string{"arn:p"},
+			"it has managed policy arn:p attached, which teardown does not own: detach it, or delete the role by hand"},
+		{"three inline", []string{"a", "b", "c"}, nil,
+			"it carries inline policies a, b and c, which teardown does not own: remove them, or delete the role by hand"},
+		{"two managed", nil, []string{"arn:p", "arn:q"},
+			"it has managed policies arn:p and arn:q attached, which teardown does not own: detach them, or delete the role by hand"},
+		{"both", []string{"a"}, []string{"arn:p"},
+			"it carries inline policy a and has managed policy arn:p attached, which teardown does not own: remove and detach them, or delete the role by hand"},
+		{"capped", many, nil,
+			"it carries inline policies " + strings.Join(many[:maxNamedPolicies], ", ") + " and 3 more, which teardown does not own: remove them, or delete the role by hand"},
+	} {
+		err := foreignPoliciesRefusal(c.inline, c.managed)
+		var re *footprint.RefusalError
+		if !errors.As(err, &re) || re.Reason != c.want {
+			t.Errorf("%s: %v (a refusal: %v)\n want %s", c.name, err, errors.As(err, &re), c.want)
+		}
 	}
 }

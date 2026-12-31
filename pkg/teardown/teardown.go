@@ -1276,17 +1276,19 @@ func (d *deleter) profileKept(profiles []string, self string, removed map[string
 // managed policy ARNs, when teardown owns every one: the ones spawn's setup
 // of the role writes and attaches (spawnaws.IsSporedRoleInlinePolicyName,
 // spawnaws.IsSporedRoleManagedPolicyARN). It refuses the role
-// (footprint.Refuse), naming the policy, when it carries any other: a user's,
-// which deleting the role would delete, or detaching would take from whatever
-// else uses the role.
+// (footprint.Refuse) when it carries any other: a user's, which deleting the
+// role would delete, or detaching would take from whatever else uses the
+// role. The refusal names every such policy (foreignPoliciesRefusal,
+// spawn#1837), so that whoever clears them clears them all at once rather
+// than one per plan.
 func sharedRoleOwned(ctx context.Context, ic *iam.Client, name string) (inline, attached []string, err error) {
 	if inline, err = inlinePolicies(ctx, ic, name); err != nil {
 		return nil, nil, err
 	}
+	var foreignInline, foreignManaged []string
 	for _, n := range inline {
 		if !spawnaws.IsSporedRoleInlinePolicyName(n) {
-			return nil, nil, footprint.Refuse(fmt.Sprintf(
-				"it carries inline policy %s, which teardown does not own: remove it, or delete the role by hand", n))
+			foreignInline = append(foreignInline, n)
 		}
 	}
 	p := iam.NewListAttachedRolePoliciesPaginator(ic, &iam.ListAttachedRolePoliciesInput{RoleName: aws.String(name)})
@@ -1295,19 +1297,80 @@ func sharedRoleOwned(ctx context.Context, ic *iam.Client, name string) (inline, 
 		switch {
 		case errCode(err, "NoSuchEntity"):
 			return nil, nil, notFound("role " + name)
+		case err != nil && len(foreignInline) > 0:
+			// Refused whatever is attached: say what is known.
+			return nil, nil, foreignPoliciesRefusal(foreignInline, nil)
 		case err != nil:
 			return nil, nil, fmt.Errorf("the policies attached to it could not be read: %w", err)
 		}
 		for _, ap := range page.AttachedPolicies {
 			arn := aws.ToString(ap.PolicyArn)
 			if !spawnaws.IsSporedRoleManagedPolicyARN(arn) {
-				return nil, nil, footprint.Refuse(fmt.Sprintf(
-					"it has managed policy %s attached, which teardown does not own: detach it, or delete the role by hand", arn))
+				foreignManaged = append(foreignManaged, arn)
+				continue
 			}
 			attached = append(attached, arn)
 		}
 	}
+	if len(foreignInline) > 0 || len(foreignManaged) > 0 {
+		return nil, nil, foreignPoliciesRefusal(foreignInline, foreignManaged)
+	}
 	return inline, attached, nil
+}
+
+// maxNamedPolicies is how many foreign policies of each kind a refusal
+// names before it counts the rest.
+const maxNamedPolicies = 8
+
+// foreignPoliciesRefusal is the refusal of a shared role that carries the
+// inline policies inline and has the managed policies managed attached,
+// none of which teardown owns: each named, up to maxNamedPolicies of a
+// kind, with how many more there are.
+func foreignPoliciesRefusal(inline, managed []string) error {
+	var has []string
+	if len(inline) > 0 {
+		has = append(has, "carries inline "+policyNoun(len(inline))+" "+namedList(inline))
+	}
+	if len(managed) > 0 {
+		has = append(has, "has managed "+policyNoun(len(managed))+" "+namedList(managed)+" attached")
+	}
+	it := "it"
+	if len(inline)+len(managed) > 1 {
+		it = "them"
+	}
+	verb := "remove"
+	switch {
+	case len(inline) > 0 && len(managed) > 0:
+		verb = "remove and detach"
+	case len(managed) > 0:
+		verb = "detach"
+	}
+	return footprint.Refuse(fmt.Sprintf("it %s, which teardown does not own: %s %s, or delete the role by hand",
+		strings.Join(has, " and "), verb, it))
+}
+
+func policyNoun(n int) string {
+	if n == 1 {
+		return "policy"
+	}
+	return "policies"
+}
+
+// namedList is names as "a", "a and b" or "a, b and c", with no more than
+// maxNamedPolicies named: past that, "a, b, … and 3 more".
+func namedList(names []string) string {
+	shown, more := names, 0
+	if len(names) > maxNamedPolicies {
+		shown, more = names[:maxNamedPolicies], len(names)-maxNamedPolicies
+	}
+	switch {
+	case more > 0:
+		return strings.Join(shown, ", ") + fmt.Sprintf(" and %d more", more)
+	case len(shown) == 1:
+		return shown[0]
+	default:
+		return strings.Join(shown[:len(shown)-1], ", ") + " and " + shown[len(shown)-1]
+	}
 }
 
 // sharedPairKept refuses the shared profile, at its re-check and its
