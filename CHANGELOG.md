@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A shared role that teardown refuses now names every policy it doesn't
+  own** (#1837). This covers `spored-instance-role` carrying a user's
+  inline policies or attached managed policies. Before, the refusal named
+  only the first, so whoever removed it met the next one only on the next
+  plan, a grace later. The owner account's role carries 11. Up to 8 of each
+  kind are named, then a count of the rest. A role whose attached policies
+  cannot be read is still refused, naming the inline ones.
 - **The reaper's calque check is built on calque v0.13.0** (was v0.10.0),
   with libs v0.66.0. When the reaper re-checks a calque queue before
   deleting it, it no longer counts a queue it cannot reach as deleted.
