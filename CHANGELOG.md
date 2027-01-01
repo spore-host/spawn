@@ -25,6 +25,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one every tool shares: a non-empty `spore-host:managed-by` naming
   another tool is that tool's (spore-host/libs#87). The reaper's calque
   part is otherwise unchanged and still reports by default.
+- **The reaper's account-idle re-check reads the account's regions at
+  once** (#1839). After each claim the reaper reads every activity signal
+  of the account again, calque's footprint among them. Read one region
+  after another, that took about 50 s a scope: a run judging 8 regions took
+  10m39s of its 900 s. It now reads up to 8 regions at a time, calque's
+  footprint a region to a read, then judges them in the order it did. It
+  makes the same calls and reaches the same verdicts, with the same log
+  lines. Deletes, lease writes and the order of the reap steps are
+  unchanged. In a test account of 8 judged and 17 enabled regions, with
+  every call taking the same time, a scope's re-check is 35 calls deep
+  where it was 170. Each run also logs
+  `account-idle: account=<id> margin phase=<phase> elapsed=<d> remaining=<d>`:
+  the time since the sweep began and the time the invocation has left,
+  after calque's scope, after judging, as each due scope's turn starts,
+  and at the end.
 
 ## [0.190.0] - 2026-12-30
 

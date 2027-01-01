@@ -998,21 +998,32 @@ func (r *reaper) calqueWorkers(ctx context.Context, acct account, fp *calquefoot
 	if err != nil {
 		return "the account's enabled regions could not be listed, so calque's workers are unknown: " + err.Error(), false
 	}
-	var why []string
-	for _, region := range enabled {
-		n := 0
+	// Each region's instances read at once (eachRead, spawn#1839), its
+	// queries one after another, then judged in the regions' order: the
+	// first region, in order, that could not be listed decides, whichever
+	// failed first.
+	counts := make([]int, len(enabled))
+	errs := make([]error, len(enabled))
+	eachRead(len(enabled), func(i int) {
 		for chunk := range slices.Chunk(profiles, filterValuesMax) {
-			c, err := countInstances(ctx, acct.ec2For(region), []ec2types.Filter{
+			c, err := countInstances(ctx, acct.ec2For(enabled[i]), []ec2types.Filter{
 				{Name: aws.String("instance-state-name"), Values: liveInstanceStates},
 				{Name: aws.String("iam-instance-profile.arn"), Values: chunk},
 			})
 			if err != nil {
-				return fmt.Sprintf("the instances in %s could not be listed, so calque's workers are unknown: %v", region, err), false
+				errs[i] = err
+				return
 			}
-			n += c
+			counts[i] += c
 		}
-		if n > 0 {
-			why = append(why, fmt.Sprintf("%s: %d live instance(s) run under calque's instance profiles", region, n))
+	})
+	var why []string
+	for i, region := range enabled {
+		if errs[i] != nil {
+			return fmt.Sprintf("the instances in %s could not be listed, so calque's workers are unknown: %v", region, errs[i]), false
+		}
+		if counts[i] > 0 {
+			why = append(why, fmt.Sprintf("%s: %d live instance(s) run under calque's instance profiles", region, counts[i]))
 		}
 	}
 	return strings.Join(why, "; "), true
