@@ -564,7 +564,8 @@ func (r *reaper) accountVerdict(ctx context.Context, acct account, regions []str
 		everywhere("infra: " + why)
 	}
 
-	// Pool workers, once for the account, over every enabled region.
+	// Pool workers, once for the account, over every enabled region, the
+	// regions read at once (spawn#1839).
 	var inUse poolqueue.InUse
 	var inUseErr error
 	var enabled []string
@@ -575,29 +576,46 @@ func (r *reaper) accountVerdict(ctx context.Context, acct account, regions []str
 		for _, region := range enabled {
 			regs[region] = acct.ec2For(region)
 		}
-		inUse, inUseErr = poolqueue.WorkersInUse(ctx, regs)
+		inUse, inUseErr = poolqueue.WorkersInUseConcurrently(ctx, regs, readConcurrency)
 	}
 	if inUseErr != nil {
 		everywhere("pool workers could not be read: " + inUseErr.Error())
 	}
 
+	// The global scope also sees instances in regions the reaper does not
+	// judge: IAM is used wherever an instance runs. (A failed region listing
+	// already made every scope active, above.)
 	scanned := map[string]bool{}
 	for _, region := range regions {
 		scanned[region] = true
-		for _, why := range r.regionSignals(ctx, acct, region, inUse, inUseErr == nil, now) {
+	}
+	var others []string
+	for _, region := range enabled {
+		if !scanned[region] {
+			others = append(others, region)
+		}
+	}
+	// Each judged region's signals, and each other region's instances, read
+	// at once (eachRead, spawn#1839), each into its own slot, then added in
+	// the order they always were: the judged regions', then the others'.
+	signals := make([][]string, len(regions))
+	live := make([]string, len(others))
+	eachRead(len(regions)+len(others), func(i int) {
+		if i < len(regions) {
+			signals[i] = r.regionSignals(ctx, acct, regions[i], inUse, inUseErr == nil, now)
+			return
+		}
+		live[i-len(regions)] = liveInstances(ctx, acct.ec2For(others[i-len(regions)]))
+	})
+	for i, region := range regions {
+		for _, why := range signals[i] {
 			v.add(region, why)
 			v.add(lifecycle.ScopeGlobal, region+": "+why)
 		}
 	}
-	// The global scope also sees instances in regions the reaper does not
-	// judge: IAM is used wherever an instance runs. (A failed region listing
-	// already made every scope active, above.)
-	for _, region := range enabled {
-		if scanned[region] {
-			continue
-		}
-		if why := liveInstances(ctx, acct.ec2For(region)); why != "" {
-			v.add(lifecycle.ScopeGlobal, region+": "+why)
+	for i, region := range others {
+		if live[i] != "" {
+			v.add(lifecycle.ScopeGlobal, region+": "+live[i])
 		}
 	}
 
@@ -800,6 +818,10 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 		sum.AccountIdleLeaseUnavailable++
 		return
 	}
+	// How long the sweep has run, and how much of the invocation is left, at
+	// each phase below and at its end (logMargin, spawn#1839).
+	began := time.Now()
+	defer logMargin(ctx, acct, "done", began)
 	grace := r.accountIdleGrace
 	if grace <= 0 {
 		grace = defaultAccountIdleGrace
@@ -810,6 +832,7 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 	// is the verdict's calque signal: an item that cannot be read, or is in
 	// use, counts as calque active, for every scope (the cross-tool hold).
 	cq := r.calqueScope(ctx, acct, grace, now, sum)
+	logMargin(ctx, acct, "calque", began)
 	var calqueSeen *string
 	if cq.read {
 		calqueSeen = &cq.footprint
@@ -889,6 +912,7 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 		}
 		judged = append(judged, j)
 	}
+	logMargin(ctx, acct, "judged", began)
 
 	held, waiting := false, []string(nil)
 	if selfRemoval {
@@ -904,6 +928,7 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 		if j.state != scopeDue {
 			continue
 		}
+		logMargin(ctx, acct, j.scope, began)
 		scope := j.scope
 		if held {
 			sum.AccountIdleHeld++
@@ -1382,14 +1407,15 @@ func calqueReaperFor(clients calquefootprint.Clients, regionsAPI calquefootprint
 }
 
 // calqueFootprintFor inventories calque's resources over cfg, in every region
-// enabled in the account. No buckets are passed (calque records none), so its
-// S3 objects are left to `calque teardown --bucket`.
+// enabled in the account, the regions read at once (calqueInventory,
+// spawn#1839). No buckets are passed (calque records none), so its S3 objects
+// are left to `calque teardown --bucket`.
 func calqueFootprintFor(clients calquefootprint.Clients, regionsAPI calquefootprint.RegionsAPI, account string) func(ctx context.Context, now time.Time) (*calquefootprint.Footprint, error) {
 	return func(ctx context.Context, now time.Time) (*calquefootprint.Footprint, error) {
 		regions, err := calquefootprint.EnabledRegions(ctx, regionsAPI)
 		if err != nil {
 			return nil, err
 		}
-		return calquefootprint.Inventory(ctx, clients, calquefootprint.Options{Account: account, Regions: regions, AllRegions: true}, now)
+		return calqueInventory(ctx, clients, calquefootprint.Options{Account: account, Regions: regions, AllRegions: true}, now)
 	}
 }

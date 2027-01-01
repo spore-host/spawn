@@ -52,6 +52,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -231,6 +232,49 @@ func WorkersInUse(ctx context.Context, regions map[string]instancerole.EC2Descri
 	for _, region := range sortedRegions(regions) {
 		if err := u.read(ctx, regions[region]); err != nil {
 			return InUse{}, fmt.Errorf("%s: describe instances: %w", region, err)
+		}
+		u.Regions[region] = true
+	}
+	return u, nil
+}
+
+// WorkersInUseConcurrently is WorkersInUse with the regions read at once, at
+// most limit at a time (spawn#1839): the same calls, so the same answer, in
+// the time of the slowest regions rather than the sum of every region. Each
+// region's instances are read into its own InUse, and the answers are merged
+// once every read has returned. It fails as WorkersInUse does, when any
+// region cannot be read, naming the first such region in sorted order,
+// whichever read finished first; the regions after it have then been read
+// too, and their answer is dropped with the rest. The clients must be safe
+// for concurrent use, as the SDK's are. A limit below 1 is 1.
+func WorkersInUseConcurrently(ctx context.Context, regions map[string]instancerole.EC2Describer, limit int) (InUse, error) {
+	u := InUse{Profiles: map[string]bool{}, RunIDs: map[string]bool{}, Regions: map[string]bool{}}
+	if len(regions) == 0 {
+		return u, errors.New("no regions to check for pool workers")
+	}
+	names := sortedRegions(regions)
+	parts := make([]InUse, len(names))
+	errs := make([]error, len(names))
+	sem := make(chan struct{}, max(limit, 1))
+	var wg sync.WaitGroup
+	for i, region := range names {
+		sem <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			parts[i] = InUse{Profiles: map[string]bool{}, RunIDs: map[string]bool{}}
+			errs[i] = parts[i].read(ctx, regions[region])
+		})
+	}
+	wg.Wait()
+	for i, region := range names {
+		if errs[i] != nil {
+			return InUse{}, fmt.Errorf("%s: describe instances: %w", region, errs[i])
+		}
+		for p := range parts[i].Profiles {
+			u.Profiles[p] = true
+		}
+		for id := range parts[i].RunIDs {
+			u.RunIDs[id] = true
 		}
 		u.Regions[region] = true
 	}

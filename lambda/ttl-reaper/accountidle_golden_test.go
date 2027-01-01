@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/spore-host/calque/pkg/calquefootprint"
@@ -68,8 +69,13 @@ func reportScenario(t *testing.T) string {
 // golden is that build's output for reportScenario (regenerate it only for a
 // reasoned change to report mode's lines, with -update-report-golden). The
 // reap path's lines are its own (account-idle REAP).
+//
+// The scenario runs in a synctest bubble, whose clock moves only when every
+// goroutine in it waits: no read here waits, so the margin lines (logMargin,
+// spawn#1839) say elapsed=0s, and, with no deadline, remaining=none.
 func TestAccountIdleReportModeLogsAreUnchanged(t *testing.T) {
-	got := reportScenario(t)
+	var got string
+	synctest.Test(t, func(t *testing.T) { got = reportScenario(t) })
 	path := filepath.Join("testdata", "account_idle_report.golden")
 	if *updateReportGolden {
 		if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
