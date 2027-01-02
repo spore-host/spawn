@@ -619,15 +619,19 @@ func calqueWorldClients(ra *regionAnswers, iamRegion string) calquefootprint.Cli
 	}
 }
 
-// calqueInventory is calquefootprint.Inventory, read at once: the same
+// calque's footprint as the sweep reads it (calqueOptions) is
+// calquefootprint.Inventory read one region after another: the same
 // footprint, row for row, warning for warning, though each region answers
 // after every one that follows it, so the reads finish in the reverse of
 // Collect's order, and two listings fail, the queues of one region and the
-// AMIs of another. The world fills every list a Snapshot has, so that a
-// listing calqueInventory dropped or reordered would show.
+// AMIs of another. calque holds its own merge to every Snapshot field
+// (calque#290); this holds the sweep to the bound and the answer.
 func TestCalqueInventoryIsInventoryReadAtOnce(t *testing.T) {
 	regions := []string{"eu-west-1", "eu-west-2", "eu-central-1", "ap-south-1", "sa-east-1"}
-	o := calquefootprint.Options{Account: idleAcct, Partition: "aws", Regions: regions, AllRegions: true, Buckets: []string{"calque-bucket"}}
+	o := calqueOptions(idleAcct, regions)
+	o.Partition, o.Buckets = "aws", []string{"calque-bucket"}
+	seq := o
+	seq.ConcurrentRegions = 1
 	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 	synctest.Test(t, func(t *testing.T) {
 		ra := &regionAnswers{lat: map[string]time.Duration{"us-east-1": 10 * time.Second},
@@ -636,35 +640,17 @@ func TestCalqueInventoryIsInventoryReadAtOnce(t *testing.T) {
 			ra.lat[region] = time.Duration(len(regions)-i) * time.Second
 		}
 		c := calqueWorldClients(ra, "us-east-1")
-		want, err := calquefootprint.Inventory(context.Background(), c, o, now)
+		want, err := calquefootprint.Inventory(context.Background(), c, seq, now)
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := calqueInventory(context.Background(), c, o, now)
+		got, err := calquefootprint.Inventory(context.Background(), c, o, now)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !reflect.DeepEqual(got, want) {
-			t.Errorf("calqueInventory:\n%+v\n%+v\n%v\nInventory:\n%+v\n%+v\n%v", got.Report.Resources, got.Report.Warnings, got.Incomplete,
+			t.Errorf("read at once:\n%+v\n%+v\n%v\none region after another:\n%+v\n%+v\n%v", got.Report.Resources, got.Report.Warnings, got.Incomplete,
 				want.Report.Resources, want.Report.Warnings, want.Incomplete)
-		}
-		s, err := calquefootprint.Collect(context.Background(), c, o)
-		if err != nil {
-			t.Fatal(err)
-		}
-		sv := reflect.ValueOf(s).Elem()
-		for i := range sv.NumField() {
-			f, name := sv.Field(i), sv.Type().Field(i).Name
-			switch f.Kind() {
-			case reflect.Slice, reflect.Map:
-				if f.Len() == 0 {
-					t.Errorf("the world lists no Snapshot.%s: fill it, so that mergeCalqueSnapshot is held to carry it", name)
-				}
-			default:
-				if !slices.Contains([]string{"Account", "Partition", "AllRegions"}, name) {
-					t.Errorf("Snapshot.%s is neither a list nor set from the Options: see that mergeCalqueSnapshot carries it", name)
-				}
-			}
 		}
 		if len(want.Incomplete) != 2 || len(want.Report.Warnings) < 3 {
 			t.Errorf("the failed listings are not in the footprint: %v, %v", want.Incomplete, want.Report.Warnings)
@@ -678,7 +664,9 @@ func TestCalqueInventoryIsInventoryReadAtOnce(t *testing.T) {
 // one after another.
 func TestCalqueInventoryReadsTheRegionsAtOnce(t *testing.T) {
 	regions := seventeenRegions()
-	o := calquefootprint.Options{Account: idleAcct, Regions: regions, AllRegions: true}
+	o := calqueOptions(idleAcct, regions)
+	seqOpts := o
+	seqOpts.ConcurrentRegions = 1
 	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 	synctest.Test(t, func(t *testing.T) {
 		ra := &regionAnswers{lat: map[string]time.Duration{}, answer: calqueWorld(nil)}
@@ -687,27 +675,27 @@ func TestCalqueInventoryReadsTheRegionsAtOnce(t *testing.T) {
 		}
 		c := calqueWorldClients(ra, "us-east-1")
 		start := time.Now()
-		want, err := calquefootprint.Inventory(context.Background(), c, o, now)
+		want, err := calquefootprint.Inventory(context.Background(), c, seqOpts, now)
 		if err != nil {
 			t.Fatal(err)
 		}
 		seq, seqCalls := time.Since(start)/time.Second, ra.calls.Swap(0)
 		start = time.Now()
-		got, err := calqueInventory(context.Background(), c, o, now)
+		got, err := calquefootprint.Inventory(context.Background(), c, o, now)
 		if err != nil {
 			t.Fatal(err)
 		}
 		depth, calls := time.Since(start)/time.Second, ra.calls.Load()
-		t.Logf("Inventory %d calls, %d deep; calqueInventory %d calls, %d deep", seqCalls, seq, calls, depth)
+		t.Logf("one region after another %d calls, %d deep; at once %d calls, %d deep", seqCalls, seq, calls, depth)
 		if !reflect.DeepEqual(got, want) || calls != seqCalls {
-			t.Errorf("calqueInventory made %d calls to Inventory's %d, or read another footprint", calls, seqCalls)
+			t.Errorf("read at once, %d calls to one after another's %d, or another footprint", calls, seqCalls)
 		}
 		// A region's reads: two queue listings and each queue's two reads,
 		// its instances, its group and the group's interfaces, its AMIs and
 		// its snapshots.
 		const region = 9
 		if depth > 3*region {
-			t.Errorf("calqueInventory is %d calls deep, want at most three rounds of a region's %d", depth, region)
+			t.Errorf("read at once, %d calls deep, want at most three rounds of a region's %d", depth, region)
 		}
 	})
 }
