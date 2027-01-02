@@ -92,6 +92,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   marker names, it clears the marker, but only if no one wrote it again
   meanwhile. That needs `dynamodb:DeleteItem` on the table, which
   `spore-host/spawn-user-lifecycle` already grants.
+- **The reaper role's artifact bucket grants are narrower** (#1761). They
+  cover the bucket's reads and the new deletes. A default bucket was
+  matched as `spawn-reaper-artifacts-<account>-*`, which also matched a
+  name with its own suffix, such as `...-us-east-1-archive`. It is now
+  matched as `spawn-reaper-artifacts-<account>-??-*-?`, a region's shape.
+  A `--bucket` bucket is granted by its exact name, even one named like a
+  default. The default can't be named exactly, because one inline policy
+  on the one account-wide role serves the reaper in every region.
+- **The self-removal plan now starts with the artifact bucket** (#1761).
+  The jobs come second and the rules last, so a step that fails before the
+  first job leaves nothing pending. `reaper-selfremoval REPORT` lines
+  follow the new order.
+- **A regional lease the reap couldn't finish now holds the self-removal**
+  (#1761, #1832). A finish that failed, because a creator took the lease
+  after the reap's last heartbeat or the write failed, was logged, and the
+  region still counted as finished. The region is judged again, so the
+  reaper now stays for it.
+- **calque's lease, if its turn couldn't finish it, now holds the
+  self-removal** (#1761). calque's turn runs on its own item or on spawn's
+  global turn. A finish that lost the lease (a calque creator or `calque
+  teardown` took it) or failed was ignored, and the removal could be
+  planned. calque is judged again, so the reaper now stays for it:
+  `reaper-selfremoval: account=<id>: not planned: calque: its lease ...`.
 
 ## [0.191.0] - 2027-01-01
 
@@ -128,33 +151,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the time since the sweep began and the time the invocation has left,
   after calque's scope, after judging, as each due scope's turn starts,
   and at the end.
-
-- **The reaper role's artifact bucket grants are narrower** (#1761). They
-  cover the bucket's reads and the new deletes. A default bucket was
-  matched as `spawn-reaper-artifacts-<account>-*`, which also matched a
-  name with its own suffix, such as `...-us-east-1-archive`. It is now
-  matched as `spawn-reaper-artifacts-<account>-??-*-?`, a region's shape.
-  A `--bucket` bucket is granted by its exact name, even one named like a
-  default. The default can't be named exactly, because one inline policy
-  on the one account-wide role serves the reaper in every region.
-
-- **The self-removal plan now starts with the artifact bucket** (#1761).
-  The jobs come second and the rules last, so a step that fails before the
-  first job leaves nothing pending. `reaper-selfremoval REPORT` lines
-  follow the new order.
-
-- **A regional lease the reap couldn't finish now holds the self-removal**
-  (#1761, #1832). A finish that failed, because a creator took the lease
-  after the reap's last heartbeat or the write failed, was logged, and the
-  region still counted as finished. The region is judged again, so the
-  reaper now stays for it.
-
-- **calque's lease, if its turn couldn't finish it, now holds the
-  self-removal** (#1761). calque's turn runs on its own item or on spawn's
-  global turn. A finish that lost the lease (a calque creator or `calque
-  teardown` took it) or failed was ignored, and the removal could be
-  planned. calque is judged again, so the reaper now stays for it:
-  `reaper-selfremoval: account=<id>: not planned: calque: its lease ...`.
 
 ## [0.190.0] - 2026-12-30
 
