@@ -1402,12 +1402,14 @@ func calqueReaperFor(clients calquefootprint.Clients, regionsAPI calquefootprint
 		if err != nil {
 			return nil, err
 		}
-		return calquefootprint.NewAccountDeleter(clients, calquefootprint.DeleterOptions{Regions: regions, Now: func() time.Time { return now }}), nil
+		return calquefootprint.NewAccountDeleter(clients, calquefootprint.DeleterOptions{
+			Regions: regions, Now: func() time.Time { return now }, ConcurrentRegions: readConcurrency,
+		}), nil
 	}
 }
 
 // calqueFootprintFor inventories calque's resources over cfg, in every region
-// enabled in the account, the regions read at once (calqueInventory,
+// enabled in the account, the regions read at once (calqueOptions,
 // spawn#1839). No buckets are passed (calque records none), so its S3 objects
 // are left to `calque teardown --bucket`.
 func calqueFootprintFor(clients calquefootprint.Clients, regionsAPI calquefootprint.RegionsAPI, account string) func(ctx context.Context, now time.Time) (*calquefootprint.Footprint, error) {
@@ -1416,6 +1418,6 @@ func calqueFootprintFor(clients calquefootprint.Clients, regionsAPI calquefootpr
 		if err != nil {
 			return nil, err
 		}
-		return calqueInventory(ctx, clients, calquefootprint.Options{Account: account, Regions: regions, AllRegions: true}, now)
+		return calquefootprint.Inventory(ctx, clients, calqueOptions(account, regions), now)
 	}
 }

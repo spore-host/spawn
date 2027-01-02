@@ -2,12 +2,10 @@ package main
 
 import (
 	"context"
-	"errors"
 	"log"
 	"sync"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/service/iam"
 	"github.com/spore-host/calque/pkg/calquefootprint"
 )
 
@@ -53,136 +51,12 @@ func eachRead(n int, read func(i int)) {
 	wg.Wait()
 }
 
-// calqueInventory is calquefootprint.Inventory with each region read at once
-// (spawn#1839): Collect, then Classify with the default grace, as Inventory
-// is, but Collect's listings made in one Collect for IAM, one for each
-// region and one for the buckets (the reaper names none), at most
-// readConcurrency at a time, and merged in the order one Collect makes them
-// (mergeCalqueSnapshot). The same calls, so the same footprint, in the time
-// of the slowest reads rather than the sum of them: Inventory reads every
-// enabled region one after the other, about 100 calls in an account with
-// 17, and the sweep reads it on every re-check.
-//
-// Only the first Collect is given calque's IAM; the others are given one
-// that lists nothing (noIAM), so IAM is read once. A listing that fails is
-// Incomplete, and a warning, as in Collect; a region the context has ended
-// is one.
-func calqueInventory(ctx context.Context, c calquefootprint.Clients, o calquefootprint.Options, now time.Time) (*calquefootprint.Footprint, error) {
-	// parts[0] is IAM's, parts[i] for 1 <= i <= len(o.Regions) region i-1's,
-	// and the last the buckets', when there are any.
-	n := len(o.Regions) + 1
-	if len(o.Buckets) > 0 {
-		n++
-	}
-	parts := make([]*calquefootprint.Snapshot, n)
-	errs := make([]error, n)
-	regional := c
-	regional.IAM = noIAM{}
-	eachRead(n, func(i int) {
-		po, pc := o, regional
-		switch {
-		case i == 0:
-			po.Regions, po.Buckets, pc = nil, nil, c
-		case i <= len(o.Regions):
-			po.Regions, po.Buckets = []string{o.Regions[i-1]}, nil
-		default:
-			po.Regions = nil
-		}
-		parts[i], errs[i] = calquefootprint.Collect(ctx, pc, po)
-	})
-	// Collect fails only on bad Options, the same for every part.
-	for _, err := range errs {
-		if err != nil {
-			return nil, err
-		}
-	}
-	s := &calquefootprint.Snapshot{Account: o.Account, Partition: o.Partition, Regions: append([]string(nil), o.Regions...),
-		AllRegions: o.AllRegions, Incomplete: map[string]bool{}}
-	for _, p := range parts {
-		mergeCalqueSnapshot(s, p)
-	}
-	return calquefootprint.Classify(s, now, calquefootprint.Grace), nil
-}
-
-// mergeCalqueSnapshot appends what p listed to s, as one Collect appends
-// each listing to its Snapshot. A test holds it to every field Snapshot has.
-func mergeCalqueSnapshot(s, p *calquefootprint.Snapshot) {
-	s.Roles = append(s.Roles, p.Roles...)
-	s.Profiles = append(s.Profiles, p.Profiles...)
-	s.Queues = append(s.Queues, p.Queues...)
-	s.SecurityGroups = append(s.SecurityGroups, p.SecurityGroups...)
-	s.Images = append(s.Images, p.Images...)
-	s.Snapshots = append(s.Snapshots, p.Snapshots...)
-	s.Instances = append(s.Instances, p.Instances...)
-	s.Objects = append(s.Objects, p.Objects...)
-	for k, v := range p.Incomplete {
-		if v {
-			s.Incomplete[k] = true
-		}
-	}
-	s.Warnings = append(s.Warnings, p.Warnings...)
-}
-
-// errNoIAM is what noIAM answers a call Collect makes only for a role or an
-// instance profile it listed, which noIAM never lists, and every delete.
-var errNoIAM = errors.New("calqueInventory: IAM is read by its own Collect, not a region's")
-
-// noIAM is calque's IAM for a region's Collect in calqueInventory: no role
-// and no instance profile. Any other call fails (errNoIAM), so a listing
-// Collect might one day make through it is Incomplete, and calque active,
-// never empty.
-type noIAM struct{}
-
-func (noIAM) ListRoles(context.Context, *iam.ListRolesInput, ...func(*iam.Options)) (*iam.ListRolesOutput, error) {
-	return &iam.ListRolesOutput{}, nil
-}
-
-func (noIAM) ListInstanceProfiles(context.Context, *iam.ListInstanceProfilesInput, ...func(*iam.Options)) (*iam.ListInstanceProfilesOutput, error) {
-	return &iam.ListInstanceProfilesOutput{}, nil
-}
-
-func (noIAM) GetRole(context.Context, *iam.GetRoleInput, ...func(*iam.Options)) (*iam.GetRoleOutput, error) {
-	return nil, errNoIAM
-}
-
-func (noIAM) ListRolePolicies(context.Context, *iam.ListRolePoliciesInput, ...func(*iam.Options)) (*iam.ListRolePoliciesOutput, error) {
-	return nil, errNoIAM
-}
-
-func (noIAM) GetRolePolicy(context.Context, *iam.GetRolePolicyInput, ...func(*iam.Options)) (*iam.GetRolePolicyOutput, error) {
-	return nil, errNoIAM
-}
-
-func (noIAM) ListAttachedRolePolicies(context.Context, *iam.ListAttachedRolePoliciesInput, ...func(*iam.Options)) (*iam.ListAttachedRolePoliciesOutput, error) {
-	return nil, errNoIAM
-}
-
-func (noIAM) GetInstanceProfile(context.Context, *iam.GetInstanceProfileInput, ...func(*iam.Options)) (*iam.GetInstanceProfileOutput, error) {
-	return nil, errNoIAM
-}
-
-func (noIAM) ListInstanceProfilesForRole(context.Context, *iam.ListInstanceProfilesForRoleInput, ...func(*iam.Options)) (*iam.ListInstanceProfilesForRoleOutput, error) {
-	return nil, errNoIAM
-}
-
-func (noIAM) DeleteRolePolicy(context.Context, *iam.DeleteRolePolicyInput, ...func(*iam.Options)) (*iam.DeleteRolePolicyOutput, error) {
-	return nil, errNoIAM
-}
-
-func (noIAM) DetachRolePolicy(context.Context, *iam.DetachRolePolicyInput, ...func(*iam.Options)) (*iam.DetachRolePolicyOutput, error) {
-	return nil, errNoIAM
-}
-
-func (noIAM) RemoveRoleFromInstanceProfile(context.Context, *iam.RemoveRoleFromInstanceProfileInput, ...func(*iam.Options)) (*iam.RemoveRoleFromInstanceProfileOutput, error) {
-	return nil, errNoIAM
-}
-
-func (noIAM) DeleteInstanceProfile(context.Context, *iam.DeleteInstanceProfileInput, ...func(*iam.Options)) (*iam.DeleteInstanceProfileOutput, error) {
-	return nil, errNoIAM
-}
-
-func (noIAM) DeleteRole(context.Context, *iam.DeleteRoleInput, ...func(*iam.Options)) (*iam.DeleteRoleOutput, error) {
-	return nil, errNoIAM
+// calqueOptions is how the sweep reads calque's footprint: in every region
+// enabled in the account, at most readConcurrency reads at a time
+// (spawn#1839). calque makes those reads at once itself (calque#290), into
+// the footprint it would make reading one region after another.
+func calqueOptions(account string, regions []string) calquefootprint.Options {
+	return calquefootprint.Options{Account: account, Regions: regions, AllRegions: true, ConcurrentRegions: readConcurrency}
 }
 
 // logMargin logs how long the account's sweep has run, since began, and

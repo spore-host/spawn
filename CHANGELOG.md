@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The reaper's calque check is built on calque v0.14.0** (was v0.13.0),
+  with libs v0.68.0. calque now reads its footprint's regions at once
+  itself, up to a bound (spore-host/calque#290). The reaper passes that
+  bound, 8, and drops its own copy of calque's region-by-region reads and
+  their merge (#1839). It makes the same calls and gets the same footprint.
+  calque's re-check of a role or instance profile before deleting it, under
+  `REAPER_CALQUE_IDLE=reap`, now reads the regions at once too, 8 at a time.
+  calque v0.14.0 also raises the reaper's minimum AWS SDK, OpenTelemetry
+  and gRPC versions (patch and minor updates).
+
 ## [0.191.0] - 2027-01-01
 
 ### Changed
