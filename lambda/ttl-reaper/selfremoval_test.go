@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -13,12 +14,14 @@ import (
 	cwlogs "github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
 	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
+	ebtypes "github.com/aws/aws-sdk-go-v2/service/eventbridge/types"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/scheduler"
+	schedtypes "github.com/aws/aws-sdk-go-v2/service/scheduler/types"
 	"github.com/spore-host/libs/lifecycle"
 
 	fs "github.com/spore-host/spawn/pkg/footprintspawn"
@@ -27,21 +30,87 @@ import (
 
 // selfAWS is every AWS API the self-removal's Deployer holds, in one fake:
 // reads answer from its fields, and every write (create, put, tag, attach,
-// remove, delete) is recorded in writes. Report mode must leave writes empty.
+// remove, delete) is recorded in writes, as "<action> <name>" for the calls
+// a reap makes. Report mode must leave writes empty.
 type selfAWS struct {
 	mu      sync.Mutex
 	writes  []string
 	reads   []string
 	objects []string
 	tagged  bool
+	// tagSet, when set, is the bucket's tags in place of tagged's.
+	tagSet []s3types.Tag
 	// otherRegionReaper: GetFunction finds a reaper in the other regions.
 	otherRegionReaper bool
+
+	// A reap's writes (spawn#1761). fail fails a write, by "<action> <name>"
+	// or by "<action>"; missing answers it as the service answers for what
+	// is not there (or, for a create, is there already); onWrite runs
+	// before each, before it is answered.
+	fail    map[string]error
+	missing map[string]bool
+	onWrite func(write string)
+	// gone: the bucket was deleted. failedEntry: RemoveTargets succeeds
+	// but reports its entry failed.
+	gone        bool
+	failedEntry bool
+	// schedules are the CreateSchedule requests that made a job, and jobs
+	// the jobs that exist, by name: a create of one that exists answers a
+	// ConflictException, and GetSchedule finds it. lose answers a create
+	// that made its job with this error, by "<action> <name>": the answer
+	// lost. getErr, when set, is GetSchedule's answer.
+	schedules []*scheduler.CreateScheduleInput
+	jobs      map[string]bool
+	lose      map[string]error
+	getErr    error
+	// delay is how long a write takes, by "<action> <name>".
+	delay map[string]time.Duration
+	// onList and onTags, when set, change what the Nth ListObjectsV2 and
+	// GetBucketTagging answer (counted from 1): something written or
+	// re-tagged between the plan and the deletes.
+	lists, tagReads int
+	onList, onTags  func(n int)
 }
 
-func (f *selfAWS) w(op string) {
+func (f *selfAWS) w(op string, name ...string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.writes = append(f.writes, op)
+	f.writes = append(f.writes, strings.Join(append([]string{op}, name...), " "))
+}
+
+// write records a reap's write of op on name, and answers it: an injected
+// failure, or, when missing, the service's answer for what is not there
+// (notThere); otherwise nil. As the SDK does, a call on a context that is
+// done is not made, and one that takes longer (delay) than its context
+// has fails with the context's error, made but unanswered.
+func (f *selfAWS) write(ctx context.Context, op, name string, notThere error) error {
+	key := op + " " + name
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if f.onWrite != nil {
+		f.onWrite(key)
+	}
+	if d := f.delay[key]; d > 0 {
+		select {
+		case <-time.After(d):
+		case <-ctx.Done():
+			f.w(op, name)
+			return ctx.Err()
+		}
+	}
+	f.w(op, name)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch {
+	case f.fail[key] != nil:
+		return f.fail[key]
+	case f.fail[op] != nil:
+		return f.fail[op]
+	case f.missing[key] || f.missing[op]:
+		return notThere
+	}
+	return nil
 }
 
 func (f *selfAWS) r(op string) {
@@ -105,8 +174,10 @@ func (f *selfAWS) AddPermission(context.Context, *lambda.AddPermissionInput, ...
 	f.w("lambda:AddPermission")
 	return &lambda.AddPermissionOutput{}, nil
 }
-func (f *selfAWS) RemovePermission(context.Context, *lambda.RemovePermissionInput, ...func(*lambda.Options)) (*lambda.RemovePermissionOutput, error) {
-	f.w("lambda:RemovePermission")
+func (f *selfAWS) RemovePermission(ctx context.Context, in *lambda.RemovePermissionInput, _ ...func(*lambda.Options)) (*lambda.RemovePermissionOutput, error) {
+	if err := f.write(ctx, "lambda:RemovePermission", aws.ToString(in.StatementId), &lambdatypes.ResourceNotFoundException{}); err != nil {
+		return nil, err
+	}
 	return &lambda.RemovePermissionOutput{}, nil
 }
 func (f *selfAWS) DeleteFunction(context.Context, *lambda.DeleteFunctionInput, ...func(*lambda.Options)) (*lambda.DeleteFunctionOutput, error) {
@@ -127,12 +198,20 @@ func (f *selfAWS) DescribeRule(context.Context, *eventbridge.DescribeRuleInput, 
 	f.r("events:DescribeRule")
 	return &eventbridge.DescribeRuleOutput{}, nil
 }
-func (f *selfAWS) RemoveTargets(context.Context, *eventbridge.RemoveTargetsInput, ...func(*eventbridge.Options)) (*eventbridge.RemoveTargetsOutput, error) {
-	f.w("events:RemoveTargets")
+func (f *selfAWS) RemoveTargets(ctx context.Context, in *eventbridge.RemoveTargetsInput, _ ...func(*eventbridge.Options)) (*eventbridge.RemoveTargetsOutput, error) {
+	if err := f.write(ctx, "events:RemoveTargets", aws.ToString(in.Rule), &ebtypes.ResourceNotFoundException{}); err != nil {
+		return nil, err
+	}
+	if f.failedEntry {
+		return &eventbridge.RemoveTargetsOutput{FailedEntryCount: 1, FailedEntries: []ebtypes.RemoveTargetsResultEntry{
+			{TargetId: aws.String("reaper"), ErrorCode: aws.String("InternalFailure"), ErrorMessage: aws.String("try again")}}}, nil
+	}
 	return &eventbridge.RemoveTargetsOutput{}, nil
 }
-func (f *selfAWS) DeleteRule(context.Context, *eventbridge.DeleteRuleInput, ...func(*eventbridge.Options)) (*eventbridge.DeleteRuleOutput, error) {
-	f.w("events:DeleteRule")
+func (f *selfAWS) DeleteRule(ctx context.Context, in *eventbridge.DeleteRuleInput, _ ...func(*eventbridge.Options)) (*eventbridge.DeleteRuleOutput, error) {
+	if err := f.write(ctx, "events:DeleteRule", aws.ToString(in.Name), &ebtypes.ResourceNotFoundException{}); err != nil {
+		return nil, err
+	}
 	return &eventbridge.DeleteRuleOutput{}, nil
 }
 
@@ -152,6 +231,9 @@ func (f selfEvents) ListTagsForResource(context.Context, *eventbridge.ListTagsFo
 // S3
 func (f *selfAWS) HeadBucket(context.Context, *s3.HeadBucketInput, ...func(*s3.Options)) (*s3.HeadBucketOutput, error) {
 	f.r("s3:HeadBucket")
+	if f.gone {
+		return nil, &s3types.NotFound{}
+	}
 	return &s3.HeadBucketOutput{}, nil
 }
 func (f *selfAWS) CreateBucket(context.Context, *s3.CreateBucketInput, ...func(*s3.Options)) (*s3.CreateBucketOutput, error) {
@@ -168,6 +250,13 @@ func (f *selfAWS) PutBucketTagging(context.Context, *s3.PutBucketTaggingInput, .
 }
 func (f *selfAWS) GetBucketTagging(context.Context, *s3.GetBucketTaggingInput, ...func(*s3.Options)) (*s3.GetBucketTaggingOutput, error) {
 	f.r("s3:GetBucketTagging")
+	f.tagReads++
+	if f.onTags != nil {
+		f.onTags(f.tagReads)
+	}
+	if f.tagSet != nil {
+		return &s3.GetBucketTaggingOutput{TagSet: f.tagSet}, nil
+	}
 	if !f.tagged {
 		return nil, errors.New("NoSuchTagSet")
 	}
@@ -180,18 +269,29 @@ func (f *selfAWS) GetBucketTagging(context.Context, *s3.GetBucketTaggingInput, .
 }
 func (f *selfAWS) ListObjectsV2(context.Context, *s3.ListObjectsV2Input, ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
 	f.r("s3:ListObjectsV2")
+	f.lists++
+	if f.onList != nil {
+		f.onList(f.lists)
+	}
 	out := &s3.ListObjectsV2Output{}
 	for _, k := range f.objects {
 		out.Contents = append(out.Contents, s3types.Object{Key: aws.String(k)})
 	}
 	return out, nil
 }
-func (f *selfAWS) DeleteObject(context.Context, *s3.DeleteObjectInput, ...func(*s3.Options)) (*s3.DeleteObjectOutput, error) {
-	f.w("s3:DeleteObject")
+func (f *selfAWS) DeleteObject(ctx context.Context, in *s3.DeleteObjectInput, _ ...func(*s3.Options)) (*s3.DeleteObjectOutput, error) {
+	key := aws.ToString(in.Key)
+	if err := f.write(ctx, "s3:DeleteObject", aws.ToString(in.Bucket)+"/"+key, &s3types.NoSuchBucket{}); err != nil {
+		return nil, err
+	}
+	f.objects = slices.DeleteFunc(f.objects, func(k string) bool { return k == key })
 	return &s3.DeleteObjectOutput{}, nil
 }
-func (f *selfAWS) DeleteBucket(context.Context, *s3.DeleteBucketInput, ...func(*s3.Options)) (*s3.DeleteBucketOutput, error) {
-	f.w("s3:DeleteBucket")
+func (f *selfAWS) DeleteBucket(ctx context.Context, in *s3.DeleteBucketInput, _ ...func(*s3.Options)) (*s3.DeleteBucketOutput, error) {
+	if err := f.write(ctx, "s3:DeleteBucket", aws.ToString(in.Bucket), &s3types.NoSuchBucket{}); err != nil {
+		return nil, err
+	}
+	f.gone = true
 	return &s3.DeleteBucketOutput{}, nil
 }
 
@@ -230,13 +330,39 @@ func (f selfLogs) ListTagsForResource(context.Context, *cwlogs.ListTagsForResour
 }
 
 // EventBridge Scheduler
-func (f *selfAWS) CreateScheduleGroup(context.Context, *scheduler.CreateScheduleGroupInput, ...func(*scheduler.Options)) (*scheduler.CreateScheduleGroupOutput, error) {
-	f.w("scheduler:CreateScheduleGroup")
+func (f *selfAWS) CreateScheduleGroup(ctx context.Context, in *scheduler.CreateScheduleGroupInput, _ ...func(*scheduler.Options)) (*scheduler.CreateScheduleGroupOutput, error) {
+	if err := f.write(ctx, "scheduler:CreateScheduleGroup", aws.ToString(in.Name), &schedtypes.ConflictException{}); err != nil {
+		return nil, err
+	}
 	return &scheduler.CreateScheduleGroupOutput{}, nil
 }
-func (f *selfAWS) CreateSchedule(context.Context, *scheduler.CreateScheduleInput, ...func(*scheduler.Options)) (*scheduler.CreateScheduleOutput, error) {
-	f.w("scheduler:CreateSchedule")
+func (f *selfAWS) CreateSchedule(ctx context.Context, in *scheduler.CreateScheduleInput, _ ...func(*scheduler.Options)) (*scheduler.CreateScheduleOutput, error) {
+	name := aws.ToString(in.Name)
+	if err := f.write(ctx, "scheduler:CreateSchedule", name, &schedtypes.ConflictException{}); err != nil {
+		return nil, err
+	}
+	if f.jobs[name] {
+		return nil, &schedtypes.ConflictException{Message: aws.String("exists")}
+	}
+	if f.jobs == nil {
+		f.jobs = map[string]bool{}
+	}
+	f.jobs[name] = true
+	f.schedules = append(f.schedules, in)
+	if err := f.lose["scheduler:CreateSchedule "+name]; err != nil {
+		return nil, err
+	}
 	return &scheduler.CreateScheduleOutput{}, nil
+}
+func (f *selfAWS) GetSchedule(_ context.Context, in *scheduler.GetScheduleInput, _ ...func(*scheduler.Options)) (*scheduler.GetScheduleOutput, error) {
+	f.r("scheduler:GetSchedule " + aws.ToString(in.Name))
+	switch {
+	case f.getErr != nil:
+		return nil, f.getErr
+	case f.jobs[aws.ToString(in.Name)]:
+		return &scheduler.GetScheduleOutput{Name: in.Name}, nil
+	}
+	return nil, &schedtypes.ResourceNotFoundException{Message: aws.String("not found")}
 }
 func (f *selfAWS) DeleteScheduleGroup(context.Context, *scheduler.DeleteScheduleGroupInput, ...func(*scheduler.Options)) (*scheduler.DeleteScheduleGroupOutput, error) {
 	f.w("scheduler:DeleteScheduleGroup")
@@ -266,7 +392,7 @@ func selfWorld(t *testing.T) (*idleWorld, *selfAWS) {
 	d := &reaperdeploy.Deployer{IAM: f, Lambda: f, Events: selfEvents{f}, S3: f, Logs: selfLogs{f}, Scheduler: f}
 	w.r.selfRemoval = selfRemovalReport
 	w.r.self = &selfHosted{accountID: idleAcct, region: "us-east-1", deployer: d,
-		lambdaIn: func(string) reaperdeploy.LambdaAPI { return &otherRegion{parent: f} }}
+		lambdaIn: func(string) reaperdeploy.LambdaAPI { return &otherRegion{parent: f} }, now: w.clock.Now}
 	w.ec2.regions = []string{"us-east-1", "us-west-2"}
 	return w, f
 }
@@ -320,8 +446,8 @@ func TestSelfRemovalReportsThePlanAndChangesNothing(t *testing.T) {
 	}
 }
 
-// Rule 1 for the invariant above: the same plan through CreateOneShots, as
-// reap will run it, writes to Scheduler through the same fake, so the empty
+// Rule 1 for the invariant above: the same plan's jobs through
+// CreateOneShots write to Scheduler through the same fake, so the empty
 // writes above are report mode's doing, not a fake that records nothing.
 func TestSelfRemovalReportIsWhatKeepsSchedulerUntouched(t *testing.T) {
 	w, f := selfWorld(t)
@@ -338,32 +464,82 @@ func TestSelfRemovalReportIsWhatKeepsSchedulerUntouched(t *testing.T) {
 	}
 }
 
-// reap is accepted and reports, until spawn#1657.
-func TestSelfRemovalReapStillReports(t *testing.T) {
-	if got := effectiveSelfRemovalMode(selfRemovalReap); got != selfRemovalReport {
-		t.Fatalf("reap acts as %q; it must report until spawn#1657", got)
-	}
-	w, f := selfWorld(t)
+// spawn#1761: reap acts. The pin that held it to a report before is now
+// the other way round: under REAPER_ACCOUNT_IDLE=reap a confirmed
+// REAPER_SELF_REMOVAL=reap carries the plan out (TestSelfRemovalReapCarriesOutThePlan
+// holds the exact calls), and reaps nothing where spawn's sweep only reports
+// or the reaper is a dry run.
+func TestSelfRemovalReapActs(t *testing.T) {
+	w, f := selfReapWorld(t, accountIdleReap, accountIdleReport)
 	w.r.selfRemoval = selfRemovalReap
-	w.markActive("us-east-1", lifecycle.ScopeGlobal)
-	w.run()
-	w.clock.add(25 * time.Hour)
-	if sum := w.run(); sum.SelfRemovalPlanned != 1 {
+	if mode, why := w.r.selfRemovalMode(); mode != selfRemovalReap || why != "" {
+		t.Fatalf("reap acts as %q (%s); want reap", mode, why)
+	}
+	if sum := w.due(reapScopes...); sum.SelfRemovalPlanned != 1 || sum.SelfRemovalRemoved != 1 {
 		t.Fatalf("%+v\n%s", sum, w.logs.String())
 	}
-	if len(f.writes) != 0 {
-		t.Fatalf("REAPER_SELF_REMOVAL=reap wrote to AWS before spawn#1657: %v", f.writes)
+	if len(f.writes) == 0 {
+		t.Fatal("REAPER_SELF_REMOVAL=reap wrote nothing: it still only reports")
 	}
-	if !strings.Contains(w.logs.String(), "reaper-selfremoval REPORT step=1/13") {
-		t.Errorf("reap did not log a report:\n%s", w.logs.String())
+	wantLogs(t, w.logs.String(), "reaper-selfremoval REAP step=1/13", "reaper-selfremoval REAP account="+idleAcct+" region=us-east-1: removed")
+	if strings.Contains(w.logs.String(), "cannot remove itself yet") {
+		t.Errorf("the reaper still says it cannot remove itself:\n%s", w.logs.String())
 	}
 }
 
+// Reap acts only while spawn's own sweep reaps: a reaper that only reports
+// spawn's footprint, or a dry run, must not remove itself and leave that
+// footprint behind. It reports instead, saying why, and writes nothing.
+func TestSelfRemovalReapReportsUnlessSpawnReaps(t *testing.T) {
+	for name, tc := range map[string]struct {
+		mode string
+		why  string
+	}{
+		"account-idle report": {accountIdleReport, "REAPER_ACCOUNT_IDLE is report, not reap"},
+		"a dry run":           {reapDryRun, "REAPER_DRY_RUN=true"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, f := selfReapWorld(t, tc.mode, accountIdleReport)
+			w.r.selfRemoval = selfRemovalReap
+			if mode, why := w.r.selfRemovalMode(); mode != selfRemovalReport || !strings.Contains(why, tc.why) {
+				t.Fatalf("mode %q (%q), want report because %q", mode, why, tc.why)
+			}
+			if sum := w.due(reapScopes...); sum.SelfRemovalPlanned != 1 || sum.SelfRemovalRemoved != 0 || sum.SelfRemovalFailed != 0 {
+				t.Fatalf("%+v\n%s", sum, w.logs.String())
+			}
+			if len(f.writes) != 0 {
+				t.Fatalf("wrote %v", f.writes)
+			}
+			wantLogs(t, w.logs.String(), "reaper-selfremoval REPORT step=1/13",
+				"reaper-selfremoval: account="+idleAcct+" region=us-east-1: REAPER_SELF_REMOVAL=reap, but it reports: "+tc.why)
+		})
+	}
+}
+
+// REAPER_SELF_REMOVAL=reap acts only while REAPER_SELF_REMOVAL_REAP_CONFIRMED
+// confirms it (spawn#1761): before, reap reported, so a function may carry
+// one from a deploy that never meant it to remove the reaper.
 func TestSelfRemovalModeFromEnv(t *testing.T) {
-	for v, want := range map[string]string{"": selfRemovalReport, "off": selfRemovalOff, "report": selfRemovalReport, "reap": selfRemovalReap, "bogus": selfRemovalReport} {
-		t.Setenv("REAPER_SELF_REMOVAL", v)
-		if got := selfRemovalModeFromEnv(); got != want {
-			t.Errorf("REAPER_SELF_REMOVAL=%q is %q, want %q", v, got, want)
+	for _, tc := range []struct {
+		v, confirmed, want string
+		warned             bool
+	}{
+		{"", "", selfRemovalReport, false},
+		{"off", "", selfRemovalOff, false},
+		{"report", "", selfRemovalReport, false},
+		{"reap", "", selfRemovalReport, true},
+		{"reap", "false", selfRemovalReport, true},
+		{"reap", "0.190.0", selfRemovalReap, false},
+		{"bogus", "true", selfRemovalReport, false},
+	} {
+		t.Setenv("REAPER_SELF_REMOVAL", tc.v)
+		t.Setenv("REAPER_SELF_REMOVAL_REAP_CONFIRMED", tc.confirmed)
+		got, warning := selfRemovalModeFromEnv()
+		if got != tc.want || (warning != "") != tc.warned {
+			t.Errorf("REAPER_SELF_REMOVAL=%q confirmed %q: %q (warning %q), want %q (warned %t)", tc.v, tc.confirmed, got, warning, tc.want, tc.warned)
+		}
+		if tc.warned && !strings.Contains(warning, "REAP NOT CONFIRMED: REAPER_SELF_REMOVAL=reap") {
+			t.Errorf("warning %q", warning)
 		}
 	}
 }

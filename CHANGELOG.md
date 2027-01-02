@@ -7,6 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`REAPER_SELF_REMOVAL=reap` now removes the self-hosted reaper** (#1761,
+  leave-no-trace spore-host/spore-host#752). Until now reap only reported.
+  The run that plans the removal carries it out, under the global lease,
+  with a heartbeat before every call.
+  - It acts only when `REAPER_SELF_REMOVAL_REAP_CONFIRMED` confirms it, and
+    only while spawn's own sweep deletes (`REAPER_ACCOUNT_IDLE=reap`,
+    confirmed, not `REAPER_DRY_RUN`). A reaper that only reports spawn's
+    footprint would leave it behind. Otherwise it reports and logs why.
+    `--account-idle reap` alone doesn't arm it.
+  - Only `spawn reaper deploy --self-removal reap` writes the confirmation.
+    A deploy onto a function that carries `REAPER_SELF_REMOVAL=reap` with no
+    confirmation is refused before anything is written, until you pass
+    `--self-removal reap` or `--self-removal report`.
+  - The order: the artifact bucket, then the schedule group and the one-shot
+    jobs, then the rules' targets, the rules and the invoke permissions.
+    The first job is the point of no return: it deletes the function at +2m,
+    before the schedule's next run, and the reaper's role can't delete a
+    job.
+  - Before that point, a step that fails or is refused, or a lease a creator
+    took, stops the run. No job exists, the rules still invoke the reaper,
+    and the global lease is released, not finished, so the removal is
+    planned again a grace later.
+  - After it, every remaining step is attempted, so no rule is left
+    invoking a deleted function. A step that fails is logged, and `spawn
+    reaper teardown` removes what it left.
+  - A first job whose create fails is settled before the run counts as
+    stopped: Scheduler may have made it and lost the answer (a timeout, a
+    dropped connection). The create is retried once, after a heartbeat; a
+    ConflictException means the job is there. If the retry fails too, the
+    job is read with `scheduler:GetSchedule`. When neither can tell, the run
+    goes on as if the job existed, and logs the step as `result=uncertain`:
+    a reaper left in place but no longer invoked is the lesser harm, and
+    `spawn reaper teardown` finds it.
+  - Every step is idempotent: not found, or a group or job that exists, is
+    success.
+  - The bucket is read again right before its deletes. One written into,
+    re-tagged or unreadable since the plan is refused, not emptied. Only
+    `ttl-reaper/` objects are deleted, and never in a bucket that isn't
+    tagged `spore-host:managed-by=spawn` or is tagged
+    `spore-host:role=service`.
+  - The steps before the first job and the steps after it each get their
+    own budget, 60 s each, plus 10 s for each of the two calls that settle
+    a failed first create. The steps after the first job start on a fresh
+    budget, so slow bucket deletes can't leave them no time. The removal
+    starts only with all 140 s of the invocation left, and it creates the
+    first job only while the steps after it still have their time;
+    otherwise it stops before the first job, which is not an error.
+  - Each step is logged as `reaper-selfremoval REAP account=<id>
+    region=<r> step=<i>/<n> action=... result=... name=... resource=...`.
+    New counters: `self_removal_removed`, `self_removal_failed`.
+  - New IAM on `spawn reaper deploy`'s role only: `s3:DeleteBucket` on the
+    artifact bucket and `s3:DeleteObject` on its `ttl-reaper/*`;
+    `events:RemoveTargets` and `events:DeleteRule` on the reaper's two
+    rules; `lambda:RemovePermission` on its function; and an explicit Deny
+    of those on anything tagged `spore-host:role=service`. It still can't
+    delete a job, its function, its log group or its role. The
+    `scheduler:GetSchedule` that settles the first job is the footprint
+    scan's existing read.
+
 ### Changed
 
 - **The reaper's calque check is built on calque v0.14.0** (was v0.13.0),
@@ -18,6 +79,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `REAPER_CALQUE_IDLE=reap`, now reads the regions at once too, 8 at a time.
   calque v0.14.0 also raises the reaper's minimum AWS SDK, OpenTelemetry
   and gRPC versions (patch and minor updates).
+- **A committed self-removal leaves spawn's residue marker** (spore-host/libs#118,
+  libs v0.67.0). The run that commits the reaper's removal now finishes the
+  global lease with `residue#spawn` written in the same transaction. The
+  marker names the teardown invoke role and the region's teardown schedule
+  group. A lease lost after the point of no return writes the marker alone.
+  While the marker is there, no tool closes the us-east-1
+  `spore-host-lifecycle` table, so spawn's last mile can still take the
+  global lease to remove that residue. Before, lagotto's or calque's last
+  mile could close the empty table and strand it. `spawn reaper teardown`
+  reads the marker before it starts. Once it has removed everything the
+  marker names, it clears the marker, but only if no one wrote it again
+  meanwhile. That needs `dynamodb:DeleteItem` on the table, which
+  `spore-host/spawn-user-lifecycle` already grants.
+- **The reaper role's artifact bucket grants are narrower** (#1761). They
+  cover the bucket's reads and the new deletes. A default bucket was
+  matched as `spawn-reaper-artifacts-<account>-*`, which also matched a
+  name with its own suffix, such as `...-us-east-1-archive`. It is now
+  matched as `spawn-reaper-artifacts-<account>-??-*-?`, a region's shape.
+  A `--bucket` bucket is granted by its exact name, even one named like a
+  default. The default can't be named exactly, because one inline policy
+  on the one account-wide role serves the reaper in every region.
+- **The self-removal plan now starts with the artifact bucket** (#1761).
+  The jobs come second and the rules last, so a step that fails before the
+  first job leaves nothing pending. `reaper-selfremoval REPORT` lines
+  follow the new order.
+- **A regional lease the reap couldn't finish now holds the self-removal**
+  (#1761, #1832). A finish that failed, because a creator took the lease
+  after the reap's last heartbeat or the write failed, was logged, and the
+  region still counted as finished. The region is judged again, so the
+  reaper now stays for it.
+- **calque's lease, if its turn couldn't finish it, now holds the
+  self-removal** (#1761). calque's turn runs on its own item or on spawn's
+  global turn. A finish that lost the lease (a calque creator or `calque
+  teardown` took it) or failed was ignored, and the removal could be
+  planned. calque is judged again, so the reaper now stays for it:
+  `reaper-selfremoval: account=<id>: not planned: calque: its lease ...`.
 
 ## [0.191.0] - 2027-01-01
 

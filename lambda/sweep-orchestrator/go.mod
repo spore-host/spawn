@@ -13,7 +13,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.114.3
 	github.com/aws/aws-sdk-go-v2/service/sts v1.51.4
 	github.com/aws/smithy-go v1.28.5
-	github.com/spore-host/libs v0.65.0
+	github.com/spore-host/libs v0.68.0
 	github.com/spore-host/spawn v0.0.0-00010101000000-000000000000
 	gopkg.in/yaml.v3 v3.0.1
 )

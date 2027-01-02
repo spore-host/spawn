@@ -922,14 +922,19 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 	var fp *idleFootprint
 	reported, heldScopes := map[string]bool{}, map[string]bool{}
 	// regionalEnds are the regional scopes whose reap this run did not
-	// finish their lease (spawn#1832, regionalLeaseBlocker).
+	// finish their lease (spawn#1832, regionalLeaseBlocker), and
+	// unfinished those whose lease it was to finish and could not, for a
+	// reason other than a creator taking it (spawn#1761).
 	regionalEnds := map[string]leaseEnd{}
+	unfinished := map[string]error{}
 	for _, j := range judged {
 		if j.state != scopeDue {
 			continue
 		}
 		logMargin(ctx, acct, j.scope, began)
 		scope := j.scope
+		// removal is the global scope's self-removal, once planned.
+		var removal removalOutcome
 		if held {
 			sum.AccountIdleHeld++
 			log.Printf("account-idle: account=%s region=%s: idle for %s, past the grace; held until %s are too, so the reaper's "+
@@ -1014,13 +1019,13 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 		// may hold (accountidle_reap.go). When it was judged, its turn has
 		// run or been refused already, and is not run again: the global
 		// lease ends by what it left.
-		calqueLeft, calqueDeleted := "", 0
+		calqueLeft, calqueDeleted, calqueUnfinished := "", 0, ""
 		if scope == lifecycle.ScopeGlobal && cq.judged {
-			calqueLeft, calqueDeleted = cq.left, cq.deleted
+			calqueLeft, calqueDeleted, calqueUnfinished = cq.left, cq.deleted, cq.unfinished
 		}
 		calqueReaped := scope == lifecycle.ScopeGlobal && !cq.judged && h.none() && r.calqueReaps()
 		if calqueReaped {
-			calqueLeft, calqueDeleted = r.reapCalque(ctx, acct, grace, now, sum)
+			calqueLeft, calqueDeleted, calqueUnfinished = r.reapCalque(ctx, acct, grace, now, sum)
 			// The cross-tool hold, read once more (spawn#1785): calque had
 			// no item at this run's first read, nor at the re-check, but a
 			// calque creator may have made or marked one since, during
@@ -1085,7 +1090,9 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 			// Global is the last scope: every other one has been judged
 			// and, if it was due, reported. The removal is planned only
 			// after a run that leaves the global scope nothing to do on a
-			// later one (spawn#1761, selfRemovalLeaseBlocker).
+			// later one (spawn#1761, selfRemovalLeaseBlocker). Under reap,
+			// one not carried out keeps the global scope for a later run
+			// (selfRemovalLeaseEnd).
 			if selfRemoval {
 				leaseWhy := selfRemovalLeaseBlocker(r.spawnReaps(), end, calqueDeleted)
 				switch why := selfRemovalBlocker(judged, reported, heldScopes); {
@@ -1098,17 +1105,26 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 				case regionalLeaseBlocker(regionalEnds) != "":
 					sum.SelfRemovalBlocked++
 					log.Printf("reaper-selfremoval: account=%s: not planned: %s", acct.accountID, regionalLeaseBlocker(regionalEnds))
+				case unfinishedLeaseBlocker(unfinished) != "":
+					sum.SelfRemovalBlocked++
+					log.Printf("reaper-selfremoval: account=%s: not planned: %s", acct.accountID, unfinishedLeaseBlocker(unfinished))
 				case unscanned.blocker() != "":
 					// A region outside REAPER_REGIONS that could not be read
 					// (spawn#1830): it is not judged, so it holds the removal.
 					sum.SelfRemovalBlocked++
 					log.Printf("reaper-selfremoval: account=%s: not planned: %s", acct.accountID, unscanned.blocker())
+				case calqueUnfinished != "":
+					// calque's lease, which its turn was to finish, was not
+					// (spawn#1761): calque is judged again.
+					sum.SelfRemovalBlocked++
+					log.Printf("reaper-selfremoval: account=%s: not planned: %s", acct.accountID, calqueUnfinished)
 				case leaseWhy != "":
 					sum.SelfRemovalBlocked++
 					log.Printf("reaper-selfremoval: account=%s: not planned: %s", acct.accountID, leaseWhy)
 				default:
-					r.removeSelf(ctx, acct, lease, now, sum)
+					removal = r.removeSelf(ctx, acct, lease, now, sum)
 				}
+				end = r.selfRemovalLeaseEnd(acct, end, removal)
 			}
 		}
 		if !r.spawnReaps() {
@@ -1116,7 +1132,24 @@ func (r *reaper) sweepAccountIdle(ctx context.Context, acct account, infra *infr
 			releaseLease(ctx, lease, acct.accountID, scope)
 			continue
 		}
-		r.endLease(ctx, acct, string(fs.Tool), scope, lease, end, true, sum)
+		endErr := r.endLease(ctx, acct, string(fs.Tool), scope, lease, end, true, sum)
+		if removal.committed && end != endFinishLeavingResidue {
+			// The reaper is going, and its global lease was not finished
+			// with the marker (lost, or released): the marker is written
+			// alone (spore-host/libs#118).
+			r.markResidue(ctx, acct)
+		}
+		if err := endErr; err != nil && scope != lifecycle.ScopeGlobal {
+			// A regional lease the reap was to finish and could not (taken
+			// by a creator after the reap's last heartbeat, or a write that
+			// failed) goes stale, and the scope is judged again: the reaper
+			// must stay for it (spawn#1832, spawn#1761).
+			if errors.Is(err, lifecycle.ErrLeaseLost) {
+				regionalEnds[scope] = endLost
+			} else {
+				unfinished[scope] = err
+			}
+		}
 	}
 }
 

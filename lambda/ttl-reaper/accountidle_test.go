@@ -291,6 +291,9 @@ type idleWorld struct {
 	// failUpdate, when set, can fail an UpdateItem (a claim, a heartbeat, a
 	// release) before it is made: its error, or nil to make it.
 	failUpdate func(in *dynamodb.UpdateItemInput) error
+	// failDelete, when set, can fail a DeleteItem (a lease's finish) of
+	// an item, by key, before it is made: its error, or nil to make it.
+	failDelete func(key string) error
 	calque     *calquefootprint.Footprint
 	calqErr    error
 	// calqueDeleter is calque's deleter in reap mode (spawn#1657).
@@ -398,6 +401,18 @@ func (t leaseTable) UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput
 		}
 	}
 	return t.API.UpdateItem(ctx, in, o...)
+}
+
+// DeleteItem runs w.failDelete before a finish's delete of an item.
+func (t leaseTable) DeleteItem(ctx context.Context, in *dynamodb.DeleteItemInput, o ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error) {
+	if t.w.failDelete != nil {
+		if k, ok := in.Key["pk"].(*ddbtypes.AttributeValueMemberS); ok {
+			if err := t.w.failDelete(k.Value); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return t.API.DeleteItem(ctx, in, o...)
 }
 
 // TransactWriteItems runs w.beforeWrite before the write, with the key of

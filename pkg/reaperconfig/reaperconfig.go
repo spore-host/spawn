@@ -63,8 +63,10 @@ const (
 	// EnvSelfRemoval is the self-hosted reaper's removal of itself once
 	// every scope it scans is idle past the grace (#1655): off|report|reap,
 	// default report. Only the reaper `spawn reaper deploy` made reads it.
-	// It never deletes yet: reap reports (#1657 arms the account-idle
-	// sweep's reap, not this).
+	// Reap (#1761) removes the reaper, and acts only while it is confirmed
+	// (EnvSelfRemovalReapConfirmed) and the account-idle sweep reaps too
+	// (EnvAccountIdle=reap, confirmed, not a dry run): #1657's account-idle
+	// reap does not arm it.
 	EnvSelfRemoval = "REAPER_SELF_REMOVAL"
 )
 
@@ -77,11 +79,17 @@ const (
 // version), and `make deploy ACCOUNT_IDLE=reap` or `CALQUE_IDLE=reap` (template parameters
 // AccountIdleReapConfirmed and CalqueIdleReapConfirmed, which the deploy
 // derives and never inherits). A code-only deploy onto a function that still
-// carries an old reap therefore cannot start deleting. Neither is settable on
+// carries an old reap therefore cannot start deleting. None is settable on
 // its own.
+//
+// EnvSelfRemovalReapConfirmed is the same for REAPER_SELF_REMOVAL=reap
+// (spawn#1761): before it the self-removal's reap only reported, and `spawn
+// reaper deploy --self-removal reap` alone writes it. The SAM template has
+// no self-removal: only `spawn reaper deploy`'s reaper removes itself.
 const (
 	EnvAccountIdleReapConfirmed = "REAPER_ACCOUNT_IDLE_REAP_CONFIRMED"
 	EnvCalqueIdleReapConfirmed  = "REAPER_CALQUE_IDLE_REAP_CONFIRMED"
+	EnvSelfRemovalReapConfirmed = "REAPER_SELF_REMOVAL_REAP_CONFIRMED"
 )
 
 // ReapConfirmed reports whether v, a reap confirmation's value, confirms

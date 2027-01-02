@@ -216,6 +216,7 @@ func TestEveryReaperSettingSurvivesARedeploy(t *testing.T) {
 	confirmations := map[string]bool{
 		reaperconfig.EnvAccountIdleReapConfirmed: true,
 		reaperconfig.EnvCalqueIdleReapConfirmed:  true,
+		reaperconfig.EnvSelfRemovalReapConfirmed: true,
 	}
 	for k := range confirmations {
 		if !slices.Contains(vars, k) {
